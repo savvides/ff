@@ -449,3 +449,233 @@ def test_validate_values_dp_market_and_movers_dp_bias():
         market_bias="DP",
     )
     assert all(c.passed for c in validate_movers([mover], mode="arbitrage"))
+
+
+def _sample_prospect(
+    prospect_key: str = "p-one",
+    name: str = "Player One",
+    position: str = "WR",
+    class_rank: int = 1,
+    expected_pick_low: int = 1,
+    expected_pick_high: int = 3,
+):
+    from ff.contracts import Prospect
+
+    return Prospect.model_construct(
+        prospect_key=prospect_key,
+        name=name,
+        position=position,
+        draft_year=2026,
+        source="espn",
+        source_label="ESPN",
+        class_rank=class_rank,
+        pos_rank=1,
+        tier=1,
+        expected_pick_low=expected_pick_low,
+        expected_pick_high=expected_pick_high,
+    )
+
+
+def test_validate_prospect_board_valid_and_registered():
+    from ff.qa.engine import VALIDATOR_MAP
+    from ff.qa.validators import validate_prospect_board
+
+    assert VALIDATOR_MAP["prospect_board"] is validate_prospect_board
+
+    board = [
+        _sample_prospect("p-1", "Alpha QB", "QB", class_rank=1, expected_pick_low=1, expected_pick_high=2),
+        _sample_prospect("p-2", "Beta RB", "RB", class_rank=2, expected_pick_low=1, expected_pick_high=4),
+        _sample_prospect("p-3", "Gamma WR", "WR", class_rank=3, expected_pick_low=2, expected_pick_high=5),
+    ]
+    assert all(c.passed for c in validate_prospect_board(board))
+    assert all(c.passed for c in validate_prospect_board([]))
+
+
+def test_validate_prospect_board_catches_invalid_invariants():
+    from ff.qa.validators import validate_prospect_board
+
+    # Non-contiguous class_rank (1, 3)
+    gap_board = [
+        _sample_prospect("p-1", "Alpha", "QB", class_rank=1),
+        _sample_prospect("p-2", "Beta", "RB", class_rank=3),
+    ]
+    gap_failed = [c for c in validate_prospect_board(gap_board) if not c.passed]
+    assert len(gap_failed) == 1
+
+    # Duplicate prospect_key
+    dupe_board = [
+        _sample_prospect("p-1", "Alpha", "QB", class_rank=1),
+        _sample_prospect("p-1", "Beta", "RB", class_rank=2),
+    ]
+    dupe_failed = [c for c in validate_prospect_board(dupe_board) if not c.passed]
+    assert len(dupe_failed) == 1
+
+    # Invalid position (via model_construct)
+    bad_pos_board = [
+        _sample_prospect("p-1", "Kicker", "K", class_rank=1),
+    ]
+    pos_failed = [c for c in validate_prospect_board(bad_pos_board) if not c.passed]
+    assert len(pos_failed) == 1
+
+    # Inverted expected_pick_low > expected_pick_high
+    bad_range_board = [
+        _sample_prospect("p-1", "Alpha", "TE", class_rank=1, expected_pick_low=5, expected_pick_high=2),
+    ]
+    range_failed = [c for c in validate_prospect_board(bad_range_board) if not c.passed]
+    assert len(range_failed) == 1
+
+
+def _sample_mock_draft():
+    from ff.contracts import (
+        MockDraftResult,
+        MockPick,
+        PickOutlook,
+        PickProspectOdds,
+        ProspectLanding,
+    )
+
+    rosters = [
+        Roster(roster_id=1, team_name="Team A"),
+        Roster(roster_id=2, team_name="Team B"),
+    ]
+    illustrative = [
+        MockPick(
+            overall_pick=1,
+            round=1,
+            slot=1,
+            pick_label="1.01",
+            owner_roster_id=1,
+            owner_team="Team A",
+            original_team="Team A",
+            acquired=False,
+            prospect_key="p-1",
+            prospect_name="Alpha QB",
+            position="QB",
+            class_rank=1,
+            rationale="BPA",
+        ),
+        MockPick(
+            overall_pick=2,
+            round=1,
+            slot=2,
+            pick_label="1.02",
+            owner_roster_id=2,
+            owner_team="Team B",
+            original_team="Team B",
+            acquired=False,
+            prospect_key="p-2",
+            prospect_name="Beta RB",
+            position="RB",
+            class_rank=2,
+            rationale="Team need",
+        ),
+    ]
+    pick_outlooks = [
+        PickOutlook(
+            season="2026",
+            round=1,
+            owner_roster_id=1,
+            owner_team="Team A",
+            original_roster_id=1,
+            original_team="Team A",
+            expected_slot=1.0,
+            slot_low=1,
+            slot_high=1,
+            slot_odds={1: 1.0},
+            prospects=[
+                PickProspectOdds(
+                    prospect_key="p-1",
+                    name="Alpha QB",
+                    position="QB",
+                    class_rank=1,
+                    tier=1,
+                    avail_pct=1.0,
+                    taken_pct=0.85,
+                )
+            ],
+        ),
+    ]
+    landings = {
+        "p-1": ProspectLanding(
+            prospect_key="p-1",
+            name="Alpha QB",
+            position="QB",
+            class_rank=1,
+            p10_pick=1,
+            median_pick=1,
+            p90_pick=2,
+            top_teams=[("Team A", 0.85), ("Team B", 0.15)],
+        )
+    }
+    mock = MockDraftResult(
+        draft_year=2026,
+        source_label="ESPN",
+        sims=100,
+        rounds=2,
+        num_teams=2,
+        prospect_count=3,
+        truncated=True,
+        illustrative=illustrative,
+        pick_outlooks=pick_outlooks,
+        landings=landings,
+    )
+    return mock, rosters
+
+
+def test_validate_rookie_mock_valid_and_registered():
+    from ff.qa.engine import VALIDATOR_MAP
+    from ff.qa.validators import validate_rookie_mock
+
+    assert VALIDATOR_MAP["rookie_mock"] is validate_rookie_mock
+
+    mock, rosters = _sample_mock_draft()
+    assert all(c.passed for c in validate_rookie_mock(mock, rosters))
+
+
+def test_validate_rookie_mock_catches_invalid_invariants():
+    from ff.qa.validators import validate_rookie_mock
+
+    mock, rosters = _sample_mock_draft()
+
+    # Out-of-range probabilities (> 1.0 in avail_pct, < 0.0 in top_teams, > 1.0 in slot_odds)
+    bad_odds_outlook = mock.pick_outlooks[0].model_copy(
+        update={
+            "prospects": [
+                mock.pick_outlooks[0].prospects[0].model_copy(update={"avail_pct": 1.2}),
+            ]
+        }
+    )
+    bad_prob_avail = mock.model_copy(update={"pick_outlooks": [bad_odds_outlook]})
+    assert any(not c.passed for c in validate_rookie_mock(bad_prob_avail, rosters))
+
+    bad_slot_outlook = mock.pick_outlooks[0].model_copy(update={"slot_odds": {1: -0.1}})
+    bad_prob_slot = mock.model_copy(update={"pick_outlooks": [bad_slot_outlook]})
+    assert any(not c.passed for c in validate_rookie_mock(bad_prob_slot, rosters))
+
+    bad_landing = mock.landings["p-1"].model_copy(update={"top_teams": [("Team A", 1.5)]})
+    bad_prob_landing = mock.model_copy(update={"landings": {"p-1": bad_landing}})
+    assert any(not c.passed for c in validate_rookie_mock(bad_prob_landing, rosters))
+
+    # Duplicate prospect_key in illustrative
+    dupe_pick = mock.illustrative[1].model_copy(update={"prospect_key": "p-1"})
+    bad_dupe = mock.model_copy(update={"illustrative": [mock.illustrative[0], dupe_pick]})
+    assert any(not c.passed for c in validate_rookie_mock(bad_dupe, rosters))
+
+    # Unknown owner_roster_id in illustrative and in pick_outlooks
+    bad_ill_owner = mock.illustrative[0].model_copy(update={"owner_roster_id": 999})
+    bad_owner_mock = mock.model_copy(update={"illustrative": [bad_ill_owner, mock.illustrative[1]]})
+    assert any(not c.passed for c in validate_rookie_mock(bad_owner_mock, rosters))
+
+    bad_po_owner = mock.pick_outlooks[0].model_copy(update={"owner_roster_id": 999})
+    bad_po_mock = mock.model_copy(update={"pick_outlooks": [bad_po_owner]})
+    assert any(not c.passed for c in validate_rookie_mock(bad_po_mock, rosters))
+
+    # len(illustrative) > min(rounds * num_teams, prospect_count)
+    extra_pick = mock.illustrative[1].model_copy(update={"overall_pick": 3, "prospect_key": "p-3"})
+    too_many_picks = mock.model_copy(
+        update={
+            "prospect_count": 2,
+            "illustrative": [mock.illustrative[0], mock.illustrative[1], extra_pick],
+        }
+    )
+    assert any(not c.passed for c in validate_rookie_mock(too_many_picks, rosters))

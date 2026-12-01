@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, List, Optional, Sequence, Set, Tuple
 
 from ff.contracts import (
     ArbitrageMover,
@@ -11,8 +11,10 @@ from ff.contracts import (
     DraftFit,
     DraftPickInfo,
     Lineup,
+    MockDraftResult,
     NewsItem,
     NewsReview,
+    Prospect,
     Roster,
     RosterAudit,
     RosterSlot,
@@ -925,5 +927,99 @@ def validate_ask(
             passed=result_valid,
             message="" if result_valid else "Tool execution returned None",
         ))
+
+    return checks
+
+
+_VALID_PROSPECT_POSITIONS = {"QB", "RB", "WR", "TE"}
+
+
+def validate_prospect_board(board: Sequence[Prospect]) -> List[QACheck]:
+    """Validate upcoming rookie prospect board invariants."""
+    checks: List[QACheck] = []
+
+    ranks = sorted(p.class_rank for p in board)
+    expected_ranks = list(range(1, len(board) + 1))
+    ranks_ok = ranks == expected_ranks
+    checks.append(QACheck(
+        name="Prospect Board Contiguous Ranks",
+        passed=ranks_ok,
+        message="" if ranks_ok else f"class_rank values {ranks} do not form contiguous 1..{len(board)}",
+    ))
+
+    keys = [p.prospect_key for p in board]
+    keys_ok = len(keys) == len(set(keys)) and all(bool(k and k.strip()) for k in keys)
+    checks.append(QACheck(
+        name="Prospect Board Unique Keys",
+        passed=keys_ok,
+        message="" if keys_ok else "Duplicate or empty prospect_key in prospect board",
+    ))
+
+    pos_ok = all(p.position in _VALID_PROSPECT_POSITIONS for p in board)
+    checks.append(QACheck(
+        name="Prospect Board Valid Positions",
+        passed=pos_ok,
+        message="" if pos_ok else "Prospect board contains invalid skill position",
+    ))
+
+    ranges_ok = all(1 <= p.expected_pick_low <= p.expected_pick_high for p in board)
+    checks.append(QACheck(
+        name="Prospect Board Pick Range Valid",
+        passed=ranges_ok,
+        message="" if ranges_ok else "Prospect has invalid expected_pick_low/expected_pick_high range",
+    ))
+
+    return checks
+
+
+def validate_rookie_mock(mock: MockDraftResult, rosters: Sequence[Roster]) -> List[QACheck]:
+    """Validate rookie mock draft simulation invariants."""
+    checks: List[QACheck] = []
+
+    probs_ok = (
+        all(0.0 <= prob <= 1.0 for po in mock.pick_outlooks for prob in po.slot_odds.values())
+        and all(
+            0.0 <= ppo.avail_pct <= 1.0 and 0.0 <= ppo.taken_pct <= 1.0
+            for po in mock.pick_outlooks
+            for ppo in po.prospects
+        )
+        and all(
+            0.0 <= prob <= 1.0
+            for landing in mock.landings.values()
+            for _, prob in landing.top_teams
+        )
+    )
+    checks.append(QACheck(
+        name="Rookie Mock Probabilities In Range",
+        passed=probs_ok,
+        message="" if probs_ok else "Mock draft contains probability outside [0.0, 1.0]",
+    ))
+
+    ill_keys = [mp.prospect_key for mp in mock.illustrative]
+    no_dupes = len(ill_keys) == len(set(ill_keys))
+    checks.append(QACheck(
+        name="Rookie Mock Unique Illustrative Picks",
+        passed=no_dupes,
+        message="" if no_dupes else "Duplicate prospect_key in illustrative mock draft",
+    ))
+
+    valid_rids = {r.roster_id for r in rosters}
+    owners_ok = (
+        all(mp.owner_roster_id in valid_rids for mp in mock.illustrative)
+        and all(po.owner_roster_id in valid_rids for po in mock.pick_outlooks)
+    )
+    checks.append(QACheck(
+        name="Rookie Mock Owner Roster IDs Valid",
+        passed=owners_ok,
+        message="" if owners_ok else "Mock draft references unknown owner_roster_id",
+    ))
+
+    max_picks = min(mock.rounds * mock.num_teams, mock.prospect_count)
+    len_ok = len(mock.illustrative) <= max_picks
+    checks.append(QACheck(
+        name="Rookie Mock Illustrative Length Bound",
+        passed=len_ok,
+        message="" if len_ok else f"illustrative length ({len(mock.illustrative)}) exceeds bound ({max_picks})",
+    ))
 
     return checks
