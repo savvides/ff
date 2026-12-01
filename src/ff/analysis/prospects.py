@@ -165,40 +165,69 @@ def translate_espn_board(
     if not raw_prospects:
         return []
 
-    max_known_rank = max(
-        (
-            r
-            for p in raw_prospects
-            for r in (p.nfl_draft_pick, p.nfl_overall_rank)
-            if r is not None and r > 0
-        ),
-        default=0,
-    )
-    next_fallback = max_known_rank + 1
+    ranked_entries: List[Tuple[int, int, float, Prospect]] = []
+    unranked_entries: List[Tuple[int, Prospect]] = []
+    max_known_rank = 0
 
-    scored: List[Tuple[Tuple[float, int, str, int], Prospect]] = []
     for idx, p in enumerate(raw_prospects):
         if p.nfl_draft_pick is not None and p.nfl_draft_pick > 0:
             nfl_rank = p.nfl_draft_pick
         elif p.nfl_overall_rank is not None and p.nfl_overall_rank > 0:
             nfl_rank = p.nfl_overall_rank
         else:
-            nfl_rank = next_fallback
-            next_fallback += 1
+            unranked_entries.append((idx, p))
+            continue
 
-        base_score = 100.0 / (nfl_rank**0.55)
-        score = base_score * _format_multiplier(p.position, fmt)
-        updated = p.model_copy(
+        if nfl_rank > max_known_rank:
+            max_known_rank = nfl_rank
+        score = (100.0 / (nfl_rank**0.55)) * _format_multiplier(p.position, fmt)
+        ranked_entries.append((idx, nfl_rank, score, p))
+
+    ranked_sorted = sorted(
+        ranked_entries,
+        key=lambda item: (-item[2], item[1], item[3].prospect_key, item[0]),
+    )
+    ordered_prospects: List[Prospect] = [
+        p.model_copy(
             update={
                 "class_score": score,
                 "source": "espn",
                 "source_label": p.source_label or "ESPN",
             }
         )
-        scored.append(((-score, nfl_rank, p.prospect_key, idx), updated))
+        for _, _, score, p in ranked_sorted
+    ]
 
-    scored.sort(key=lambda item: item[0])
-    ordered = _dedup_by_key([prospect for _, prospect in scored])
+    if unranked_entries:
+        fallback_rank = max_known_rank + 1
+        base_unranked = 100.0 / (fallback_rank**0.55)
+        raw_unranked = [
+            (idx, base_unranked * _format_multiplier(p.position, fmt), p)
+            for idx, p in unranked_entries
+        ]
+        scale = 1.0
+        if ranked_entries:
+            min_ranked_score = min(item[2] for item in ranked_entries)
+            max_unranked_raw = max(item[1] for item in raw_unranked)
+            if max_unranked_raw > 0.0:
+                scale = min(1.0, (min_ranked_score * 0.85) / max_unranked_raw)
+
+        unranked_sorted = sorted(
+            raw_unranked,
+            key=lambda item: (-(item[1] * scale), item[2].prospect_key, item[0]),
+        )
+        ordered_prospects.extend(
+            p.model_copy(
+                update={
+                    "class_score": raw_score * scale,
+                    "source": "espn",
+                    "source_label": p.source_label or "ESPN",
+                }
+            )
+            for _, raw_score, p in unranked_sorted
+        )
+
+    ordered = _dedup_by_key(ordered_prospects)
     return _finalize_board(ordered, num_teams, rounds)
 
 

@@ -160,7 +160,7 @@ def test_translate_espn_board_sf_vs_1qb_and_tep():
 
     assert translate_espn_board([], sf_ppr, num_teams=12, rounds=3) == []
 
-    # Unranked ESPN prospects sort below ranked ones without failing
+    # Unranked ESPN prospects sort strictly below all ranked ones across positions
     with_unranked = [
         _espn_prospect("Ranked WR", "WR", nfl_overall_rank=5),
         _espn_prospect("Unranked WR", "WR", nfl_overall_rank=None),
@@ -168,6 +168,24 @@ def test_translate_espn_board_sf_vs_1qb_and_tep():
     unranked_board = translate_espn_board(with_unranked, one_qb_ppr, num_teams=12, rounds=3)
     assert [p.prospect_key for p in unranked_board] == ["ranked wr", "unranked wr"]
     assert unranked_board[1].class_score > 0.0
+
+    # Cross-position regression: ranked 1QB QB (0.62) & non-TEP TE (0.75) vs unranked Standard RB (1.45)
+    cross_pos = [
+        _espn_prospect("Unranked RB", "RB", nfl_overall_rank=None),
+        _espn_prospect("Unranked WR", "WR", nfl_overall_rank=None),
+        _espn_prospect("Ranked QB", "QB", nfl_overall_rank=10),
+        _espn_prospect("Ranked TE", "TE", nfl_overall_rank=8),
+    ]
+    cross_board = translate_espn_board(cross_pos, std_fmt, num_teams=12, rounds=3)
+    assert [p.prospect_key for p in cross_board] == [
+        "ranked te",
+        "ranked qb",
+        "unranked rb",
+        "unranked wr",
+    ]
+    assert all(p.class_score > 0.0 for p in cross_board)
+    scores = [p.class_score for p in cross_board]
+    assert scores == sorted(scores, reverse=True)
 
 
 def test_build_prospect_board_precedence_and_enrichment():
