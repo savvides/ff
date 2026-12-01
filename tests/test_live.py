@@ -328,3 +328,29 @@ def test_te_premium_reaches_both_markets_live():
         _skip_if_ktc_pool_gated(tep.secondary_html)
         pytest.fail("KTC live pool returned no TE values despite not being gated")
     assert bowers_tep.secondary_value > bowers_plain.secondary_value  # KTC TE+ tier
+
+
+def test_live_espn_draft_athletes_shape():
+    from ff.core.http import get_json
+    from ff.prospects.espn import ESPN_DRAFT_BASE, EspnDraftClient
+
+    state = SleeperClient().state()
+    next_year = int(state["season"]) + 1
+    payload = get_json(
+        f"{ESPN_DRAFT_BASE}/seasons/{next_year}/draft/athletes",
+        params={"limit": 5},
+        ttl=0,
+    )
+    assert isinstance(payload, dict)
+    items = payload.get("items")
+    assert isinstance(items, list) and items
+    assert all(isinstance(item, dict) and "$ref" in item for item in items)
+
+    first_ref = str(items[0]["$ref"]).replace("http://", "https://", 1)
+    athlete = get_json(first_ref, ttl=0)
+    assert isinstance(athlete, dict)
+    assert "position" in athlete
+    assert any(k in athlete for k in ("fullName", "displayName", "shortName"))
+
+    prospects = EspnDraftClient().fetch_prospects(next_year, fresh=True, max_athletes=10)
+    assert isinstance(prospects, list)

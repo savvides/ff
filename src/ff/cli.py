@@ -33,7 +33,8 @@ import re
 import statistics
 import subprocess
 import sys
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, NoReturn, Optional, Sequence, Set, Tuple
 
@@ -48,8 +49,11 @@ from rich.text import Text
 
 from ff import __version__
 from ff.analysis.fab import bid_summary, winning_bids
+from ff.analysis.picks import pick_tier
 from ff.analysis.plan import buy_candidates, sell_candidates, trade_stance
+from ff.analysis.prospects import build_prospect_board, simulate_rookie_mock
 from ff.analysis.compare import compare_players, resolve_player
+from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
 from ff.analysis.weekly_waivers import weekly_waivers
 from ff.analysis import (
     analyze_league_windows,
@@ -74,12 +78,34 @@ from ff.analysis import (
     value_roster,
     waiver_targets,
 )
-from ff.class_cli import class_app
-from ff.contracts import Asset, Lineup, NewsReview, Roster, RosterValuation, SeasonPhase, StandingProjection, TeamPicks, TeamWindow
+from ff.class_cli import (
+    _TAG_STYLES,
+    _clean_team_text,
+    _extract_roster_from_query,
+    _match_roster_by_query,
+    _parse_pick_query,
+    class_app,
+    resolve_pick_query,
+)
+from ff.contracts import (
+    Asset,
+    FuturePick,
+    Lineup,
+    NewsReview,
+    PickOutlook,
+    PickProspectOdds,
+    Roster,
+    RosterValuation,
+    SeasonPhase,
+    StandingProjection,
+    TeamPicks,
+    TeamWindow,
+)
 from ff.contracts.models import PlayerComparison, WeeklyWaivers
 from ff.core.config import Config, config_exists, load_config, save_config
 from ff.news import review_players
 from ff.projections import ProjectionsClient
+from ff.prospects import ProspectClient, ProspectStore
 from ff.qa import render_qa_footer, render_qa_full_report, run_qa
 from ff.services.llm.dispatcher import dispatch_tool
 from ff.services.llm.onboarding import onboard_user
@@ -406,6 +432,14 @@ class _LazyContext(dict):
             return self._sc.traded_picks(self._cfg.league_id)
         elif key == "season_sim":
             return _season_sim(self._cfg, self._sc, self._get_league(), self["rosters"])
+        elif key == "season_schedule":
+            if hasattr(self._sc, "matchups"):
+                return _season_schedule_data(self._cfg, self._sc, self._get_league(), self["rosters"])
+            settings = self._get_league().get("settings") or {}
+            return {}, [], int(settings.get("playoff_teams") or 6), bool(settings.get("league_average_match"))
+        elif key == "playoff_teams":
+            settings = self._get_league().get("settings") or {}
+            return int(settings.get("playoff_teams") or 6)
         elif key == "seasons":
             return self._get_pick_window()[0]
         elif key == "rounds":
@@ -1238,6 +1272,551 @@ def values(
 
 # --- trade ---------------------------------------------------------------
 
+_ORDINAL_ROUNDS = {1: "1st", 2: "2nd", 3: "3rd"}
+_CLASS_PRIORITY_ORDER = {"must": 0, "target": 1, "watch": 2, "fade": 3}
+
+
+def _ordinal_round(rnd: int) -> str:
+    return _ORDINAL_ROUNDS.get(rnd, f"{rnd}th")
+
+
+def _format_pick_token_label(pk: FuturePick, eff_tier: Optional[str]) -> str:
+    base = f"{pk.season} {_ordinal_round(pk.round)}"
+    return f"{base} ({eff_tier.capitalize()})" if eff_tier else base
+
+
+@dataclass
+class _TradePickLink:
+    side_label: str
+    display_label: str
+    season: int
+    round: int
+    original_roster_id: Optional[int] = None
+    team_linked: bool = False
+    slot: Optional[int] = None
+    tier: Optional[str] = None
+
+
+@dataclass
+class _TradePickContext:
+    has_league_data: bool
+    next_rookie_year: int
+    default_rounds: int
+    league: Optional[Dict[str, Any]] = None
+    rosters: Optional[List[Roster]] = None
+    valuations: Optional[List[RosterValuation]] = None
+    traded_picks: Optional[List[Dict[str, Any]]] = None
+    ledger: Optional[List[TeamPicks]] = None
+    links: Optional[List[_TradePickLink]] = None
+
+
+def _match_partner_roster(partner: str, rosters: Sequence[Roster]) -> Optional[Roster]:
+    explicit, _ = _extract_roster_from_query(partner, rosters)
+    if explicit is not None:
+        return explicit
+    return _match_roster_by_query(_clean_team_text(partner), rosters)
+
+
+def _season_sim_safe(
+    cfg: Config,
+    sc: SleeperClient,
+    league: Dict[str, Any],
+    rosters: List[Roster],
+) -> List[StandingProjection]:
+    if not hasattr(sc, "matchups"):
+        return []
+    try:
+        return _season_sim(cfg, sc, league, rosters)
+    except requests.exceptions.RequestException:
+        return []
+
+
+def _extract_pick_years_and_rounds(tokens: Sequence[str], default_year: int, default_rounds: int) -> Tuple[List[str], int]:
+    years = {str(default_year)}
+    max_round = max(1, default_rounds)
+    for tok in tokens:
+        for ym in re.findall(r"\b(20\d{2})\b", tok):
+            years.add(ym)
+        _, slot_pair, parsed_round, _, _, _ = _parse_pick_query(tok)
+        if parsed_round is not None:
+            max_round = max(max_round, parsed_round)
+        if slot_pair is not None:
+            max_round = max(max_round, slot_pair[0])
+    return sorted(years), max_round
+
+
+def _fallback_upcoming_links(
+    give_tokens: Sequence[str],
+    get_tokens: Sequence[str],
+    fallback_year: int,
+) -> List[_TradePickLink]:
+    links: List[_TradePickLink] = []
+    for side_label, side_tokens in (("You get", get_tokens), ("You give", give_tokens)):
+        for tok in side_tokens:
+            pk_norm = normalize_pick(tok)
+            if pk_norm and pk_norm.startswith(f"{fallback_year} "):
+                links.append(
+                    _TradePickLink(
+                        side_label=side_label,
+                        display_label=tok.strip(),
+                        season=fallback_year,
+                        round=1,
+                    )
+                )
+    return links
+
+
+def _resolve_trade_pick_tokens(
+    cfg: Config,
+    sc: SleeperClient,
+    book: ValueBook,
+    players_meta: Dict[str, Any],
+    give_tokens: List[str],
+    get_tokens: List[str],
+    partner: Optional[str],
+) -> Tuple[List[str], List[str], _TradePickContext]:
+    """Resolve team-prefixed or `--partner` pick tokens against `pick_ledger` before pricing."""
+    fallback_year = int(cfg.season) + 1 if cfg.season else date.today().year + 1
+    has_league_data = all(
+        hasattr(sc, attr) for attr in ("league", "rosters", "league_users", "drafts", "traded_picks")
+    )
+    if not has_league_data:
+        if partner and hasattr(sc, "rosters") and hasattr(sc, "league_users"):
+            try:
+                rosters_only = _league_rosters(cfg, sc)
+                if _match_partner_roster(partner, rosters_only) is None:
+                    _fail(f"could not find team matching '{partner}'.")
+            except requests.exceptions.RequestException:
+                pass
+        return give_tokens, get_tokens, _TradePickContext(
+            has_league_data=False,
+            next_rookie_year=fallback_year,
+            default_rounds=4,
+            links=_fallback_upcoming_links(give_tokens, get_tokens, fallback_year),
+        )
+
+    try:
+        league = sc.league(cfg.league_id) or {}
+        rosters = _league_rosters(cfg, sc)
+        seasons, default_rounds = _pick_window(sc, cfg, league, years=1)
+        next_rookie_year = int(seasons[0])
+        traded = sc.traded_picks(cfg.league_id)
+        valuations = value_all_rosters(rosters, book, players_meta)
+        ranks, _ = _finish_ranks(_season_sim_safe(cfg, sc, league, rosters), valuations)
+        ledger_seasons, ledger_rounds = _extract_pick_years_and_rounds(
+            [*get_tokens, *give_tokens], next_rookie_year, default_rounds
+        )
+        ledger = pick_ledger(
+            rosters,
+            traded,
+            book,
+            ranks,
+            seasons=ledger_seasons,
+            rounds=ledger_rounds,
+        )
+    except requests.exceptions.RequestException:
+        return give_tokens, get_tokens, _TradePickContext(
+            has_league_data=False,
+            next_rookie_year=fallback_year,
+            default_rounds=4,
+            links=_fallback_upcoming_links(give_tokens, get_tokens, fallback_year),
+        )
+
+    partner_roster: Optional[Roster] = None
+    if partner is not None:
+        partner_roster = _match_partner_roster(partner, rosters)
+        if partner_roster is None:
+            _fail(f"could not find team matching '{partner}'.")
+
+    ledger_by_rid = {tp.roster_id: tp for tp in ledger}
+    links = []
+
+    def _resolve_side(side_label: str, tokens: List[str], *, allow_partner: bool) -> List[str]:
+        out: List[str] = []
+        for raw_tok in tokens:
+            tok = raw_tok.strip()
+            existing = book.resolve(tok)
+            if existing is not None and not existing.is_pick:
+                out.append(tok)
+                continue
+
+            parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster = _parse_pick_query(
+                tok, rosters
+            )
+
+            target_roster: Optional[Roster] = None
+            is_team_prefixed = (
+                (explicit_roster is not None or bool(team_frag))
+                and parsed_round is not None
+                and slot_pair is None
+            )
+            is_partner_bare = (
+                allow_partner
+                and partner_roster is not None
+                and explicit_roster is None
+                and not team_frag
+                and slot_pair is None
+                and parsed_tier is None
+                and parsed_round is not None
+            )
+
+            if is_team_prefixed:
+                target_roster = (
+                    explicit_roster
+                    if explicit_roster is not None
+                    else _match_roster_by_query(team_frag, rosters)
+                )
+                if target_roster is None:
+                    console.print(f"[yellow]note: could not match team in '{tok}'; pricing without team link.[/]")
+                    out.append(tok)
+                    continue
+            elif is_partner_bare:
+                target_roster = partner_roster
+
+            if target_roster is not None and parsed_round is not None:
+                target_year = parsed_year if parsed_year is not None else next_rookie_year
+                tp = ledger_by_rid.get(target_roster.roster_id)
+                owned_matches: List[FuturePick] = []
+                if tp is not None:
+                    owned_matches = [
+                        pk
+                        for pk in tp.picks
+                        if pk.season == str(target_year) and pk.round == parsed_round
+                    ]
+                    if parsed_tier is not None:
+                        owned_matches = [
+                            pk
+                            for pk in owned_matches
+                            if (
+                                pk.tier
+                                or pick_tier(ranks.get(pk.original_roster_id), len(rosters))
+                            ) == parsed_tier
+                        ]
+
+                if not owned_matches:
+                    console.print(
+                        f"[yellow]note: {target_roster.team_name} currently owns no "
+                        f"{target_year} {_ordinal_round(parsed_round)} pick; pricing '{tok}' generically.[/]"
+                    )
+                    generic_lbl = f"{target_year} {_ordinal_round(parsed_round)}"
+                    if parsed_tier:
+                        generic_lbl += f" ({parsed_tier.capitalize()})"
+                    out.append(generic_lbl)
+                    if target_year == next_rookie_year:
+                        links.append(
+                            _TradePickLink(
+                                side_label=side_label,
+                                display_label=generic_lbl,
+                                season=target_year,
+                                round=parsed_round,
+                                tier=parsed_tier,
+                            )
+                        )
+                    continue
+
+                owned_matches.sort(
+                    key=lambda pk: (
+                        -pk.value,
+                        -(ranks.get(pk.original_roster_id) or 0),
+                        pk.original_roster_id,
+                    )
+                )
+                chosen = owned_matches[0]
+                has_sec_tiers = f"{chosen.season} {chosen.round} early" in book.secondary_map
+                eff_tier = chosen.tier or (
+                    pick_tier(ranks.get(chosen.original_roster_id), len(rosters))
+                    if has_sec_tiers
+                    else None
+                )
+                concrete_label = _format_pick_token_label(chosen, eff_tier)
+                origin = f"via {chosen.original_team}" if chosen.acquired else "own pick"
+                if len(owned_matches) > 1:
+                    console.print(
+                        f"[dim]{target_roster.team_name} owns {len(owned_matches)} "
+                        f"{target_year} {_ordinal_round(parsed_round)} picks; "
+                        f"using highest-value: {concrete_label} ({origin}).[/]"
+                    )
+                else:
+                    console.print(
+                        f"[dim]resolved '{tok}' -> {concrete_label} "
+                        f"({target_roster.team_name}, {origin})[/]"
+                    )
+                out.append(concrete_label)
+                if target_year == next_rookie_year:
+                    display_suffix = f" ({origin})" if chosen.acquired else ""
+                    links.append(
+                        _TradePickLink(
+                            side_label=side_label,
+                            display_label=f"{target_roster.team_name}'s {concrete_label}{display_suffix}",
+                            season=target_year,
+                            round=chosen.round,
+                            original_roster_id=chosen.original_roster_id,
+                            team_linked=True,
+                            tier=eff_tier,
+                        )
+                    )
+                continue
+
+            out.append(tok)
+            pk_norm = normalize_pick(tok)
+            if pk_norm and pk_norm.startswith(f"{next_rookie_year} "):
+                slot_m = re.match(r"20\d{2} pick (\d+)\.(\d+)$", pk_norm)
+                if slot_m:
+                    links.append(
+                        _TradePickLink(
+                            side_label=side_label,
+                            display_label=tok,
+                            season=next_rookie_year,
+                            round=int(slot_m.group(1)),
+                            slot=int(slot_m.group(2)),
+                        )
+                    )
+                else:
+                    rnd_m = re.match(r"20\d{2} (\d+)(?: (early|mid|late))?$", pk_norm)
+                    if rnd_m:
+                        links.append(
+                            _TradePickLink(
+                                side_label=side_label,
+                                display_label=tok,
+                                season=next_rookie_year,
+                                round=int(rnd_m.group(1)),
+                                tier=rnd_m.group(2),
+                            )
+                        )
+        return out
+
+    resolved_get = _resolve_side("You get", get_tokens, allow_partner=True)
+    resolved_give = _resolve_side("You give", give_tokens, allow_partner=False)
+    return resolved_give, resolved_get, _TradePickContext(
+        has_league_data=True,
+        next_rookie_year=next_rookie_year,
+        default_rounds=default_rounds,
+        league=league,
+        rosters=rosters,
+        valuations=valuations,
+        traded_picks=traded,
+        ledger=ledger,
+        links=links,
+    )
+
+
+def _aggregate_pick_outlooks(
+    outlooks: Sequence[PickOutlook],
+) -> Tuple[int, int, float, List[PickProspectOdds]]:
+    slot_low = min(po.slot_low for po in outlooks)
+    slot_high = max(po.slot_high for po in outlooks)
+    expected_slot = sum(po.expected_slot for po in outlooks) / len(outlooks)
+    if len(outlooks) == 1:
+        return slot_low, slot_high, expected_slot, list(outlooks[0].prospects)
+
+    n = len(outlooks)
+    agg: Dict[str, Tuple[PickProspectOdds, float, float]] = {}
+    for po in outlooks:
+        for ppo in po.prospects:
+            prev = agg.get(ppo.prospect_key)
+            if prev is None:
+                agg[ppo.prospect_key] = (ppo, ppo.avail_pct, ppo.taken_pct)
+            else:
+                agg[ppo.prospect_key] = (prev[0], prev[1] + ppo.avail_pct, prev[2] + ppo.taken_pct)
+
+    merged = [
+        base.model_copy(
+            update={
+                "avail_pct": round(avail_sum / n, 4),
+                "taken_pct": round(taken_sum / n, 4),
+            }
+        )
+        for base, avail_sum, taken_sum in agg.values()
+    ]
+    merged.sort(key=lambda p: (-p.taken_pct, -p.avail_pct, p.class_rank, p.prospect_key))
+    return slot_low, slot_high, expected_slot, merged
+
+
+def _render_upcoming_class_context(
+    cfg: Config,
+    sc: SleeperClient,
+    book: ValueBook,
+    players_meta: Dict[str, Any],
+    pick_ctx: _TradePickContext,
+    windows_list: Optional[Sequence[TeamWindow]],
+) -> None:
+    links = pick_ctx.links or []
+    if not links:
+        return
+    next_year = pick_ctx.next_rookie_year
+    if not pick_ctx.has_league_data or not pick_ctx.rosters or not pick_ctx.ledger or pick_ctx.league is None:
+        console.print(
+            f"[dim]Upcoming class context unavailable for {next_year} (league draft/pick data incomplete).[/]"
+        )
+        return
+
+    try:
+        rosters = pick_ctx.rosters
+        num_teams = len(rosters) or cfg.format.num_teams
+        max_round = max([pick_ctx.default_rounds] + [lk.round for lk in links])
+        store = ProspectStore(next_year)
+        bundle = ProspectClient(store=store).fetch_raw(
+            next_year,
+            source="auto",
+            retries=False,
+            book=book,
+            players_meta=players_meta,
+        )
+        board = build_prospect_board(
+            fmt=cfg.format,
+            num_teams=num_teams,
+            rounds=max_round,
+            source="auto",
+            espn_raw=bundle.espn_raw,
+            market_raw=bundle.market_raw,
+            import_raw=bundle.import_raw,
+            import_label=bundle.import_label,
+        )
+        if not board:
+            reason = "; ".join(bundle.warnings) if bundle.warnings else "no prospect board available"
+            console.print(f"[dim]Upcoming class context unavailable for {next_year} ({reason}).[/]")
+            return
+
+        targets = store.load_targets()
+        valuations = pick_ctx.valuations or value_all_rosters(rosters, book, players_meta)
+        if windows_list is not None:
+            windows_map = {w.roster_id: w for w in windows_list}
+        else:
+            windows_map = {
+                w.roster_id: w
+                for w in _league_windows(
+                    sc,
+                    cfg,
+                    book,
+                    rosters,
+                    valuations,
+                    league=pick_ctx.league,
+                    players_meta=players_meta,
+                    ledger=pick_ctx.ledger,
+                )
+            }
+
+        settings = pick_ctx.league.get("settings") or {}
+        playoff_teams = int(settings.get("playoff_teams") or 6)
+        draft_orders: List[List[int]] = []
+        if hasattr(sc, "matchups"):
+            try:
+                scores, remaining, po_teams, median = _season_schedule_data(cfg, sc, pick_ctx.league, rosters)
+                playoff_teams = po_teams
+                draft_orders = simulate_draft_orders(
+                    rosters,
+                    scores,
+                    remaining,
+                    playoff_teams=playoff_teams,
+                    median_game=median,
+                    sims=400,
+                    seed=0,
+                )
+            except requests.exceptions.RequestException:
+                draft_orders = []
+        if not draft_orders:
+            power_ranks = {v.roster_id: v.power_rank for v in valuations}
+            draft_orders = power_rank_draft_orders(power_ranks, sims=400, seed=0)
+
+        mock_res = simulate_rookie_mock(
+            board,
+            rosters,
+            valuations,
+            pick_ctx.traded_picks or [],
+            draft_orders,
+            pick_ctx.league.get("roster_positions") or [],
+            cfg.format,
+            draft_year=next_year,
+            rounds=max_round,
+            sims=400,
+            seed=0,
+            targets=targets,
+            windows=windows_map,
+            playoff_teams=playoff_teams,
+        )
+        run_qa("rookie_mock", mock=mock_res, rosters=rosters)
+    except Exception as exc:
+        console.print(f"[dim]Upcoming class context unavailable for {next_year} ({exc}).[/]")
+        return
+
+    outlook_by_key = {(po.round, po.original_roster_id): po for po in mock_res.pick_outlooks}
+    sections: List[str] = []
+    for lk in links:
+        matched_outlooks: List[PickOutlook] = []
+        if lk.team_linked and lk.original_roster_id is not None:
+            po = outlook_by_key.get((lk.round, lk.original_roster_id))
+            if po is not None:
+                matched_outlooks = [po]
+        elif lk.slot is not None:
+            q = f"{lk.season} {lk.round}.{lk.slot:02d}"
+            keys = resolve_pick_query(
+                q,
+                pick_ctx.ledger,
+                rosters,
+                draft_year=next_year,
+                outlooks=mock_res.pick_outlooks,
+            )
+            matched_outlooks = [outlook_by_key[k] for k in keys if k in outlook_by_key]
+        else:
+            q = f"{lk.season} {_ordinal_round(lk.round)}" + (f" {lk.tier}" if lk.tier else "")
+            keys = resolve_pick_query(
+                q,
+                pick_ctx.ledger,
+                rosters,
+                draft_year=next_year,
+                outlooks=mock_res.pick_outlooks,
+            )
+            matched_outlooks = [outlook_by_key[k] for k in keys if k in outlook_by_key]
+
+        if not matched_outlooks:
+            continue
+
+        slot_low, slot_high, expected_slot, prospect_odds = _aggregate_pick_outlooks(matched_outlooks)
+        slot_int = max(1, min(mock_res.num_teams, round(expected_slot)))
+        slot_line = f"Projected slot: {lk.round}.{slot_low:02d}-{lk.round}.{slot_high:02d} (~{lk.round}.{slot_int:02d})"
+        if lk.team_linked and matched_outlooks[0].bubble_note:
+            slot_line += f" | {matched_outlooks[0].bubble_note}"
+
+        realistic = [p for p in prospect_odds if p.avail_pct >= 0.25][:6]
+        if len(realistic) < 6:
+            seen_keys = {p.prospect_key for p in realistic}
+            for p in prospect_odds:
+                if p.avail_pct > 0.0 and p.prospect_key not in seen_keys:
+                    realistic.append(p)
+                    seen_keys.add(p.prospect_key)
+                    if len(realistic) >= 6:
+                        break
+        realistic.sort(key=lambda p: (-p.avail_pct, p.class_rank, p.prospect_key))
+
+        def _fmt_prospect(ppo: PickProspectOdds) -> str:
+            tag = ""
+            if ppo.priority in _TAG_STYLES:
+                tag = f" [{_TAG_STYLES[ppo.priority]}][{ppo.priority.upper()}][/]"
+            return f"{ppo.name}{tag} ({ppo.position}, {ppo.avail_pct:.0%} avail)"
+
+        likely_txt = ", ".join(_fmt_prospect(p) for p in realistic) or "-"
+        block_lines = [
+            f"[bold]{lk.side_label}:[/] {lk.display_label}",
+            f"  {slot_line}",
+            f"  Likely available: {likely_txt}",
+        ]
+        reachable = sorted(
+            (p for p in prospect_odds if p.priority in ("must", "target") and p.avail_pct >= 0.25),
+            key=lambda p: (_CLASS_PRIORITY_ORDER.get(p.priority or "", 9), -p.avail_pct, p.class_rank),
+        )
+        if reachable:
+            block_lines.append("  Reachable targets (>=25%): " + ", ".join(_fmt_prospect(p) for p in reachable))
+        sections.append("\n".join(block_lines))
+
+    if sections:
+        console.print(
+            Panel.fit(
+                "\n".join(sections),
+                title=f"Upcoming Class Context ({next_year} — {mock_res.source_label})",
+            )
+        )
+
+
 @app.command()
 @_guard
 def trade(
@@ -1253,6 +1832,14 @@ def trade(
         None, "--mode",
         help="Override window target for strategy filters: auto, contend, or rebuild.",
     ),
+    partner: Optional[str] = typer.Option(
+        None, "--partner",
+        help="Trade partner team/username for resolving bare round picks on --get.",
+    ),
+    no_prospects: bool = typer.Option(
+        False, "--no-prospects",
+        help="Skip the Upcoming Class Context panel.",
+    ),
 ) -> None:
     """Analyze a trade. Players and picks both count (e.g. --get '2027 1st')."""
     market = market.lower()
@@ -1265,8 +1852,12 @@ def trade(
     sec_arg = "ktc" if (market in ("dealer", "ktc") or ktc_file is not None) else ("none" if not include_secondary else "dp")
     # Live values for both markets: a verdict should match what the sites show now.
     book = _book(cfg, include_secondary=include_secondary, fresh=True, secondary=sec_arg, ktc_file=ktc_file)
-    give_tokens = [t for t in give.split(",") if t.strip()]
-    get_tokens = [t for t in get.split(",") if t.strip()]
+    give_tokens = [t.strip() for t in give.split(",") if t.strip()]
+    get_tokens = [t.strip() for t in get.split(",") if t.strip()]
+    players_meta = sc.players()
+    give_tokens, get_tokens, pick_ctx = _resolve_trade_pick_tokens(
+        cfg, sc, book, players_meta, give_tokens, get_tokens, partner
+    )
     # Surface any non-exact (fuzzy/surname) match so a substitution is never silent.
     subs = []
     for tok in get_tokens + give_tokens:
@@ -1274,7 +1865,6 @@ def trade(
         if a and not a.is_pick and normalize_name(tok) != normalize_name(a.name):
             subs.append((tok.strip(), a.name))
     # side_a = what you receive, side_b = what you give: delta>0 means you win.
-    players_meta = sc.players()
     evaluation, unresolved = analyze_trade(
         get_tokens, give_tokens, book, labels=("You get", "You give"),
         include_secondary=include_secondary,
@@ -1387,24 +1977,32 @@ def trade(
         _print_secondary_notes(book)
 
     my_window: Optional[TeamWindow] = None
+    windows: Optional[List[TeamWindow]] = None
     phase: Optional[SeasonPhase] = None
-    if cfg.user_id:
-        rosters = _league_rosters(cfg, sc)
+    if hasattr(sc, "state"):
+        phase = detect_season_phase(sc.state())
+    else:
+        phase = detect_season_phase(None)
+    if cfg.user_id and hasattr(sc, "rosters") and hasattr(sc, "league_users"):
+        rosters = pick_ctx.rosters if pick_ctx.rosters is not None else _league_rosters(cfg, sc)
         mine = _pick_roster(rosters, None, cfg.user_id)
         if mine is not None:
-            valuations = value_all_rosters(rosters, book, players_meta)
+            valuations = (
+                pick_ctx.valuations
+                if pick_ctx.valuations is not None
+                else value_all_rosters(rosters, book, players_meta)
+            )
             windows = _league_windows(
                 sc, cfg, book, rosters, valuations,
+                league=pick_ctx.league,
                 players_meta=players_meta,
                 mode_override=mode_clean,
                 target_roster_id=mine.roster_id,
                 window_mode=cfg.window_mode,
+                ledger=pick_ctx.ledger,
+                season_phase=phase,
             )
             my_window = next((w for w in windows if w.roster_id == mine.roster_id), None)
-            if my_window is not None:
-                phase = my_window.season_phase
-    if phase is None:
-        phase = detect_season_phase(sc.state())
     filters = evaluate_trade_filters(evaluation, my_window, phase)
     signal_styles = {
         "ALIGNED": "bold green",
@@ -1454,6 +2052,8 @@ def trade(
         news_rev = review_players(trade_pids, sc.players() or {}, "trade")
         render_news_review(news_rev, console)
         run_qa("news_review", review=news_rev)
+    if not no_prospects:
+        _render_upcoming_class_context(cfg, sc, book, players_meta, pick_ctx, windows)
     qa_rep = run_qa(
         "trade",
         evaluation=evaluation,
@@ -1470,6 +2070,8 @@ def _print_generic_pick_hints(cfg: Config, sc: SleeperClient, book: ValueBook,
     particular; when the market tiers that round, show what it is really worth."""
     keys = sorted({k for k in map(normalize_pick, tokens) if k and f"{k} early" in book.picks})
     if not keys:
+        return
+    if not (hasattr(sc, "traded_picks") and hasattr(sc, "rosters") and hasattr(sc, "league_users")):
         return
     league = sc.league(cfg.league_id) or {}
     rosters = _league_rosters(cfg, sc)

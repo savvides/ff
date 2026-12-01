@@ -1,13 +1,23 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from datetime import date
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ff.analysis import cleanup, fit, lineup, movers, picks, plan, roster, trade, waivers, window
 from ff.analysis.draft import available
 from ff.analysis.compare import compare_players, resolve_player
+from ff.analysis.prospects import (
+    build_class_strategy,
+    build_prospect_board,
+    compute_stock_moves,
+    simulate_rookie_mock,
+)
+from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
 from ff.analysis.weekly_waivers import weekly_waivers
-from ff.contracts import NewsReview, TradeEvaluation
+from ff.class_cli import _parse_pick_query, resolve_pick_query
+from ff.contracts import Format, NewsReview, PickOutlook, Prospect, ProspectTarget, TradeEvaluation
 from ff.news import review_players
+from ff.prospects import ProspectClient, ProspectStore
 from ff.services.llm.tools import ALLOWED_TOOLS
 from ff.values import ValueBook
 
@@ -191,6 +201,404 @@ def _compact_news_review(review: NewsReview, *, max_items: int = 2) -> Dict[str,
             for b in review.briefs
         ],
     }
+
+
+_VALID_CLASS_SOURCES = ("auto", "espn", "market", "import")
+_VALID_CLASS_POSITIONS = ("QB", "RB", "WR", "TE")
+
+
+def _validate_class_source(raw: Any) -> str:
+    clean = str(raw or "auto").strip().lower()
+    if clean not in _VALID_CLASS_SOURCES:
+        raise ValueError("source must be auto, espn, market, or import")
+    return clean
+
+
+def _validate_class_position(raw: Any) -> Optional[str]:
+    if raw is None or not str(raw).strip():
+        return None
+    clean = str(raw).strip().upper()
+    if clean not in _VALID_CLASS_POSITIONS:
+        raise ValueError("position must be QB, RB, WR, or TE")
+    return clean
+
+
+def _draft_class_year_and_rounds(ctx: Dict[str, Any], year: Any) -> Tuple[int, int]:
+    cfg = ctx.get("config")
+    sc = getattr(ctx, "_sc", None)
+    can_pick_window = sc is None or hasattr(sc, "drafts")
+    if year is not None:
+        draft_year = int(year)
+    elif "seasons" in ctx and ctx["seasons"]:
+        draft_year = int(ctx["seasons"][0])
+    elif can_pick_window and hasattr(ctx, "_sc"):
+        seasons = ctx.get("seasons") or []
+        draft_year = int(seasons[0]) if seasons else (int(cfg.season) + 1 if cfg and cfg.season else date.today().year + 1)
+    elif cfg and getattr(cfg, "season", None):
+        draft_year = int(cfg.season) + 1
+    else:
+        draft_year = date.today().year + 1
+
+    if "rounds" in ctx and ctx["rounds"]:
+        rounds_n = int(ctx["rounds"])
+    elif can_pick_window and hasattr(ctx, "_sc"):
+        rounds_n = int(ctx.get("rounds") or 4)
+    else:
+        rounds_n = 4
+    return draft_year, max(1, rounds_n)
+
+
+def _load_class_board(
+    ctx: Dict[str, Any],
+    *,
+    draft_year: int,
+    fmt: Format,
+    num_teams: int,
+    rounds_n: int,
+    source: str,
+) -> Tuple[ProspectStore, List[Prospect], List[str]]:
+    store = ProspectStore(draft_year)
+    book = ctx.get("value_book") if (source in ("auto", "market") or "value_book" in ctx) else None
+    players_meta = ctx.get("players_meta") if (source in ("auto", "market") or "players_meta" in ctx) else None
+    bundle = ProspectClient(store=store).fetch_raw(
+        draft_year,
+        source=source,
+        retries=False,
+        book=book,
+        players_meta=players_meta,
+    )
+    board = build_prospect_board(
+        fmt=fmt,
+        num_teams=num_teams,
+        rounds=rounds_n,
+        source=source,
+        espn_raw=bundle.espn_raw,
+        market_raw=bundle.market_raw,
+        import_raw=bundle.import_raw,
+        import_label=bundle.import_label,
+    )
+    return store, board, list(bundle.warnings)
+
+
+def _compact_pick_outlook(po: PickOutlook, *, max_prospects: int = 12) -> Dict[str, Any]:
+    top_rows = list(po.prospects[:max_prospects])
+    seen = {ppo.prospect_key for ppo in top_rows}
+    for ppo in po.prospects[max_prospects:]:
+        if ppo.priority is not None and ppo.avail_pct > 0.0 and ppo.prospect_key not in seen:
+            top_rows.append(ppo)
+            seen.add(ppo.prospect_key)
+    data = po.model_dump()
+    data["prospects"] = [ppo.model_dump() for ppo in top_rows]
+    return data
+
+
+def _run_class_mock_for_ctx(
+    ctx: Dict[str, Any],
+    *,
+    rosters: List[Any],
+    board: Sequence[Prospect],
+    targets: Sequence[ProspectTarget],
+    draft_year: int,
+    rounds_n: int,
+    sims: int,
+) -> Tuple[Any, List[Any], Dict[int, Any]]:
+    cfg = ctx.get("config")
+    fmt: Format = getattr(cfg, "format", None) or Format(num_teams=max(1, len(rosters)))
+    book = ctx.get("value_book") or ValueBook([])
+    players_meta = ctx.get("players_meta") or {}
+    valuations = roster.value_all_rosters(rosters, book, players_meta) if rosters else []
+
+    sc = getattr(ctx, "_sc", None)
+    traded_picks: List[Dict[str, Any]] = []
+    if "traded_picks" in ctx and ctx["traded_picks"] is not None:
+        traded_picks = list(ctx["traded_picks"])
+    elif sc is None or hasattr(sc, "traded_picks"):
+        traded_picks = list(ctx.get("traded_picks") or [])
+
+    windows_map: Dict[int, Any] = {}
+    if rosters:
+        mine = _find_roster(rosters, None, ctx) if cfg else None
+        wm = getattr(cfg, "window_mode", "auto") if cfg else "auto"
+        cfg_mode = wm if isinstance(wm, str) else "auto"
+        season_phase = window.detect_season_phase(ctx.get("state") if "state" in ctx else None)
+        windows = _compute_league_windows(
+            ctx,
+            rosters=rosters,
+            value_book=book,
+            players_meta=players_meta,
+            season_phase=season_phase,
+            target_roster_id=mine.roster_id if mine is not None else None,
+            window_mode=cfg_mode,
+        )
+        windows_map = {w.roster_id: w for w in windows}
+
+    draft_orders: List[List[int]] = []
+    playoff_teams = int(ctx.get("playoff_teams") or 6) if "playoff_teams" in ctx or hasattr(ctx, "_sc") else 6
+    if "draft_orders" in ctx and ctx["draft_orders"]:
+        draft_orders = [list(o) for o in ctx["draft_orders"]]
+    elif "season_schedule" in ctx or (hasattr(ctx, "_sc") and (sc is None or hasattr(sc, "matchups"))):
+        sched = ctx.get("season_schedule")
+        if isinstance(sched, tuple) and len(sched) == 4:
+            scores, remaining, po_teams, median = sched
+            playoff_teams = int(po_teams or playoff_teams)
+            draft_orders = simulate_draft_orders(
+                rosters,
+                scores,
+                remaining,
+                playoff_teams=playoff_teams,
+                median_game=median,
+                sims=sims,
+                seed=0,
+            )
+    if not draft_orders:
+        power_ranks = {v.roster_id: v.power_rank for v in valuations}
+        draft_orders = power_rank_draft_orders(power_ranks, sims=sims, seed=0)
+
+    mock_res = simulate_rookie_mock(
+        board,
+        rosters,
+        valuations,
+        traded_picks,
+        draft_orders,
+        ctx.get("roster_positions") or [],
+        fmt,
+        draft_year=draft_year,
+        rounds=rounds_n,
+        sims=sims,
+        seed=0,
+        targets=targets,
+        windows=windows_map,
+        playoff_teams=playoff_teams,
+    )
+    return mock_res, valuations, windows_map
+
+
+def _handle_draft_class_board(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    source = _validate_class_source(kwargs.get("source"))
+    pos_filter = _validate_class_position(kwargs.get("position"))
+    limit = int(kwargs.get("limit") or 25)
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+    targets_only = bool(kwargs.get("targets_only", False))
+    cfg = ctx.get("config")
+    fmt: Format = getattr(cfg, "format", None) or Format()
+    rosters = ctx.get("rosters") or []
+    num_teams = len(rosters) or fmt.num_teams
+    draft_year, rounds_n = _draft_class_year_and_rounds(ctx, kwargs.get("year"))
+    store, board, warnings = _load_class_board(
+        ctx,
+        draft_year=draft_year,
+        fmt=fmt,
+        num_teams=num_teams,
+        rounds_n=rounds_n,
+        source=source,
+    )
+    class_targets: List[ProspectTarget] = store.load_targets()
+    targets_by_key = {t.prospect_key: t for t in class_targets}
+    moves_by_key: Dict[str, Any] = {}
+    if board:
+        moves = compute_stock_moves(board, store.load_snapshots(), board[0].source)
+        moves_by_key = {m.prospect_key: m for m in moves}
+    display = sorted(
+        board,
+        key=lambda p: (
+            targets_by_key[p.prospect_key].my_rank
+            if (p.prospect_key in targets_by_key and targets_by_key[p.prospect_key].my_rank is not None)
+            else p.class_rank,
+            0
+            if (p.prospect_key in targets_by_key and targets_by_key[p.prospect_key].my_rank is not None)
+            else 1,
+            p.class_rank,
+        ),
+    )
+    if pos_filter is not None:
+        display = [p for p in display if p.position == pos_filter]
+    if targets_only:
+        display = [p for p in display if p.prospect_key in targets_by_key]
+    display = display[:limit]
+    return {
+        "draft_year": draft_year,
+        "source": board[0].source if board else source,
+        "source_label": board[0].source_label if board else "",
+        "total_count": len(board),
+        "warnings": warnings,
+        "prospects": [
+            {
+                "class_rank": p.class_rank,
+                "my_rank": targets_by_key[p.prospect_key].my_rank if p.prospect_key in targets_by_key else None,
+                "name": p.name,
+                "position": p.position,
+                "college": p.college,
+                "nfl_overall_rank": p.nfl_overall_rank,
+                "nfl_draft_round": p.nfl_draft_round,
+                "nfl_draft_pick": p.nfl_draft_pick,
+                "nfl_team": p.nfl_team,
+                "tier": p.tier,
+                "expected_pick_low": p.expected_pick_low,
+                "expected_pick_high": p.expected_pick_high,
+                "tag": targets_by_key[p.prospect_key].priority if p.prospect_key in targets_by_key else None,
+                "note": (targets_by_key[p.prospect_key].note or None) if p.prospect_key in targets_by_key else None,
+                "rank_delta": moves_by_key[p.prospect_key].rank_delta if p.prospect_key in moves_by_key else None,
+                "is_new": moves_by_key[p.prospect_key].is_new if p.prospect_key in moves_by_key else False,
+            }
+            for p in display
+        ],
+    }
+
+
+def _handle_draft_class_pick(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    query = str(kwargs.get("query") or "").strip()
+    if not query:
+        raise ValueError("query is required")
+    source = _validate_class_source(kwargs.get("source"))
+    sims = int(kwargs.get("sims") or 500)
+    if sims < 1:
+        raise ValueError("sims must be >= 1")
+    rosters = ctx.get("rosters") or []
+    if not rosters:
+        raise ValueError("league rosters are required")
+    cfg = ctx.get("config")
+    fmt = getattr(cfg, "format", None) or Format(num_teams=len(rosters))
+    draft_year, default_rounds = _draft_class_year_and_rounds(ctx, kwargs.get("year"))
+
+    book = ctx.get("value_book") or ValueBook([])
+    players_meta = ctx.get("players_meta") or {}
+    valuations = roster.value_all_rosters(rosters, book, players_meta)
+    sim = sorted(ctx.get("season_sim") or [], key=lambda p: p.draft_slot, reverse=True)
+    ranks: Dict[int, Optional[int]] = (
+        {p.roster_id: i for i, p in enumerate(sim, 1)}
+        if sim
+        else {v.roster_id: v.power_rank for v in valuations}
+    )
+    sc = getattr(ctx, "_sc", None)
+    traded_picks = (
+        list(ctx["traded_picks"])
+        if ("traded_picks" in ctx and ctx["traded_picks"] is not None)
+        else (list(ctx.get("traded_picks") or []) if (sc is None or hasattr(sc, "traded_picks")) else [])
+    )
+    ledger = picks.pick_ledger(
+        rosters,
+        traded_picks,
+        book,
+        ranks,
+        seasons=[str(draft_year)],
+        rounds=default_rounds,
+    )
+    _, _, parsed_round, _, _, _ = _parse_pick_query(query, rosters)
+    max_ledger_round = max(
+        (pk.round for tp in ledger for pk in tp.picks if pk.season == str(draft_year)),
+        default=1,
+    )
+    rounds_n = max(default_rounds, parsed_round or 1, max_ledger_round)
+    store, board, warnings = _load_class_board(
+        ctx,
+        draft_year=draft_year,
+        fmt=fmt,
+        num_teams=len(rosters),
+        rounds_n=rounds_n,
+        source=source,
+    )
+    if not board:
+        return {
+            "draft_year": draft_year,
+            "query": query,
+            "source_label": "",
+            "warnings": warnings,
+            "picks": [],
+        }
+    class_targets: List[ProspectTarget] = store.load_targets()
+    mock_res, _, _ = _run_class_mock_for_ctx(
+        ctx,
+        rosters=rosters,
+        board=board,
+        targets=class_targets,
+        draft_year=draft_year,
+        rounds_n=rounds_n,
+        sims=sims,
+    )
+    matches = resolve_pick_query(
+        query,
+        ledger,
+        rosters,
+        draft_year=draft_year,
+        outlooks=mock_res.pick_outlooks,
+    )
+    outlook_by_key = {(po.round, po.original_roster_id): po for po in mock_res.pick_outlooks}
+    matched_outlooks = [
+        _compact_pick_outlook(outlook_by_key[key])
+        for key in matches
+        if key in outlook_by_key
+    ]
+    return {
+        "draft_year": draft_year,
+        "query": query,
+        "source_label": mock_res.source_label,
+        "warnings": warnings,
+        "picks": matched_outlooks,
+    }
+
+
+def _handle_draft_class_strategy(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    source = _validate_class_source(kwargs.get("source"))
+    sims = int(kwargs.get("sims") or 500)
+    if sims < 1:
+        raise ValueError("sims must be >= 1")
+    rosters = ctx.get("rosters") or []
+    target_r = _require_roster(rosters, kwargs.get("team"), ctx)
+    cfg = ctx.get("config")
+    fmt = getattr(cfg, "format", None) or Format(num_teams=len(rosters))
+    draft_year, rounds_n = _draft_class_year_and_rounds(ctx, kwargs.get("year"))
+    store, board, warnings = _load_class_board(
+        ctx,
+        draft_year=draft_year,
+        fmt=fmt,
+        num_teams=len(rosters),
+        rounds_n=rounds_n,
+        source=source,
+    )
+    if not board:
+        return {
+            "draft_year": draft_year,
+            "team": target_r.team_name,
+            "source_label": "",
+            "window_label": "BALANCED",
+            "positional_holes": [],
+            "owned_picks": [],
+            "target_reachability": [],
+            "tier_cliffs": [],
+            "warnings": warnings,
+        }
+    class_targets: List[ProspectTarget] = store.load_targets()
+    mock_res, valuations, windows_map = _run_class_mock_for_ctx(
+        ctx,
+        rosters=rosters,
+        board=board,
+        targets=class_targets,
+        draft_year=draft_year,
+        rounds_n=rounds_n,
+        sims=sims,
+    )
+    my_val = next(v for v in valuations if v.roster_id == target_r.roster_id)
+    my_standings = fit.positional_standing(my_val, valuations, ctx.get("roster_positions") or [])
+    tw = windows_map.get(target_r.roster_id)
+    win_label = (
+        f"{tw.diagnosed} (target: {tw.effective_target})"
+        if tw is not None
+        else "BALANCED"
+    )
+    strat = build_class_strategy(
+        mock_res,
+        target_r.roster_id,
+        win_label,
+        my_standings,
+        class_targets,
+        board,
+    )
+    out = strat.model_dump()
+    out["team"] = target_r.team_name
+    out["warnings"] = warnings
+    out["owned_picks"] = [_compact_pick_outlook(po, max_prospects=8) for po in strat.owned_picks]
+    return out
 
 
 def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Any:
@@ -560,5 +968,14 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
             review_players([pid], players_meta, "lookup"),
             max_items=5,
         )
+
+    elif tool_name == "draft_class_board":
+        return _handle_draft_class_board(kwargs, ctx)
+
+    elif tool_name == "draft_class_pick":
+        return _handle_draft_class_pick(kwargs, ctx)
+
+    elif tool_name == "draft_class_strategy":
+        return _handle_draft_class_strategy(kwargs, ctx)
 
     raise ValueError(f"Unknown tool: {tool_name}")

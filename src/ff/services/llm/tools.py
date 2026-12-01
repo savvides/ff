@@ -180,6 +180,71 @@ TOOL_SCHEMAS = [
             },
             "required": ["player"]
         }
+    },
+    {
+        "name": "draft_class_board",
+        "description": (
+            "Get the ranked upcoming rookie draft class board for this league's scoring/format, "
+            "including tiers, projected pick ranges, watchlist tags, and recent stock movement."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "year": {"type": "integer", "description": "Draft class year (defaults to next rookie season)."},
+                "position": {"type": "string", "description": "Optional positional filter (QB, RB, WR, TE)."},
+                "limit": {"type": "integer", "description": "Number of prospects to return (default 25)."},
+                "source": {
+                    "type": "string",
+                    "enum": ["auto", "espn", "market", "import"],
+                    "description": "Board source override (default auto).",
+                },
+                "targets_only": {"type": "boolean", "description": "If true, return only watchlist targets."},
+            },
+        },
+    },
+    {
+        "name": "draft_class_pick",
+        "description": (
+            "Inspect simulated rookie draft slot range, playoff-bubble split, and prospect availability odds "
+            "for a draft slot ('1.06'), pick tier ('2027 1st mid'), or team/manager ('Troy Harris')."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Pick slot ('1.06'), tier ('2027 1st mid'), or team/manager ('Troy Harris').",
+                },
+                "year": {"type": "integer", "description": "Draft class year (defaults to next rookie season)."},
+                "source": {
+                    "type": "string",
+                    "enum": ["auto", "espn", "market", "import"],
+                    "description": "Board source override (default auto).",
+                },
+                "sims": {"type": "integer", "description": "Monte Carlo simulation trials (default 500)."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "draft_class_strategy",
+        "description": (
+            "Combine a team's competitive window, positional holes, owned upcoming rookie picks, "
+            "watchlist reachability and trade-up slots, and nearby positional tier cliffs."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "team": {"type": "string", "description": "Team name or roster owner (defaults to your team)."},
+                "year": {"type": "integer", "description": "Draft class year (defaults to next rookie season)."},
+                "source": {
+                    "type": "string",
+                    "enum": ["auto", "espn", "market", "import"],
+                    "description": "Board source override (default auto).",
+                },
+                "sims": {"type": "integer", "description": "Monte Carlo simulation trials (default 500)."},
+            },
+        },
     }
 ]
 
