@@ -320,7 +320,12 @@ def _run_class_mock_for_ctx(
         mine = _find_roster(rosters, None, ctx) if cfg else None
         wm = getattr(cfg, "window_mode", "auto") if cfg else "auto"
         cfg_mode = wm if isinstance(wm, str) else "auto"
-        season_phase = window.detect_season_phase(ctx.get("state") if "state" in ctx else None)
+        raw_state = (
+            ctx.get("state")
+            if ("state" in ctx or sc is None or hasattr(sc, "state"))
+            else None
+        )
+        season_phase = window.detect_season_phase(raw_state)
         windows = _compute_league_windows(
             ctx,
             rosters=rosters,

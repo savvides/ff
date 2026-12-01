@@ -558,3 +558,129 @@ def test_dispatch_draft_class_tools(monkeypatch) -> None:
         dispatch_tool("draft_class_board", {"source": "bogus"}, ctx)
     with pytest.raises(ValueError, match="position"):
         dispatch_tool("draft_class_board", {"position": "EDGE"}, ctx)
+
+
+def test_dispatch_draft_class_reads_lazy_state_context(monkeypatch) -> None:
+    from ff.cli import _analysis_ctx
+    from ff.contracts import Asset, Format, Prospect
+    from ff.core.config import Config
+    from ff.prospects.client import RawProspectBundle
+    from ff.services.llm.dispatcher import dispatch_tool
+    from ff.values import ValueBook
+    import ff.analysis.window as window_mod
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        format=Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=2, ppr=1.0, tep=0.5),
+        user_id="u1",
+        user_name="alice",
+    )
+    book = ValueBook(
+        [
+            Asset(id="p1", name="Caleb Williams", position="QB", age=24, value=6200),
+            Asset(id="p2", name="Josh Allen", position="QB", age=30, value=9500),
+            Asset(id="2027 1 mid", name="2027 1st (Mid)", kind="pick", position="PICK", value=3200),
+        ],
+        fmt=cfg.format,
+    )
+    espn_prospects = [
+        Prospect(prospect_key="jeremiah smith", name="Jeremiah Smith", position="WR", draft_year=2027,
+                 espn_id="101", college="Ohio State", nfl_overall_rank=1, source="espn", source_label="ESPN"),
+        Prospect(prospect_key="arch manning", name="Arch Manning", position="QB", draft_year=2027,
+                 espn_id="102", college="Texas", nfl_overall_rank=2, source="espn", source_label="ESPN"),
+    ]
+
+    class StubProspectClient:
+        def __init__(self, store=None, espn_client=None):
+            self.store = store
+
+        def fetch_raw(self, draft_year, *, source="auto", fresh=False, retries=True, **kwargs):
+            return RawProspectBundle(espn_raw=list(espn_prospects))
+
+    state_calls: list[int] = []
+    seen_states: list[object] = []
+    orig_detect = window_mod.detect_season_phase
+
+    def spy_detect(state=None, today=None):
+        seen_states.append(state)
+        return orig_detect(state, today=today)
+
+    class LazySleeper:
+        def state(self):
+            state_calls.append(1)
+            return {"season": "2026", "season_type": "regular", "week": 8}
+
+        def league(self, lid):
+            return {
+                "league_id": lid,
+                "season": "2026",
+                "roster_positions": ["QB", "RB", "WR", "TE", "FLEX"],
+                "settings": {"draft_rounds": 1, "playoff_teams": 1},
+            }
+
+        def rosters(self, lid):
+            return [
+                {"roster_id": 1, "owner_id": "u1", "players": ["p1"], "settings": {"wins": 1, "losses": 1}},
+                {"roster_id": 2, "owner_id": "u2", "players": ["p2"], "settings": {"wins": 2, "losses": 0}},
+            ]
+
+        def league_users(self, lid):
+            return [
+                {"user_id": "u1", "display_name": "alice", "metadata": {"team_name": "Dynasty Warriors"}},
+                {"user_id": "u2", "display_name": "troy", "metadata": {"team_name": "Troy Harris"}},
+            ]
+
+        def players(self):
+            return {}
+
+        def traded_picks(self, lid):
+            return []
+
+        def drafts(self, lid):
+            return [{"draft_id": "D1", "season": "2026", "status": "complete", "settings": {"rounds": 1}}]
+
+        def matchups(self, lid, week, *, ttl=0):
+            return []
+
+    monkeypatch.setattr("ff.services.llm.dispatcher.ProspectClient", StubProspectClient)
+    monkeypatch.setattr("ff.services.llm.dispatcher.window.detect_season_phase", spy_detect)
+
+    for tool_name, kw in (
+        ("draft_class_strategy", {"sims": 20}),
+        ("draft_class_pick", {"query": "Troy Harris 2027 1st", "sims": 20}),
+    ):
+        state_calls.clear()
+        seen_states.clear()
+        lazy_ctx = _analysis_ctx(cfg, LazySleeper())
+        lazy_ctx["value_book"] = book
+        assert "state" not in lazy_ctx
+        dispatch_tool(tool_name, kw, lazy_ctx)
+        assert len(state_calls) == 1
+        assert seen_states == [{"season": "2026", "season_type": "regular", "week": 8}]
+
+    # Minimal SleeperClient lacking `state` degrades safely to detect_season_phase(None)
+    class NoStateSleeper:
+        def league(self, lid):
+            return {
+                "league_id": lid,
+                "season": "2026",
+                "roster_positions": ["QB", "WR"],
+                "settings": {"draft_rounds": 1, "playoff_teams": 1},
+            }
+
+        def rosters(self, lid):
+            return [{"roster_id": 1, "owner_id": "u1", "players": ["p1"]}]
+
+        def league_users(self, lid):
+            return [{"user_id": "u1", "display_name": "alice", "metadata": {"team_name": "Dynasty Warriors"}}]
+
+        def players(self):
+            return {}
+
+    seen_states.clear()
+    minimal_ctx = _analysis_ctx(cfg, NoStateSleeper())
+    minimal_ctx["value_book"] = book
+    res_min = dispatch_tool("draft_class_strategy", {"sims": 20}, minimal_ctx)
+    assert res_min["draft_year"] == 2027
+    assert seen_states == [None]
