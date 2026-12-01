@@ -3,10 +3,16 @@ from __future__ import annotations
 import json
 
 import pytest
+import requests
+import responses
 
-from ff.contracts import Prospect, ProspectSnapshot
+from ff.contracts import Asset, Format, Prospect, ProspectSnapshot
+from ff.prospects.client import ProspectClient, RawProspectBundle
+from ff.prospects.espn import ESPN_DRAFT_BASE, EspnDraftClient
 from ff.prospects.importer import parse_board_file
+from ff.prospects.market import extract_market_rookies
 from ff.prospects.store import ProspectStore
+from ff.values import ValueBook
 
 
 def test_store_targets_and_snapshot_dedup(ff_home):
@@ -186,3 +192,386 @@ def test_importer_json_list_and_dict(tmp_path):
     assert dict_skipped == 1
     assert [p.prospect_key for p in dict_prospects] == ["jeremiah smith", "bryce underwood"]
     assert dict_prospects[1].college == "Michigan"
+
+
+@responses.activate
+def test_espn_pagination_filters_offense_and_survives_broken_ref(ff_home):
+    list_url = f"{ESPN_DRAFT_BASE}/seasons/2027/draft/athletes"
+    wr_ref = "http://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/101"
+    edge_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/102"
+    qb_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/103"
+    broken_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/104"
+
+    pos_wr = "http://sports.core.api.espn.com/v2/sports/football/leagues/nfl/positions/1"
+    pos_edge = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/positions/32"
+    pos_qb = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/positions/8"
+    college_osu = "http://sports.core.api.espn.com/v2/sports/football/leagues/college-football/teams/194"
+
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        json={
+            "count": 4,
+            "pageIndex": 1,
+            "pageSize": 100,
+            "pageCount": 2,
+            "items": [{"$ref": wr_ref}, {"$ref": edge_ref}],
+        },
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=2",
+        json={
+            "count": 4,
+            "pageIndex": 2,
+            "pageSize": 100,
+            "pageCount": 2,
+            "items": [{"$ref": qb_ref}, {"$ref": broken_ref}],
+        },
+        status=200,
+    )
+
+    responses.add(
+        responses.GET,
+        wr_ref.replace("http://", "https://"),
+        json={
+            "id": "101",
+            "fullName": "Jeremiah Smith",
+            "displayHeight": "6' 3\"",
+            "displayWeight": "215 lbs",
+            "position": {"$ref": pos_wr},
+            "college": {"$ref": college_osu},
+            "attributes": [
+                {"name": "overall", "abbreviation": "OVR RK", "displayValue": "1", "value": 1.0},
+                {"name": "position", "abbreviation": "POS RK", "displayValue": "1", "value": 1.0},
+                {"name": "grade", "abbreviation": "GRADE", "displayValue": "95", "value": 95.0},
+            ],
+        },
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        edge_ref,
+        json={
+            "id": "102",
+            "fullName": "Colin Simmons",
+            "position": {"$ref": pos_edge},
+            "attributes": [
+                {"name": "overall", "abbreviation": "OVR RK", "displayValue": "2", "value": 2.0},
+                {"name": "position", "abbreviation": "POS RK", "displayValue": "1", "value": 1.0},
+            ],
+        },
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        qb_ref,
+        json={
+            "id": "103",
+            "fullName": "Arch Manning",
+            "position": {"$ref": pos_qb},
+            "attributes": [
+                {"name": "overall", "abbreviation": "OVR RK", "displayValue": "4", "value": 4.0},
+                {"name": "position", "abbreviation": "POS RK", "displayValue": "1", "value": 1.0},
+            ],
+        },
+        status=200,
+    )
+    responses.add(responses.GET, broken_ref, status=500)
+
+    responses.add(
+        responses.GET,
+        pos_wr.replace("http://", "https://"),
+        json={"id": "1", "abbreviation": "WR", "displayName": "Wide Receiver"},
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        pos_edge,
+        json={"id": "32", "abbreviation": "EDGE", "displayName": "Edge Rusher"},
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        pos_qb,
+        json={"id": "8", "abbreviation": "QB", "displayName": "Quarterback"},
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        college_osu.replace("http://", "https://"),
+        json={"id": "194", "location": "Ohio State", "name": "Buckeyes", "shortDisplayName": "Ohio State"},
+        status=200,
+    )
+
+    prospects = EspnDraftClient().fetch_prospects(2027, retries=False)
+    assert [p.prospect_key for p in prospects] == ["jeremiah smith", "arch manning"]
+
+    wr, qb = prospects
+    assert wr.espn_id == "101"
+    assert wr.position == "WR"
+    assert wr.college == "Ohio State"
+    assert wr.height == "6' 3\""
+    assert wr.weight == "215 lbs"
+    assert wr.nfl_overall_rank == 1
+    assert wr.nfl_pos_rank == 1
+    assert wr.nfl_grade == 95.0
+    assert wr.source == "espn"
+    assert wr.source_label == "ESPN"
+
+    assert qb.espn_id == "103"
+    assert qb.position == "QB"
+    assert qb.nfl_overall_rank == 4
+    assert qb.nfl_pos_rank == 1
+    assert qb.college is None
+
+
+@responses.activate
+def test_espn_drafted_pick_ref_caching_and_broken_college(ff_home):
+    list_url = f"{ESPN_DRAFT_BASE}/seasons/2027/draft/athletes"
+    a1_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/201"
+    a2_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/202"
+    pos_wr = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/positions/1"
+    college_bama = "https://sports.core.api.espn.com/v2/sports/football/leagues/college-football/teams/333"
+    college_broken = "https://sports.core.api.espn.com/v2/sports/football/leagues/college-football/teams/999"
+    pick_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/rounds/1/picks/5"
+    team_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/teams/5"
+
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        json={"count": 2, "pageIndex": 1, "pageCount": 1, "items": [{"$ref": a1_ref}, {"$ref": a2_ref}]},
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        a1_ref,
+        json={
+            "id": "201",
+            "fullName": "Ryan Williams",
+            "position": {"$ref": pos_wr},
+            "college": {"$ref": college_bama},
+            "pick": {"$ref": pick_ref},
+            "attributes": [
+                {"abbreviation": "OVR RK", "displayValue": "5", "value": 5.0},
+                {"abbreviation": "POS RK", "displayValue": "2", "value": 2.0},
+            ],
+        },
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        a2_ref,
+        json={
+            "id": "202",
+            "fullName": "Cam Coleman",
+            "position": {"$ref": pos_wr},
+            "college": {"$ref": college_broken},
+            "attributes": [
+                {"abbreviation": "OVR RK", "displayValue": "--", "value": 0.0},
+            ],
+        },
+        status=200,
+    )
+    responses.add(responses.GET, pos_wr, json={"abbreviation": "WR"}, status=200)
+    responses.add(responses.GET, college_bama, json={"location": "Alabama", "name": "Crimson Tide"}, status=200)
+    responses.add(responses.GET, college_broken, status=404)
+    responses.add(
+        responses.GET,
+        pick_ref,
+        json={"round": 1, "pick": 5, "overall": 5, "team": {"$ref": team_ref}},
+        status=200,
+    )
+    responses.add(responses.GET, team_ref, json={"abbreviation": "CLE"}, status=200)
+
+    prospects = EspnDraftClient().fetch_prospects(2027, retries=False)
+    assert [p.prospect_key for p in prospects] == ["ryan williams", "cam coleman"]
+    assert prospects[0].nfl_draft_round == 1
+    assert prospects[0].nfl_draft_pick == 5
+    assert prospects[0].nfl_team == "CLE"
+    assert prospects[0].college == "Alabama"
+    assert prospects[1].college is None
+    assert prospects[1].nfl_overall_rank is None
+
+    # Position $ref was shared by both WRs and cached in-memory for the call.
+    pos_calls = [c for c in responses.calls if c.request.url == pos_wr]
+    assert len(pos_calls) == 1
+
+
+def test_extract_market_rookies_threshold_and_dp_join():
+    # Fewer than 10 rookies still returns the detected list (caller checks >= 10).
+    book = ValueBook(
+        [
+            Asset(id="9001", name="Jeremiah Smith", position="WR", value=7200, secondary_value=7000),
+            Asset(id="9002", name="Prior Rookie", position="RB", value=5100),
+            Asset(id="9003", name="Ryan Williams", position="WR", value=5800),
+        ]
+    )
+    players_meta = {
+        "9001": {
+            "full_name": "Jeremiah Smith",
+            "position": "WR",
+            "years_exp": 0,
+            "college": "Ohio State",
+            "metadata": {"rookie_year": "2027"},
+        },
+        "9002": {
+            "full_name": "Prior Rookie",
+            "position": "RB",
+            "years_exp": 0,
+            "metadata": {"rookie_year": "2026"},
+        },
+    }
+    dp_csv = (
+        '"player","pos","team","age","draft_year","ecr_1qb","ecr_2qb","ecr_pos","value_1qb","value_2qb","scrape_date","fp_id"\n'
+        '"Jeremiah Smith","WR","CIN",21.2,2027,8.0,10.0,4.0,6900,6800,"2027-05-01","101"\n'
+        '"Ryan Williams","WR","BUF",20.4,2027,18.0,22.0,9.0,5500,5400,"2027-05-01","102"\n'
+        '"Jadan Baugh","RB","KC",21.5,2027,35.0,40.0,15.0,3200,3100,"2027-05-01","103"\n'
+        '"2027 1st","PICK",,, ,40.0,30.0,,3000,3200,"2027-05-01",\n'
+        '"Old Vet","QB","DAL",29.0,2020,25.0,12.0,10.0,1200,2600,"2027-05-01","104"\n'
+    )
+
+    rookies = extract_market_rookies(
+        2027, book, players_meta, dp_csv_text=dp_csv, fmt=Format(superflex=True)
+    )
+    assert len(rookies) == 3
+    assert len(rookies) < 10
+    assert [p.prospect_key for p in rookies] == ["jeremiah smith", "ryan williams", "jadan baugh"]
+
+    smith, williams, baugh = rookies
+    assert smith.source == "market"
+    assert smith.market_value == 7200
+    assert smith.secondary_value == 7000
+    assert smith.sleeper_id == "9001"
+    assert smith.college == "Ohio State"
+    assert smith.nfl_team == "CIN"
+
+    # Ryan Williams came from DP join + book ValueBook without needing Sleeper meta
+    assert williams.market_value == 5800
+    assert williams.secondary_value == 5400
+
+    # Jadan Baugh came strictly from DP CSV
+    assert baugh.market_value == 3100
+    assert baugh.secondary_value == 3100
+    assert baugh.nfl_team == "KC"
+
+    # 1QB format picks value_1qb from DP when not in ValueBook
+    rookies_1qb = extract_market_rookies(
+        2027, None, None, dp_csv_text=dp_csv, fmt=Format(superflex=False)
+    )
+    assert [p.market_value for p in rookies_1qb] == [6900, 5500, 3200]
+
+
+@responses.activate
+def test_prospect_client_offline_warning(ff_home):
+    list_url = f"{ESPN_DRAFT_BASE}/seasons/2027/draft/athletes"
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        body=requests.exceptions.ConnectionError("network unreachable"),
+    )
+
+    store = ProspectStore(2027)
+    bundle = ProspectClient(store=store).fetch_raw(2027, retries=False)
+    assert isinstance(bundle, RawProspectBundle)
+    assert bundle.espn_raw == []
+    assert bundle.market_raw == []
+    assert bundle.import_raw == []
+    assert len(bundle.warnings) == 1
+    assert "espn" in bundle.warnings[0].lower()
+
+    # Imported board still loads even when ESPN is offline.
+    store.save_imported_board(
+        "MyBoard",
+        [
+            Prospect(
+                prospect_key="jeremiah smith",
+                name="Jeremiah Smith",
+                position="WR",
+                draft_year=2027,
+                imported_rank=1,
+                source="import",
+                source_label="MyBoard",
+            )
+        ],
+    )
+    bundle_with_import = ProspectClient(store=store).fetch_raw(2027, retries=False)
+    assert bundle_with_import.espn_raw == []
+    assert bundle_with_import.import_label == "MyBoard"
+    assert [p.prospect_key for p in bundle_with_import.import_raw] == ["jeremiah smith"]
+    assert len(bundle_with_import.warnings) == 1
+
+
+@responses.activate
+def test_prospect_client_source_modes_and_max_athletes(ff_home):
+    import ff.prospects as prospects_pkg
+
+    assert set(prospects_pkg.__all__) == {
+        "EspnDraftClient",
+        "ProspectClient",
+        "ProspectStore",
+        "RawProspectBundle",
+        "extract_market_rookies",
+        "parse_board_file",
+    }
+
+    list_url = f"{ESPN_DRAFT_BASE}/seasons/2027/draft/athletes"
+    a1_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/301"
+    a2_ref = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/302"
+    pos_wr = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/positions/1"
+
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        json={"count": 2, "pageIndex": 1, "pageCount": 1, "items": [{"$ref": a1_ref}, {"$ref": a2_ref}]},
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        a1_ref,
+        json={"id": "301", "fullName": "Jeremiah Smith", "position": {"$ref": pos_wr}},
+        status=200,
+    )
+    responses.add(responses.GET, pos_wr, json={"abbreviation": "WR"}, status=200)
+
+    # max_athletes=1 truncates before fetching a2_ref
+    capped = EspnDraftClient().fetch_prospects(2027, retries=False, max_athletes=1)
+    assert [p.prospect_key for p in capped] == ["jeremiah smith"]
+
+    store = ProspectStore(2027)
+    store.save_imported_board(
+        "FullMeta",
+        [
+            Prospect(
+                prospect_key="jeremiah smith",
+                name="Jeremiah Smith",
+                position="WR",
+                draft_year=2027,
+                college="Ohio State",
+                height="6' 3\"",
+                weight="215 lbs",
+                nfl_overall_rank=1,
+                nfl_draft_pick=1,
+                imported_rank=1,
+                source="import",
+                source_label="FullMeta",
+            )
+        ],
+    )
+    # source="import" with complete metadata skips ESPN and market detection
+    imp_bundle = ProspectClient(store=store).fetch_raw(2027, source="import", retries=False)
+    assert imp_bundle.import_label == "FullMeta"
+    assert len(imp_bundle.import_raw) == 1
+    assert imp_bundle.espn_raw == []
+    assert imp_bundle.market_raw == []
+    assert imp_bundle.warnings == []
+
+    # source="espn" ignores import_raw and market_raw
+    espn_bundle = ProspectClient(store=store).fetch_raw(2027, source="espn", retries=False)
+    assert [p.prospect_key for p in espn_bundle.espn_raw] == ["jeremiah smith"]
+    assert espn_bundle.import_raw == []
+    assert espn_bundle.market_raw == []
+
+    with pytest.raises(ValueError):
+        ProspectClient(store=store).fetch_raw(2027, source="bogus")
