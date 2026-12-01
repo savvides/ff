@@ -91,6 +91,7 @@ from ff.contracts import (
     Asset,
     FuturePick,
     Lineup,
+    MockDraftResult,
     NewsReview,
     PickOutlook,
     PickProspectOdds,
@@ -1331,8 +1332,10 @@ def _season_sim_safe(
         return []
 
 
-def _extract_pick_years_and_rounds(tokens: Sequence[str], default_year: int, default_rounds: int) -> Tuple[List[str], int]:
-    years = {str(default_year)}
+def _extract_pick_years_and_rounds(
+    tokens: Sequence[str], default_years: Sequence[str], default_rounds: int
+) -> Tuple[List[str], int]:
+    years = {str(y) for y in default_years}
     max_round = max(1, default_rounds)
     for tok in tokens:
         for ym in re.findall(r"\b(20\d{2})\b", tok):
@@ -1398,13 +1401,13 @@ def _resolve_trade_pick_tokens(
     try:
         league = sc.league(cfg.league_id) or {}
         rosters = _league_rosters(cfg, sc)
-        seasons, default_rounds = _pick_window(sc, cfg, league, years=1)
-        next_rookie_year = int(seasons[0])
+        seasons_2yr, default_rounds = _pick_window(sc, cfg, league, years=2)
+        next_rookie_year = int(seasons_2yr[0])
         traded = sc.traded_picks(cfg.league_id)
         valuations = value_all_rosters(rosters, book, players_meta)
         ranks, _ = _finish_ranks(_season_sim_safe(cfg, sc, league, rosters), valuations)
         ledger_seasons, ledger_rounds = _extract_pick_years_and_rounds(
-            [*get_tokens, *give_tokens], next_rookie_year, default_rounds
+            [*get_tokens, *give_tokens], seasons_2yr, default_rounds
         )
         ledger = pick_ledger(
             rosters,
@@ -1494,9 +1497,10 @@ def _resolve_trade_pick_tokens(
                         ]
 
                 if not owned_matches:
+                    tier_desc = f"{parsed_tier} " if parsed_tier else ""
                     console.print(
                         f"[yellow]note: {target_roster.team_name} currently owns no "
-                        f"{target_year} {_ordinal_round(parsed_round)} pick; pricing '{tok}' generically.[/]"
+                        f"{target_year} {tier_desc}{_ordinal_round(parsed_round)} pick; pricing '{tok}' generically.[/]"
                     )
                     generic_lbl = f"{target_year} {_ordinal_round(parsed_round)}"
                     if parsed_tier:
@@ -1650,8 +1654,9 @@ def _render_upcoming_class_context(
         )
         return
 
+    rosters = pick_ctx.rosters
+    mock_res: Optional[MockDraftResult] = None
     try:
-        rosters = pick_ctx.rosters
         num_teams = len(rosters) or cfg.format.num_teams
         max_round = max([pick_ctx.default_rounds] + [lk.round for lk in links])
         store = ProspectStore(next_year)
@@ -1734,10 +1739,13 @@ def _render_upcoming_class_context(
             windows=windows_map,
             playoff_teams=playoff_teams,
         )
-        run_qa("rookie_mock", mock=mock_res, rosters=rosters)
     except Exception as exc:
         console.print(f"[dim]Upcoming class context unavailable for {next_year} ({exc}).[/]")
         return
+
+    if mock_res is None:
+        return
+    run_qa("rookie_mock", mock=mock_res, rosters=rosters)
 
     outlook_by_key = {(po.round, po.original_roster_id): po for po in mock_res.pick_outlooks}
     sections: List[str] = []
@@ -1773,7 +1781,12 @@ def _render_upcoming_class_context(
 
         slot_low, slot_high, expected_slot, prospect_odds = _aggregate_pick_outlooks(matched_outlooks)
         slot_int = max(1, min(mock_res.num_teams, round(expected_slot)))
-        slot_line = f"Projected slot: {lk.round}.{slot_low:02d}-{lk.round}.{slot_high:02d} (~{lk.round}.{slot_int:02d})"
+        slot_range = (
+            f"{lk.round}.{slot_low:02d}"
+            if slot_low == slot_high
+            else f"{lk.round}.{slot_low:02d}-{lk.round}.{slot_high:02d}"
+        )
+        slot_line = f"Projected slot: {slot_range} (~{lk.round}.{slot_int:02d})"
         if lk.team_linked and matched_outlooks[0].bubble_note:
             slot_line += f" | {matched_outlooks[0].bubble_note}"
 

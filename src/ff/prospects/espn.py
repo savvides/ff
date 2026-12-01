@@ -120,13 +120,16 @@ def _extract_espn_id(data: Dict[str, Any], ref_url: Optional[str]) -> Optional[s
 
 
 def _extract_name(data: Dict[str, Any]) -> str:
-    for key in ("fullName", "displayName", "shortName"):
+    for key in ("fullName", "displayName"):
         val = clean_str(data.get(key))
         if val:
             return val
     first = clean_str(data.get("firstName")) or ""
     last = clean_str(data.get("lastName")) or ""
-    return f"{first} {last}".strip()
+    combined = f"{first} {last}".strip()
+    if combined:
+        return combined
+    return clean_str(data.get("shortName")) or ""
 
 
 def _extract_college_name(data: Any) -> Optional[str]:

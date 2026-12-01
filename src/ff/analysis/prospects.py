@@ -162,12 +162,10 @@ def _enrich_from_espn(
 
     by_espn_id: Dict[str, Prospect] = {}
     by_key_pos: Dict[Tuple[str, str], Prospect] = {}
-    by_key: Dict[str, Prospect] = {}
     for ep in espn_raw:
         if ep.espn_id and ep.espn_id not in by_espn_id:
             by_espn_id[ep.espn_id] = ep
         by_key_pos.setdefault((ep.prospect_key, ep.position), ep)
-        by_key.setdefault(ep.prospect_key, ep)
 
     enriched: List[Prospect] = []
     for p in prospects:
@@ -175,7 +173,7 @@ def _enrich_from_espn(
         if p.espn_id:
             match = by_espn_id.get(p.espn_id)
         if match is None:
-            match = by_key_pos.get((p.prospect_key, p.position)) or by_key.get(p.prospect_key)
+            match = by_key_pos.get((p.prospect_key, p.position))
         if match is None:
             enriched.append(p)
             continue
@@ -301,10 +299,18 @@ def build_prospect_board(
     if active == "market":
         if not market_raw:
             return []
+
+        def _market_score(p: Prospect) -> float:
+            if p.market_value is not None:
+                return float(p.market_value)
+            if p.secondary_value is not None:
+                return float(p.secondary_value)
+            return float(p.class_score)
+
         ranked_market = sorted(
             enumerate(market_raw),
             key=lambda item: (
-                -(item[1].market_value if item[1].market_value is not None else 0),
+                -_market_score(item[1]),
                 -(item[1].secondary_value if item[1].secondary_value is not None else 0),
                 -item[1].class_score,
                 item[1].prospect_key,
@@ -316,9 +322,7 @@ def build_prospect_board(
         scored = [
             p.model_copy(
                 update={
-                    "class_score": (
-                        float(p.market_value) if p.market_value is not None else float(p.class_score)
-                    ),
+                    "class_score": _market_score(p),
                     "source": "market",
                     "source_label": p.source_label or "Market",
                 }
@@ -502,8 +506,11 @@ def _traded_owner_map(
         owner = t.get("owner_id")
         if (
             isinstance(rnd, int)
+            and not isinstance(rnd, bool)
             and isinstance(orig, int)
+            and not isinstance(orig, bool)
             and isinstance(owner, int)
+            and not isinstance(owner, bool)
             and owner in valid_rids
         ):
             current[(rnd, orig)] = owner

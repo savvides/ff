@@ -559,6 +559,12 @@ def test_dispatch_draft_class_tools(monkeypatch) -> None:
     with pytest.raises(ValueError, match="position"):
         dispatch_tool("draft_class_board", {"position": "EDGE"}, ctx)
 
+    # Deeper-round query beyond ctx["rounds"] (=2) still resolves via expanded ledger
+    for deep_q in ("2027 4th", "Troy's 2027 4th"):
+        deep_res = dispatch_tool("draft_class_pick", {"query": deep_q, "sims": 20}, ctx)
+        assert deep_res["picks"], f"expected matches for {deep_q}"
+        assert all(p["round"] == 4 for p in deep_res["picks"])
+
 
 def test_dispatch_draft_class_reads_lazy_state_context(monkeypatch) -> None:
     from ff.cli import _analysis_ctx

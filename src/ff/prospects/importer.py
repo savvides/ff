@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -51,16 +52,23 @@ def _clean_str(val: Any) -> Optional[str]:
 def _parse_int(val: Any, *, allow_zero: bool = False) -> Optional[int]:
     if val is None or isinstance(val, bool):
         return None
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
+        parsed = val
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            return None
         parsed = int(round(val))
     elif isinstance(val, str):
         s = val.strip()
         if not s or s.upper() == "NA":
             return None
         try:
-            parsed = int(round(float(s)))
+            num = float(s)
         except ValueError:
             return None
+        if not math.isfinite(num):
+            return None
+        parsed = int(round(num))
     else:
         return None
     if parsed < 0 or (parsed == 0 and not allow_zero):
@@ -74,7 +82,7 @@ def _load_rows(path: Path) -> List[Any]:
         with path.open("r", encoding="utf-8-sig", newline="") as handle:
             return list(csv.DictReader(handle))
     if suffix == ".json":
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(payload, list):
             return payload
         if isinstance(payload, dict):

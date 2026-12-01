@@ -653,3 +653,81 @@ def test_extract_market_rookies_rejects_colliding_id_and_veteran_name_collision(
     assert rookies_linked[0].sleeper_id == "994046"
     assert rookies_linked[0].college == "Texas"
     assert rookies_linked[0].market_value == 6400
+
+
+@responses.activate
+def test_prospect_client_fetches_dp_csv_best_effort(ff_home):
+    from ff.values.dp import DP_VALUES_URL
+
+    dp_csv = (
+        '"player","pos","team","age","draft_year","ecr_1qb","ecr_2qb","ecr_pos","value_1qb","value_2qb","scrape_date","fp_id"\n'
+        '"Jeremiah Smith","WR","CIN",21.2,2027,8.0,10.0,4.0,6900,6800,"2027-05-01","101"\n'
+    )
+    list_url = f"{ESPN_DRAFT_BASE}/seasons/2027/draft/athletes"
+    responses.add(responses.GET, DP_VALUES_URL, body=dp_csv, status=200)
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        json={"count": 0, "pageIndex": 1, "pageCount": 1, "items": []},
+        status=200,
+    )
+
+    store = ProspectStore(2027)
+    bundle = ProspectClient(store=store).fetch_raw(2027, source="market", retries=False)
+    assert [p.prospect_key for p in bundle.market_raw] == ["jeremiah smith"]
+    assert bundle.market_raw[0].market_value == 6800
+    assert bundle.warnings == []
+
+    # When DP fails in auto mode, no DP warning is emitted; ESPN warning remains single
+    responses.replace(responses.GET, DP_VALUES_URL, status=500)
+    responses.replace(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        body=requests.exceptions.ConnectionError("offline"),
+    )
+    auto_bundle = ProspectClient(store=store).fetch_raw(2027, source="auto", fresh=True, retries=False)
+    assert len(auto_bundle.warnings) == 1
+    assert "espn" in auto_bundle.warnings[0].lower()
+
+
+def test_espn_extract_name_and_importer_market_edge_cases(ff_home, tmp_path):
+    from ff.prospects.espn import _extract_name
+
+    assert _extract_name({"firstName": "Jeremiah", "lastName": "Smith", "shortName": "J. Smith"}) == "Jeremiah Smith"
+    assert _extract_name({"shortName": "J. Smith"}) == "J. Smith"
+    assert _extract_name({"displayName": "Jeremiah Smith", "firstName": "J.", "lastName": "S."}) == "Jeremiah Smith"
+
+    # UTF-8 BOM JSON and non-finite numeric strings/values
+    bom_json = tmp_path / "bom_board.json"
+    bom_json.write_text(
+        "\ufeff"
+        + json.dumps(
+            [
+                {"rank": "1", "name": "Arch Manning", "pos": "QB", "value": "NaN", "tier": "inf"},
+                {"rank": float("nan"), "name": "Ryan Williams", "pos": "WR", "value": float("inf")},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    prospects, skipped = parse_board_file(bom_json, 2027)
+    assert skipped == 0
+    assert [p.prospect_key for p in prospects] == ["arch manning", "ryan williams"]
+    assert prospects[0].market_value is None
+    assert prospects[0].tier == 1
+    assert prospects[1].imported_rank is None
+    assert prospects[1].market_value is None
+
+    dp_nonfinite = (
+        '"player","pos","team","age","draft_year","ecr_1qb","ecr_2qb","ecr_pos","value_1qb","value_2qb","scrape_date","fp_id"\n'
+        '"Bad Year","WR","BUF",21.0,NaN,10.0,10.0,5.0,5000,5000,"2027-05-01","1"\n'
+        '"Bad Val","WR","CIN",21.0,2027,10.0,10.0,5.0,inf,NaN,"2027-05-01","2"\n'
+        '"Good Rookie","RB","KC",21.0,2027,20.0,22.0,10.0,4100,4000,"2027-05-01","3"\n'
+    )
+    rookies = extract_market_rookies(2027, None, None, dp_csv_text=dp_nonfinite, fmt=Format(superflex=True))
+    assert [r.prospect_key for r in rookies] == ["good rookie"]
+
+    store = ProspectStore(2027)
+    store.upsert_target("Arch Manning", priority="must", position="QB")
+    assert store.remove_target("   ") is False
+    assert len(store.load_targets()) == 1
+

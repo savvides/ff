@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 import ff.cli as cli_mod
 from ff.analysis.picks import pick_ledger
 from ff.cli import app
-from ff.contracts import Asset, Format, Prospect, ProspectSnapshot, Roster
+from ff.contracts import Asset, Format, Prospect, ProspectSnapshot
 from ff.core.config import Config, save_config
 from ff.prospects.client import RawProspectBundle
 from ff.prospects.store import ProspectStore
@@ -671,3 +671,51 @@ def test_class_pick_mid_pack_one_char_and_window_mode_propagation(class_env, mon
     res_strat = runner.invoke(app, ["class", "strategy", "--sims", "50"])
     assert res_strat.exit_code == 0, res_strat.output
     assert "target: rebuild" in res_strat.output
+
+
+def test_class_pick_deep_round_possessive_team_playoff_reuse_and_import_dir(
+    class_env, monkeypatch, tmp_path
+):
+    import ff.class_cli as class_cli_mod
+
+    # 1. Deep-round pick query (round 4 in a 3-round league) resolves in ledger + mock
+    class_env["league"]["settings"]["draft_rounds"] = 3
+    for q in ("2027 4th", "Troy's 2027 4th"):
+        res_deep = runner.invoke(app, ["class", "pick", q, "--sims", "20"])
+        assert res_deep.exit_code == 0, f"{q} failed: {res_deep.output}"
+        assert "Round 4" in res_deep.output
+
+    # 2. _extract_roster_from_query matches possessive inside multi-word team name ("Bob's Ballers")
+    bob_rosters = build_rosters(
+        [{"roster_id": 7, "owner_id": "u7", "players": []}],
+        [{"user_id": "u7", "display_name": "bob", "metadata": {"team_name": "Bob's Ballers"}}],
+    )
+    matched_r, rem = class_cli_mod._extract_roster_from_query("Bob's Ballers 2027 1st", bob_rosters)
+    assert matched_r is not None and matched_r.roster_id == 7
+    assert "2027 1st" in rem
+
+    # 3. _run_league_mock reuses playoff_teams from _season_schedule_data
+    seen_playoff_teams: list[int] = []
+    orig_sim_mock = class_cli_mod.simulate_rookie_mock
+
+    def spy_sim_mock(*args, **kwargs):
+        seen_playoff_teams.append(kwargs["playoff_teams"])
+        return orig_sim_mock(*args, **kwargs)
+
+    monkeypatch.setattr(class_cli_mod, "simulate_rookie_mock", spy_sim_mock)
+    monkeypatch.setattr(
+        cli_mod,
+        "_season_schedule_data",
+        lambda cfg, sc, league, rosters: ({}, [], 2, False),
+    )
+    res_po = runner.invoke(app, ["class", "mock", "--rounds", "2", "--sims", "20"])
+    assert res_po.exit_code == 0, res_po.output
+    assert seen_playoff_teams == [2]
+
+    # 4. ff class import rejects a directory cleanly
+    dir_path = tmp_path / "board_dir"
+    dir_path.mkdir()
+    res_dir = runner.invoke(app, ["class", "import", str(dir_path), "--year", "2027"])
+    assert res_dir.exit_code == 1
+    assert "file not found" in res_dir.output.lower()
+

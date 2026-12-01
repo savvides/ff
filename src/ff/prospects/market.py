@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import math
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
 from ff.contracts import Asset, Format, Prospect
@@ -24,16 +25,23 @@ _POSITION_MAP: Dict[str, SkillPosition] = {
 def _parse_year(val: Any) -> Optional[int]:
     if val is None or isinstance(val, bool):
         return None
-    if isinstance(val, (int, float)):
+    if isinstance(val, int):
+        yr = val
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            return None
         yr = int(round(val))
     elif isinstance(val, str):
         s = val.strip()
         if not s or s.upper() == "NA":
             return None
         try:
-            yr = int(round(float(s)))
+            num = float(s)
         except ValueError:
             return None
+        if not math.isfinite(num):
+            return None
+        yr = int(round(num))
     else:
         return None
     return yr if 1900 <= yr <= 2100 else None
@@ -105,7 +113,9 @@ def _parse_dp_rows(
         dp_val: Optional[int] = None
         if raw_val and raw_val.upper() != "NA":
             try:
-                dp_val = max(0, int(round(float(raw_val))))
+                num = float(raw_val)
+                if math.isfinite(num):
+                    dp_val = max(0, int(round(num)))
             except (ValueError, TypeError):
                 dp_val = None
 

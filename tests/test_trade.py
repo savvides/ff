@@ -634,3 +634,71 @@ def test_trade_no_prospects_and_offline_fallback(monkeypatch):
     assert res_min.exit_code == 0, res_min.output
     assert "verdict" in res_min.output.lower()
     assert "unavailable" in res_min.output.lower()
+
+
+def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
+    from typer.testing import CliRunner
+    import ff.cli as cli_mod
+    from ff.cli import app
+    from ff.qa.models import QAInvariantError
+
+    _setup_trade_class_env(monkeypatch, complete_sleeper=True)
+    runner = CliRunner()
+
+    # 1. _league_windows receives a 2-season pick ledger (2027 and 2028)
+    captured_ledgers = []
+    orig_league_windows = cli_mod._league_windows
+
+    def spy_league_windows(*args, **kwargs):
+        captured_ledgers.append(kwargs.get("ledger"))
+        return orig_league_windows(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "_league_windows", spy_league_windows)
+    res_ok = runner.invoke(
+        app,
+        ["trade", "--give", "Trey McBride", "--get", "Troy Harris 2027 1st"],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    assert len(captured_ledgers) == 1 and captured_ledgers[0] is not None
+    ledger_seasons = {pk.season for tp in captured_ledgers[0] for pk in tp.picks}
+    assert {"2027", "2028"}.issubset(ledger_seasons)
+
+    # 2. Tier-mismatch fallback note mentions requested tier
+    res_tier = runner.invoke(
+        app,
+        ["trade", "--give", "Trey McBride", "--get", "Troy Harris 2027 early 1st"],
+    )
+    assert res_tier.exit_code == 0, res_tier.output
+    assert "currently owns no 2027 early 1st pick" in res_tier.output.lower()
+
+    # 3. Single-slot projected range (slot_low == slot_high) renders 1.01, not 1.01-1.01
+    monkeypatch.setattr(
+        cli_mod,
+        "simulate_draft_orders",
+        lambda *a, **k: [[4, 5, 1, 2, 6, 3] for _ in range(10)],
+    )
+    res_single = runner.invoke(
+        app,
+        ["trade", "--give", "Trey McBride", "--get", "2027 1.01"],
+    )
+    assert res_single.exit_code == 0, res_single.output
+    assert "Projected slot: 1.01 (~1.01)" in res_single.output
+    assert "1.01-1.01" not in res_single.output
+
+    # 4. QAInvariantError from rookie_mock propagates under FF_QA=strict
+    monkeypatch.setenv("FF_QA", "strict")
+    orig_run_qa = cli_mod.run_qa
+
+    def failing_run_qa(kind, **kwargs):
+        if kind == "rookie_mock":
+            raise QAInvariantError("rookie_mock", ["forced rookie_mock strict failure"])
+        return orig_run_qa(kind, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "run_qa", failing_run_qa)
+    res_qa = runner.invoke(
+        app,
+        ["trade", "--give", "Trey McBride", "--get", "Troy Harris 2027 1st"],
+    )
+    assert res_qa.exit_code != 0
+    assert isinstance(res_qa.exception, QAInvariantError)
+

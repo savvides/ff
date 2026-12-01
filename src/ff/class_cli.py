@@ -325,7 +325,6 @@ def _run_league_mock(
         draft_orders = power_rank_draft_orders(power_ranks, sims=sims, seed=0)
         order_basis = "power rank (pre-week-1)"
 
-    league_playoff_teams = int((league.get("settings") or {}).get("playoff_teams") or 6)
     mock = simulate_rookie_mock(
         board,
         rosters,
@@ -340,7 +339,7 @@ def _run_league_mock(
         seed=0,
         targets=targets,
         windows=windows_map,
-        playoff_teams=league_playoff_teams,
+        playoff_teams=playoff_teams,
     )
     return mock, windows_map, order_basis
 
@@ -421,7 +420,7 @@ def _extract_roster_from_query(
                 continue
             pat = (
                 r"(?<![A-Za-z0-9])@?"
-                + r"[^A-Za-z0-9]+".join(re.escape(tok) for tok in cand_tokens)
+                + r"(?:['’]s\b|[^A-Za-z0-9])+".join(re.escape(tok) for tok in cand_tokens)
                 + r"(?:['’]s|['’])?(?![A-Za-z0-9])"
             )
             m = re.search(pat, query, flags=re.IGNORECASE)
@@ -1018,15 +1017,15 @@ def pick(
         year=year,
     )
     ranks, _ = cli._finish_ranks(cli._season_sim(cfg, sc, league, rosters), valuations)
+    _, _, parsed_round, _, team_frag, explicit_roster = _parse_pick_query(query, rosters)
     ledger = pick_ledger(
         rosters,
         traded_picks,
         book,
         ranks,
         seasons=[str(draft_year)],
-        rounds=default_rounds,
+        rounds=max(default_rounds, parsed_round or 1),
     )
-    _, _, parsed_round, _, team_frag, explicit_roster = _parse_pick_query(query, rosters)
     max_ledger_round = max(
         (pk.round for tp in ledger for pk in tp.picks if pk.season == str(draft_year)),
         default=1,
@@ -1490,7 +1489,7 @@ def import_board(
 
     if file is None:
         _fail("provide a CSV or JSON file path, or pass --clear.")
-    if not file.exists():
+    if not file.is_file():
         _fail(f"file not found: {file}")
 
     prospects, skipped = parse_board_file(file, draft_year, label=label)

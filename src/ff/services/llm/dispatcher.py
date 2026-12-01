@@ -481,15 +481,15 @@ def _handle_draft_class_pick(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dic
         if ("traded_picks" in ctx and ctx["traded_picks"] is not None)
         else (list(ctx.get("traded_picks") or []) if (sc is None or hasattr(sc, "traded_picks")) else [])
     )
+    _, _, parsed_round, _, _, _ = _parse_pick_query(query, rosters)
     ledger = picks.pick_ledger(
         rosters,
         traded_picks,
         book,
         ranks,
         seasons=[str(draft_year)],
-        rounds=default_rounds,
+        rounds=max(default_rounds, parsed_round or 1),
     )
-    _, _, parsed_round, _, _, _ = _parse_pick_query(query, rosters)
     max_ledger_round = max(
         (pk.round for tp in ledger for pk in tp.picks if pk.season == str(draft_year)),
         default=1,

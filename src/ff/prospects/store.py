@@ -135,6 +135,8 @@ class ProspectStore:
     def remove_target(self, name: str) -> bool:
         norm = normalize_name(name)
         raw_key = name.strip().lower()
+        if not norm and not raw_key:
+            return False
         targets = self.load_targets()
         remaining = [
             t

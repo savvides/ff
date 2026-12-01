@@ -958,3 +958,67 @@ def test_build_class_strategy_reachability_and_trade_up():
     assert no_picks_by_key["elite rb"].best_owned_pick is None
     assert no_picks_by_key["elite rb"].recommended_slot is not None
     assert no_picks_by_key["top qb"].recommended_slot is None
+
+
+def test_prospects_enrichment_secondary_fallback_and_bool_traded_pick_guard():
+    from ff.analysis.prospects import _traded_owner_map
+
+    # 1. Cross-position by_key fallback is dropped in _enrich_from_espn
+    espn_qb = _espn_prospect("Alex Smith", "QB", espn_id="500", college="Utah", nfl_overall_rank=1)
+    market_rb = Prospect(
+        prospect_key="alex smith",
+        name="Alex Smith",
+        position="RB",
+        draft_year=2027,
+        market_value=5000,
+        source="market",
+        source_label="Market",
+    )
+    market_other_wr = Prospect(
+        prospect_key="sec only",
+        name="Sec Only",
+        position="WR",
+        draft_year=2027,
+        market_value=None,
+        secondary_value=6100,
+        source="market",
+        source_label="Market",
+    )
+    market_third = Prospect(
+        prospect_key="fc lower",
+        name="FC Lower",
+        position="WR",
+        draft_year=2027,
+        market_value=4000,
+        secondary_value=3900,
+        source="market",
+        source_label="Market",
+    )
+
+    board = build_prospect_board(
+        fmt=Format(superflex=True),
+        num_teams=12,
+        rounds=3,
+        source="market",
+        espn_raw=[espn_qb],
+        market_raw=[market_rb, market_other_wr, market_third],
+    )
+    by_key = {p.prospect_key: p for p in board}
+    # Alex Smith RB must NOT get Alex Smith QB's Utah college
+    assert by_key["alex smith"].college is None
+    # Sec Only falls back to secondary_value (6100) for class_score and ranks #1
+    assert by_key["sec only"].class_score == 6100.0
+    assert by_key["sec only"].class_rank == 1
+
+    # 2. _traded_owner_map rejects bool values in round/roster_id/owner_id
+    owners = _traded_owner_map(
+        [
+            {"season": "2027", "round": True, "roster_id": 1, "owner_id": 2},
+            {"season": "2027", "round": 1, "roster_id": False, "owner_id": 2},
+            {"season": "2027", "round": 1, "roster_id": 1, "owner_id": True},
+        ],
+        2027,
+        {0, 1, 2},
+    )
+    assert owners == {}
+

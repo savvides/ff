@@ -8,10 +8,12 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from ff.contracts import Prospect
+from ff.core.http import get_text
 from ff.prospects.espn import EspnDraftClient
 from ff.prospects.market import extract_market_rookies
 from ff.prospects.store import ProspectStore
 from ff.values import ValueBook
+from ff.values.dp import DP_VALUES_TTL, DP_VALUES_URL
 
 _VALID_SOURCES = frozenset({"auto", "espn", "market", "import"})
 
@@ -82,6 +84,11 @@ class ProspectClient:
                 warnings.append(f"No imported prospect board found for {draft_year}.")
 
         if mode in ("auto", "market"):
+            if dp_csv_text is None:
+                try:
+                    dp_csv_text = get_text(DP_VALUES_URL, ttl=0 if fresh else DP_VALUES_TTL)
+                except Exception:
+                    dp_csv_text = None
             fmt = book.format if book is not None else None
             market_raw = extract_market_rookies(
                 draft_year, book, players_meta, dp_csv_text, fmt=fmt
