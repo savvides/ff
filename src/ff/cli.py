@@ -74,6 +74,7 @@ from ff.analysis import (
     value_roster,
     waiver_targets,
 )
+from ff.class_cli import class_app
 from ff.contracts import Asset, Lineup, NewsReview, Roster, RosterValuation, SeasonPhase, StandingProjection, TeamPicks, TeamWindow
 from ff.contracts.models import PlayerComparison, WeeklyWaivers
 from ff.core.config import Config, config_exists, load_config, save_config
@@ -92,6 +93,7 @@ from ff.values.calculators_live import check_calculators
 app = typer.Typer(add_completion=False, help="Manage a Sleeper dynasty league with free data.")
 config_app = typer.Typer(help="Manage configuration settings.")
 app.add_typer(config_app, name="config")
+app.add_typer(class_app, name="class")
 console = Console()
 
 
@@ -269,18 +271,23 @@ def _league_windows(
     )
 
 
-def _season_sim(cfg: Config, sc: SleeperClient, league: Dict[str, Any],
-                rosters: List[Roster]) -> List[StandingProjection]:
-    """Simulated rest of the regular season; empty before the first game."""
+def _season_schedule_data(
+    cfg: Config,
+    sc: SleeperClient,
+    league: Dict[str, Any],
+    rosters: List[Roster],
+) -> Tuple[Dict[int, List[float]], List[List[Tuple[int, int]]], int, bool]:
+    """Completed weekly scores, remaining pairings, playoff team count, and median flag."""
     settings = league.get("settings") or {}
     median = bool(settings.get("league_average_match"))
+    playoff_teams = int(settings.get("playoff_teams") or 6)
     done = max((r.wins + r.losses + r.ties for r in rosters), default=0) // (2 if median else 1)
     if not done:
-        return []
+        return {}, [], playoff_teams, median
     start = int(settings.get("start_week") or 1)
     end = int(settings.get("playoff_week_start") or 15)
     scores: Dict[int, List[float]] = {r.roster_id: [] for r in rosters}
-    remaining = []
+    remaining: List[List[Tuple[int, int]]] = []
     for week in range(start, end):
         final = week < start + done
         rows = sc.matchups(cfg.league_id, week, ttl=24 * 3600 if final else 1800)
@@ -294,8 +301,22 @@ def _season_sim(cfg: Config, sc: SleeperClient, league: Dict[str, Any],
                 games.setdefault(m["matchup_id"], []).append(m["roster_id"])
         if not final:
             remaining.append([(g[0], g[1]) for g in games.values() if len(g) == 2])
-    return simulate_season(rosters, scores, remaining, median_game=median,
-                           playoff_teams=int(settings.get("playoff_teams") or 6))
+    return scores, remaining, playoff_teams, median
+
+
+def _season_sim(cfg: Config, sc: SleeperClient, league: Dict[str, Any],
+                rosters: List[Roster]) -> List[StandingProjection]:
+    """Simulated rest of the regular season; empty before the first game."""
+    scores, remaining, playoff_teams, median = _season_schedule_data(cfg, sc, league, rosters)
+    if not scores:
+        return []
+    return simulate_season(
+        rosters,
+        scores,
+        remaining,
+        median_game=median,
+        playoff_teams=playoff_teams,
+    )
 
 
 def _finish_ranks(sim: List[StandingProjection],
