@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
 from ff.contracts import Asset, Format, Prospect
 from ff.prospects.espn import clean_str, format_height_value, format_weight_value
@@ -77,9 +77,9 @@ def _parse_dp_rows(
     draft_year: int,
     *,
     is_superflex: bool,
-) -> Tuple[Dict[str, int], Dict[str, Dict[str, Any]]]:
+) -> Tuple[Dict[str, Set[int]], Dict[str, Dict[str, Any]]]:
     """Return `(all_dp_years_by_key, matching_year_rows_by_key)` from DynastyProcess CSV."""
-    dp_years: Dict[str, int] = {}
+    dp_years: Dict[str, Set[int]] = {}
     matching: Dict[str, Dict[str, Any]] = {}
     if not dp_csv_text or not dp_csv_text.strip():
         return dp_years, matching
@@ -97,7 +97,7 @@ def _parse_dp_rows(
 
         yr = _parse_year(row.get("draft_year"))
         if yr is not None:
-            dp_years[key] = yr
+            dp_years.setdefault(key, set()).add(yr)
         if yr != int(draft_year):
             continue
 
@@ -152,18 +152,46 @@ def _index_players_meta(
     return by_id, by_key
 
 
+def _meta_matches(
+    meta: Dict[str, Any],
+    key: str,
+    *,
+    expected_pos: Optional[str] = None,
+) -> bool:
+    if normalize_name(_sleeper_name(meta)) != key:
+        return False
+    meta_pos = (meta.get("position") or "").strip().upper()
+    if expected_pos and meta_pos and meta_pos != expected_pos.upper():
+        return False
+    return True
+
+
+def _meta_contradicts_draft_year(meta: Dict[str, Any], draft_year: int) -> bool:
+    years_exp = meta.get("years_exp")
+    if years_exp is not None and years_exp != 0:
+        return True
+    meta_year = _sleeper_year(meta)
+    return meta_year is not None and meta_year != int(draft_year)
+
+
 def _lookup_meta(
     asset: Optional[Asset],
     key: str,
     meta_by_id: Dict[str, Dict[str, Any]],
     meta_by_key: Dict[str, Tuple[str, Dict[str, Any]]],
+    *,
+    expected_pos: Optional[str] = None,
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
     if asset is not None:
         aid = str(asset.id)
-        if aid in meta_by_id:
-            return aid, meta_by_id[aid]
-    if key in meta_by_key:
-        return meta_by_key[key]
+        candidate = meta_by_id.get(aid)
+        if candidate is not None and _meta_matches(
+            candidate, key, expected_pos=expected_pos
+        ):
+            return aid, candidate
+    hit = meta_by_key.get(key)
+    if hit is not None and _meta_matches(hit[1], key, expected_pos=expected_pos):
+        return hit
     return None, None
 
 
@@ -249,22 +277,16 @@ def extract_market_rookies(
             if not key:
                 continue
 
-            if key in dp_years and dp_years[key] != int(draft_year):
+            if key in dp_years and int(draft_year) not in dp_years[key]:
                 continue
 
-            sleeper_id, meta = _lookup_meta(asset, key, meta_by_id, meta_by_key)
+            sleeper_id, meta = _lookup_meta(
+                asset, key, meta_by_id, meta_by_key, expected_pos=position
+            )
 
-            if meta is None:
+            if meta is None or _meta_contradicts_draft_year(meta, draft_year):
                 continue
-
-            years_exp = meta.get("years_exp")
-            if years_exp is not None and years_exp != 0:
-                continue
-            meta_year = _sleeper_year(meta)
-            if meta_year is not None:
-                if meta_year != int(draft_year):
-                    continue
-            elif key not in dp_rows:
+            if _sleeper_year(meta) is None and key not in dp_rows:
                 continue
 
             prospect = _build_market_prospect(
@@ -285,14 +307,22 @@ def extract_market_rookies(
     for key, dp_entry in dp_rows.items():
         if key in found:
             continue
+        dp_pos: SkillPosition = dp_entry["position"]
         matched_asset: Optional[Asset] = book.by_name.get(key) if book is not None else None
-        sleeper_id, meta = _lookup_meta(matched_asset, key, meta_by_id, meta_by_key)
+        if matched_asset is not None:
+            asset_pos = (matched_asset.position or "").strip().upper()
+            if asset_pos and asset_pos != dp_pos:
+                matched_asset = None
 
-        position = (
-            _POSITION_MAP.get((matched_asset.position or "").upper())
-            if matched_asset is not None
-            else None
-        ) or dp_entry["position"]
+        sleeper_id, meta = _lookup_meta(
+            matched_asset, key, meta_by_id, meta_by_key, expected_pos=dp_pos
+        )
+        if meta is not None and _meta_contradicts_draft_year(meta, draft_year):
+            matched_asset = None
+            sleeper_id = None
+            meta = None
+
+        position = dp_pos
         name = matched_asset.name if matched_asset is not None else dp_entry["name"]
 
         prospect = _build_market_prospect(

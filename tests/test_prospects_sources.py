@@ -575,3 +575,81 @@ def test_prospect_client_source_modes_and_max_athletes(ff_home):
 
     with pytest.raises(ValueError):
         ProspectClient(store=store).fetch_raw(2027, source="bogus")
+
+
+def test_extract_market_rookies_rejects_colliding_id_and_veteran_name_collision():
+    # FantasyCalc unlinked rookie uses internal id "4046", which collides with Patrick
+    # Mahomes's Sleeper ID in players_meta; veteran "John Smith Jr." also shares a
+    # normalized name with incoming 2027 DP rookie "John Smith".
+    book = ValueBook(
+        [
+            Asset(id="4046", name="Arch Manning", position="QB", value=6400),
+            Asset(id="555", name="John Smith Jr.", position="WR", team="DAL", value=4500),
+        ]
+    )
+    players_meta = {
+        "4046": {
+            "full_name": "Patrick Mahomes",
+            "position": "QB",
+            "team": "KC",
+            "college": "Texas Tech",
+            "height": "74",
+            "weight": "225",
+            "years_exp": 9,
+            "metadata": {"rookie_year": "2017"},
+        },
+        "555": {
+            "full_name": "John Smith Jr.",
+            "position": "WR",
+            "team": "DAL",
+            "college": "Texas",
+            "height": "72",
+            "weight": "205",
+            "years_exp": 4,
+            "metadata": {"rookie_year": "2023"},
+        },
+    }
+    dp_csv = (
+        '"player","pos","team","age","draft_year","ecr_1qb","ecr_2qb","ecr_pos","value_1qb","value_2qb","scrape_date","fp_id"\n'
+        '"Arch Manning","QB","NO",22.0,2027,15.0,5.0,3.0,4200,6100,"2027-05-01","201"\n'
+        '"John Smith","WR","FA",21.0,2027,60.0,70.0,30.0,1500,1400,"2027-05-01","202"\n'
+    )
+
+    rookies = extract_market_rookies(
+        2027, book, players_meta, dp_csv_text=dp_csv, fmt=Format(superflex=True)
+    )
+    assert [p.prospect_key for p in rookies] == ["arch manning", "john smith"]
+
+    arch, john = rookies
+    # Arch Manning retains his own FantasyCalc market value & DP team, never Mahomes's bio/id
+    assert arch.market_value == 6400
+    assert arch.secondary_value == 6100
+    assert arch.sleeper_id is None
+    assert arch.college is None
+    assert arch.height is None
+    assert arch.weight is None
+    assert arch.nfl_team == "NO"
+
+    # John Smith never inherits veteran John Smith Jr.'s value, id, bio, or team
+    assert john.name == "John Smith"
+    assert john.market_value == 1400
+    assert john.secondary_value == 1400
+    assert john.sleeper_id is None
+    assert john.college is None
+    assert john.nfl_team is None
+
+    # When the unlinked FC rookie DOES exist under a different Sleeper ID, fall back by name
+    players_meta["994046"] = {
+        "full_name": "Arch Manning",
+        "position": "QB",
+        "college": "Texas",
+        "years_exp": 0,
+        "metadata": {"rookie_year": "2027"},
+    }
+    rookies_linked = extract_market_rookies(
+        2027, book, players_meta, dp_csv_text=None, fmt=Format(superflex=True)
+    )
+    assert len(rookies_linked) == 1
+    assert rookies_linked[0].sleeper_id == "994046"
+    assert rookies_linked[0].college == "Texas"
+    assert rookies_linked[0].market_value == 6400
