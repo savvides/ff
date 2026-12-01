@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import random
 import statistics
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from ff.contracts import Roster, StandingProjection
 
@@ -59,24 +59,26 @@ def _seed_order(rosters: Sequence[Roster], key: Dict[int, Tuple[float, float]],
     return winners + [rid for rid in order if rid not in winners]
 
 
-def simulate_season(rosters: Sequence[Roster], scores: Dict[int, List[float]],
-                    remaining: Sequence[Sequence[Tuple[int, int]]], *, playoff_teams: int,
-                    median_game: bool = False, sims: int = 4000,
-                    seed: int = 0) -> List[StandingProjection]:
-    """Project the regular season. `scores` are each team's weekly totals so
-    far, `remaining` the unplayed weeks as (roster_id, roster_id) pairings.
-    `median_game` adds Sleeper's extra weekly game against the league median.
-    Returns best expected finish first; empty when no game has been played."""
+def _run_slot_trials(
+    rosters: Sequence[Roster],
+    scores: Dict[int, List[float]],
+    remaining: Sequence[Sequence[Tuple[int, int]]],
+    *,
+    playoff_teams: int,
+    median_game: bool = False,
+    sims: int = 1000,
+    seed: int = 0,
+) -> Optional[Tuple[Dict[int, float], Dict[int, int], List[List[int]]]]:
+    """Run Monte Carlo season trials and return (tot_wins, playoff_counts, draft_orders)."""
     means, sd = scoring_model(scores)
-    if not means:
-        return []
+    if not means or not rosters or sims <= 0:
+        return None
     rng = random.Random(seed)
-    n = len(rosters)
     base_w = {r.roster_id: r.wins + r.ties / 2.0 for r in rosters}
     base_pf = {r.roster_id: r.points_for for r in rosters}
     tot_w = dict.fromkeys(base_w, 0.0)
-    tot_slot = dict.fromkeys(base_w, 0.0)
     made = dict.fromkeys(base_w, 0)
+    draft_orders: List[List[int]] = []
     for _ in range(sims):
         w = dict(base_w)
         pf = dict(base_pf)
@@ -96,17 +98,87 @@ def simulate_season(rosters: Sequence[Roster], scores: Dict[int, List[float]],
         for rid in in_playoffs:
             made[rid] += 1
         # Slot 1 goes to the worst non-playoff team; playoff teams pick last.
-        for slot, rid in enumerate(reversed(order[playoff_teams:]), 1):
-            tot_slot[rid] += slot
-        for i, rid in enumerate(reversed(in_playoffs)):
-            tot_slot[rid] += n - playoff_teams + 1 + i
+        draft_orders.append(list(reversed(order[playoff_teams:])) + list(reversed(in_playoffs)))
         for rid in w:
             tot_w[rid] += w[rid]
+    return tot_w, made, draft_orders
+
+
+def simulate_season(rosters: Sequence[Roster], scores: Dict[int, List[float]],
+                    remaining: Sequence[Sequence[Tuple[int, int]]], *, playoff_teams: int,
+                    median_game: bool = False, sims: int = 4000,
+                    seed: int = 0) -> List[StandingProjection]:
+    """Project the regular season. `scores` are each team's weekly totals so
+    far, `remaining` the unplayed weeks as (roster_id, roster_id) pairings.
+    `median_game` adds Sleeper's extra weekly game against the league median.
+    Returns best expected finish first; empty when no game has been played."""
+    res = _run_slot_trials(
+        rosters,
+        scores,
+        remaining,
+        playoff_teams=playoff_teams,
+        median_game=median_game,
+        sims=sims,
+        seed=seed,
+    )
+    if res is None:
+        return []
+    tot_w, made, draft_orders = res
+    tot_slot = dict.fromkeys(tot_w, 0.0)
+    slot_counts: Dict[int, Dict[int, int]] = {rid: {} for rid in tot_w}
+    for draft_order in draft_orders:
+        for slot, rid in enumerate(draft_order, 1):
+            tot_slot[rid] += slot
+            slot_counts[rid][slot] = slot_counts[rid].get(slot, 0) + 1
     names = {r.roster_id: r.team_name for r in rosters}
     out = [StandingProjection(roster_id=rid, team_name=names[rid],
                               exp_wins=round(tot_w[rid] / sims, 2),
                               playoff_odds=made[rid] / sims,
-                              draft_slot=round(tot_slot[rid] / sims, 2))
-           for rid in base_w]
+                              draft_slot=round(tot_slot[rid] / sims, 2),
+                              slot_odds={slot: round(cnt / sims, 4)
+                                         for slot, cnt in sorted(slot_counts[rid].items())})
+           for rid in tot_w]
     out.sort(key=lambda p: (p.playoff_odds, p.exp_wins), reverse=True)
     return out
+
+
+def simulate_draft_orders(
+    rosters: Sequence[Roster],
+    scores: Dict[int, List[float]],
+    remaining: Sequence[Sequence[Tuple[int, int]]],
+    *,
+    playoff_teams: int,
+    median_game: bool = False,
+    sims: int = 1000,
+    seed: int = 0,
+) -> List[List[int]]:
+    """Return each simulated trial's rookie draft order (slot 1..N of original roster_ids)."""
+    res = _run_slot_trials(
+        rosters,
+        scores,
+        remaining,
+        playoff_teams=playoff_teams,
+        median_game=median_game,
+        sims=sims,
+        seed=seed,
+    )
+    return [] if res is None else res[2]
+
+
+def power_rank_draft_orders(
+    power_ranks: Dict[int, Optional[int]],
+    *,
+    sims: int = 1000,
+    seed: int = 0,
+) -> List[List[int]]:
+    """Generate seeded draft orders from power ranks (1 = best) with Gaussian jitter."""
+    if not power_ranks or sims <= 0:
+        return []
+    mid = (len(power_ranks) + 1) / 2.0
+    base = {rid: float(rank) if rank is not None else mid for rid, rank in power_ranks.items()}
+    rids = list(power_ranks.keys())
+    rng = random.Random(seed)
+    return [
+        sorted(rids, key=lambda rid: (base[rid] + rng.gauss(0.0, 1.5), rid), reverse=True)
+        for _ in range(sims)
+    ]

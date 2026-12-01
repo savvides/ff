@@ -1,6 +1,23 @@
 """Contracts test: multi-market extensions to Asset, TradeSide, TradeEvaluation, and ArbitrageMover."""
 
-from ff.contracts import ArbitrageMover, Asset, TradeEvaluation, TradeSide
+from ff.contracts import (
+    ArbitrageMover,
+    Asset,
+    DraftClassStrategy,
+    MockDraftResult,
+    MockPick,
+    PickOutlook,
+    PickProspectOdds,
+    Prospect,
+    ProspectLanding,
+    ProspectSnapshot,
+    ProspectTarget,
+    StandingProjection,
+    StockMove,
+    TargetReachability,
+    TradeEvaluation,
+    TradeSide,
+)
 
 
 def test_asset_secondary_value():
@@ -268,3 +285,113 @@ def test_asset_injury_and_depth_tags():
     assert pick.depth_tag == ""
     assert pick.injury_tag == ""
     assert pick.status_label == ""
+
+
+def test_prospect_contracts_defaults_and_standing_slot_odds():
+    sp = StandingProjection(roster_id=1, team_name="A", exp_wins=7.0, playoff_odds=0.5, draft_slot=5.5)
+    assert sp.slot_odds == {}
+    p = Prospect(
+        prospect_key="jeremiah smith",
+        name="Jeremiah Smith",
+        position="WR",
+        draft_year=2027,
+        source="espn",
+        source_label="ESPN->Fantasy",
+    )
+    assert p.tier == 1
+    assert p.expected_pick_low == 1
+    t = ProspectTarget(prospect_key="jeremiah smith", name="Jeremiah Smith", updated_at="2026-12-01")
+    assert t.priority == "target"
+    snap = ProspectSnapshot(
+        date="2026-12-01",
+        source="espn",
+        source_label="ESPN->Fantasy",
+        format_key="12-team Dynasty Superflex PPR",
+        ranks={"jeremiah smith": 1},
+    )
+    assert snap.nfl_ranks == {}
+    move = StockMove(
+        prospect_key="jeremiah smith",
+        name="Jeremiah Smith",
+        position="WR",
+        current_rank=1,
+    )
+    assert move.is_new is False
+    ppo = PickProspectOdds(
+        prospect_key="jeremiah smith",
+        name="Jeremiah Smith",
+        position="WR",
+        class_rank=1,
+        tier=1,
+        avail_pct=0.75,
+        taken_pct=0.25,
+    )
+    assert ppo.priority is None
+    po = PickOutlook(
+        season="2027",
+        round=1,
+        owner_roster_id=1,
+        owner_team="A",
+        original_roster_id=2,
+        original_team="B",
+        expected_slot=3.2,
+        slot_low=1,
+        slot_high=6,
+    )
+    assert po.acquired is False
+    assert po.slot_odds == {}
+    assert po.prospects == []
+    landing = ProspectLanding(
+        prospect_key="jeremiah smith",
+        name="Jeremiah Smith",
+        position="WR",
+        class_rank=1,
+        p10_pick=1,
+        median_pick=2,
+        p90_pick=4,
+    )
+    assert landing.top_teams == []
+    mp = MockPick(
+        overall_pick=1,
+        round=1,
+        slot=1,
+        pick_label="1.01",
+        owner_roster_id=1,
+        owner_team="A",
+        original_team="A",
+        acquired=False,
+        prospect_key="jeremiah smith",
+        prospect_name="Jeremiah Smith",
+        position="WR",
+        class_rank=1,
+        rationale="Rebuild BPA",
+    )
+    assert mp.pick_label == "1.01"
+    m = MockDraftResult(
+        draft_year=2027, source_label="ESPN->Fantasy", sims=100, rounds=2,
+        num_teams=12, prospect_count=20, truncated=True,
+        illustrative=[mp], pick_outlooks=[po], landings={"jeremiah smith": landing},
+    )
+    assert m.truncated is True
+    tr = TargetReachability(
+        target=t,
+        class_rank=1,
+        p10_pick=1,
+        median_pick=2,
+        p90_pick=4,
+        best_owned_pick="2027 1st",
+        avail_at_best_pick=0.5,
+        recommended_slot=1,
+        action="Hold pick",
+    )
+    assert tr.action == "Hold pick"
+    strategy = DraftClassStrategy(
+        draft_year=2027,
+        source_label="ESPN->Fantasy",
+        window_label="REBUILD",
+        positional_holes=["WR"],
+        owned_picks=[po],
+        target_reachability=[tr],
+        tier_cliffs=["WR tier drop at 1.03"],
+    )
+    assert strategy.draft_year == 2027

@@ -1,4 +1,9 @@
-from ff.analysis.standings import scoring_model, simulate_season
+from ff.analysis.standings import (
+    power_rank_draft_orders,
+    scoring_model,
+    simulate_draft_orders,
+    simulate_season,
+)
 from ff.contracts import Roster
 
 
@@ -46,3 +51,26 @@ def test_median_game_adds_a_second_weekly_result():
     sim = simulate_season(_league(), SCORES, [[(1, 4), (2, 3)]], playoff_teams=2,
                           median_game=True, sims=200)
     assert round(sum(p.exp_wins for p in sim), 1) == 6 + 2 + 2  # 2 head-to-head + 2 median wins
+
+
+def test_slot_odds_and_simulate_draft_orders():
+    rosters = [Roster(roster_id=i, owner_id=str(i), team_name=f"T{i}", wins=i % 3, losses=3 - (i % 3)) for i in range(1, 7)]
+    scores = {i: [90.0 + i * 5.0, 95.0 + i * 4.0] for i in range(1, 7)}
+    remaining = [[(1, 2), (3, 4), (5, 6)]]
+    proj = simulate_season(rosters, scores, remaining, playoff_teams=4, sims=200, seed=42)
+    for sp in proj:
+        assert abs(sum(sp.slot_odds.values()) - 1.0) < 1e-6
+    orders1 = simulate_draft_orders(rosters, scores, remaining, playoff_teams=4, sims=50, seed=7)
+    orders2 = simulate_draft_orders(rosters, scores, remaining, playoff_teams=4, sims=50, seed=7)
+    assert orders1 == orders2
+    assert len(orders1) == 50
+    assert all(sorted(o) == [1, 2, 3, 4, 5, 6] for o in orders1)
+    assert simulate_draft_orders(rosters, {}, [], playoff_teams=4) == []
+
+
+def test_power_rank_draft_orders():
+    ranks = {1: 1, 2: 2, 3: 3, 4: None}
+    orders = power_rank_draft_orders(ranks, sims=200, seed=11)
+    assert len(orders) == 200
+    avg_slot = {rid: sum(o.index(rid) + 1 for o in orders) / len(orders) for rid in ranks}
+    assert avg_slot[3] < avg_slot[1]
