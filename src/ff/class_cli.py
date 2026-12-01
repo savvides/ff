@@ -295,6 +295,7 @@ def _run_league_mock(
 ) -> Tuple[MockDraftResult, Dict[int, TeamWindow], str]:
     cli = _cli()
     if windows_map is None:
+        mine = cli._pick_roster(rosters, None, cfg.user_id)
         windows = cli._league_windows(
             sc,
             cfg,
@@ -303,6 +304,8 @@ def _run_league_mock(
             valuations,
             league=league,
             players_meta=players_meta,
+            target_roster_id=mine.roster_id if mine is not None else None,
+            window_mode=cfg.window_mode if mine is not None else "auto",
         )
         windows_map = {w.roster_id: w for w in windows}
 
@@ -368,12 +371,80 @@ def _render_owned_picks_table(
 
 # --- pick query resolution ------------------------------------------------
 
-def _parse_pick_query(query: str) -> Tuple[Optional[int], Optional[Tuple[int, int]], Optional[int], Optional[str], str]:
-    """Parse `(year, slot_pair, round_num, tier, team_fragment)` from a user pick query."""
-    text = query.strip()
-    if not text:
-        return None, None, None, None, ""
+_PICK_MODIFIER_TOKENS = frozenset(
+    {"early", "mid", "late", "pick", "picks", *_ROUND_WORDS.keys()}
+)
 
+
+def _clean_team_text(text: str) -> str:
+    s = re.sub(r"(?:'s|’s)\b", " ", text, flags=re.IGNORECASE)
+    s = re.sub(r"([A-Za-z0-9])['’](?=\s|$)", r"\1 ", s)
+    s = s.replace("@", " ")
+    s = re.sub(r"[^A-Za-z0-9 ]+", " ", s)
+    return " ".join(s.lower().split())
+
+
+def _extract_roster_from_query(
+    query: str,
+    rosters: Sequence[Roster],
+) -> Tuple[Optional[Roster], str]:
+    """Match an explicit roster name/handle inside `query` before stripping pick modifiers."""
+    if not rosters:
+        return None, query
+    cleaned_full = _clean_team_text(query)
+    if not cleaned_full:
+        return None, query
+
+    # Exact full-query match on roster full name, display name, or @handle.
+    for r in rosters:
+        handle_m = re.search(r"@([a-z0-9_.-]+)", r.team_name.lower())
+        handle = _clean_team_text(handle_m.group(1)) if handle_m else ""
+        display = _clean_team_text(re.sub(r"\(@[^)]+\)", "", r.team_name))
+        full = _clean_team_text(r.team_name)
+        if cleaned_full in {c for c in (full, display, handle) if c}:
+            return r, ""
+
+    # Whole-phrase match inside query (e.g. "Mid Pack's 2027 1st"), longest phrase first.
+    best: Optional[Tuple[int, int, int, Roster, str]] = None
+    for idx, r in enumerate(rosters):
+        handle_m = re.search(r"@([a-z0-9_.-]+)", r.team_name.lower())
+        handle = _clean_team_text(handle_m.group(1)) if handle_m else ""
+        display = _clean_team_text(re.sub(r"\(@[^)]+\)", "", r.team_name))
+        full = _clean_team_text(r.team_name)
+        for cand in (full, display, handle):
+            if not cand:
+                continue
+            cand_tokens = cand.split()
+            if len(cand_tokens) == 1 and (
+                cand_tokens[0] in _PICK_MODIFIER_TOKENS or len(cand_tokens[0]) < 2
+            ):
+                continue
+            pat = (
+                r"(?<![A-Za-z0-9])@?"
+                + r"[^A-Za-z0-9]+".join(re.escape(tok) for tok in cand_tokens)
+                + r"(?:['’]s|['’])?(?![A-Za-z0-9])"
+            )
+            m = re.search(pat, query, flags=re.IGNORECASE)
+            if m is not None:
+                rem = f"{query[:m.start()]} {query[m.end():]}"
+                cand_key = (-len(cand_tokens), -len(cand), idx)
+                if best is None or cand_key < best[:3]:
+                    best = (*cand_key, r, rem)
+    if best is not None:
+        return best[3], best[4]
+    return None, query
+
+
+def _parse_pick_query(
+    query: str,
+    rosters: Sequence[Roster] = (),
+) -> Tuple[Optional[int], Optional[Tuple[int, int]], Optional[int], Optional[str], str, Optional[Roster]]:
+    """Parse `(year, slot_pair, round_num, tier, team_fragment, explicit_roster)` from a query."""
+    raw = query.strip()
+    if not raw:
+        return None, None, None, None, "", None
+
+    explicit_roster, text = _extract_roster_from_query(raw, rosters)
     parsed_year: Optional[int] = None
     slot_pair: Optional[Tuple[int, int]] = None
     parsed_round: Optional[int] = None
@@ -427,12 +498,8 @@ def _parse_pick_query(query: str) -> Tuple[Optional[int], Optional[Tuple[int, in
     if had_pick_token:
         text = re.sub(r"\bpicks?\b", " ", text, flags=re.IGNORECASE)
 
-    text = re.sub(r"(?:'s|’s)\b", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"([A-Za-z0-9])['’](?=\s|$)", r"\1 ", text)
-    text = text.replace("@", " ")
-    text = re.sub(r"[^A-Za-z0-9 ]+", " ", text)
-    team_frag = " ".join(text.lower().split())
-    return parsed_year, slot_pair, parsed_round, parsed_tier, team_frag
+    team_frag = _clean_team_text(text) if explicit_roster is None else ""
+    return parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster
 
 
 def _match_roster_by_query(team_frag: str, rosters: Sequence[Roster]) -> Optional[Roster]:
@@ -442,6 +509,7 @@ def _match_roster_by_query(team_frag: str, rosters: Sequence[Roster]) -> Optiona
     frag_tokens = team_frag.split()
     if not frag_tokens:
         return None
+    long_tokens = [tok for tok in frag_tokens if len(tok) >= 2]
 
     best_score: Optional[Tuple[int, int]] = None
     best_roster: Optional[Roster] = None
@@ -463,9 +531,14 @@ def _match_roster_by_query(team_frag: str, rosters: Sequence[Roster]) -> Optiona
             score = 0
         elif all(tok in name_tokens for tok in frag_tokens):
             score = 1
-        elif team_frag in full or (len(frag_alnum) >= 3 and frag_alnum in full_alnum):
+        elif (len(team_frag) >= 2 and team_frag in full) or (
+            len(frag_alnum) >= 3 and frag_alnum in full_alnum
+        ):
             score = 2
-        elif all(any(tok in nt for nt in name_tokens) for tok in frag_tokens if len(tok) >= 2):
+        elif long_tokens and all(
+            (tok in name_tokens) if len(tok) < 2 else any(tok in nt for nt in name_tokens)
+            for tok in frag_tokens
+        ):
             score = 3
 
         if score is not None:
@@ -550,7 +623,9 @@ def resolve_pick_query(
     """Resolve a slot (`1.06`), tier (`2027 1st mid`), or manager/team (`Troy Harris`)
     pick query into matching `(round, original_roster_id)` pairs against currently owned picks.
     """
-    parsed_year, slot_pair, parsed_round, parsed_tier, team_frag = _parse_pick_query(query)
+    parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster = _parse_pick_query(
+        query, rosters
+    )
     if parsed_year is not None and parsed_year != int(draft_year):
         return []
 
@@ -567,12 +642,12 @@ def resolve_pick_query(
         if pk.season == season_str
     ]
 
-    if slot_pair is not None and not team_frag:
+    if slot_pair is not None and explicit_roster is None and not team_frag:
         hit = _resolve_slot_owner(slot_pair, all_season_picks, rosters_by_id, outlook_order, outlooks)
         return [hit] if hit is not None else []
 
-    if team_frag:
-        matched = _match_roster_by_query(team_frag, rosters)
+    if explicit_roster is not None or team_frag:
+        matched = explicit_roster if explicit_roster is not None else _match_roster_by_query(team_frag, rosters)
         if matched is None:
             return []
         tp = next((t for t in ledger if t.roster_id == matched.roster_id), None)
@@ -951,7 +1026,7 @@ def pick(
         seasons=[str(draft_year)],
         rounds=default_rounds,
     )
-    _, _, parsed_round, _, team_frag = _parse_pick_query(query)
+    _, _, parsed_round, _, team_frag, explicit_roster = _parse_pick_query(query, rosters)
     max_ledger_round = max(
         (pk.round for tp in ledger for pk in tp.picks if pk.season == str(draft_year)),
         default=1,
@@ -998,7 +1073,11 @@ def pick(
         outlooks=mock_res.pick_outlooks,
     )
     if not matches:
-        matched_team = _match_roster_by_query(team_frag, rosters) if team_frag else None
+        matched_team = (
+            explicit_roster
+            if explicit_roster is not None
+            else (_match_roster_by_query(team_frag, rosters) if team_frag else None)
+        )
         if matched_team is not None:
             con.print(
                 f"[yellow]{matched_team.team_name} currently owns no matching {draft_year} picks for '{query}'.[/]"

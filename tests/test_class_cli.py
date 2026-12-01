@@ -588,3 +588,86 @@ def test_class_import_validation_and_standalone_year(ff_home, monkeypatch, tmp_p
     res_combo = runner.invoke(app, ["class", "import", str(bad_csv), "--clear", "--year", "2027"])
     assert res_combo.exit_code == 1
     assert "cannot combine" in res_combo.output.lower()
+
+
+def test_resolve_pick_query_preserves_team_modifier_words_and_rejects_one_char():
+    from ff.class_cli import resolve_pick_query
+    from ff.contracts import FuturePick, TeamPicks
+
+    rosters = build_rosters(_sample_rosters_raw(), _sample_users())
+    rosters[5] = rosters[5].model_copy(update={"team_name": "First Class (@eve)"})
+    book = _sample_book()
+    ranks = {3: 1, 6: 2, 1: 3, 2: 4, 5: 5, 4: 6}
+    ledger = pick_ledger(rosters, _sample_traded_picks(), book, ranks, seasons=["2027"], rounds=2)
+
+    # Mid Pack (roster_id=5) traded away its own 1st and owns only a 2027 2nd (tier=None, not mid).
+    # Give Mid Pack's 2nd an explicit "early" tier to ensure "Mid" is not stripped as a tier filter.
+    updated_ledger = []
+    for tp in ledger:
+        if tp.roster_id == 5:
+            updated_ledger.append(
+                TeamPicks(
+                    roster_id=5,
+                    team_name=tp.team_name,
+                    picks=[
+                        FuturePick(
+                            season="2027",
+                            round=2,
+                            original_roster_id=5,
+                            original_team=tp.team_name,
+                            acquired=False,
+                            tier="early",
+                            value=1500,
+                        )
+                    ],
+                )
+            )
+        else:
+            updated_ledger.append(tp)
+
+    assert resolve_pick_query("Mid Pack", updated_ledger, rosters, draft_year=2027) == [(2, 5)]
+    assert resolve_pick_query("Mid Pack 2nd", updated_ledger, rosters, draft_year=2027) == [(2, 5)]
+    assert resolve_pick_query("Mid Pack's 2027 2nd", updated_ledger, rosters, draft_year=2027) == [(2, 5)]
+
+    # Team named "First Class" keeps "First" as part of the team name rather than round=1.
+    assert resolve_pick_query("First Class", updated_ledger, rosters, draft_year=2027) == [(1, 6), (2, 6)]
+    assert resolve_pick_query("First Class 2nd", updated_ledger, rosters, draft_year=2027) == [(2, 6)]
+
+    # 1-character tokens must never vacuously match rosters[0]
+    assert resolve_pick_query("x", updated_ledger, rosters, draft_year=2027) == []
+    assert resolve_pick_query("z 1st", updated_ledger, rosters, draft_year=2027) == []
+    assert resolve_pick_query("a", updated_ledger, rosters, draft_year=2027) == []
+
+
+def test_class_pick_mid_pack_one_char_and_window_mode_propagation(class_env, monkeypatch):
+    # CLI `ff class pick "Mid Pack"` finds Mid Pack's owned 2nd (does not filter by tier == "mid").
+    res_mid_team = runner.invoke(app, ["class", "pick", "Mid Pack"])
+    assert res_mid_team.exit_code == 0, res_mid_team.output
+    assert "Mid Pack" in res_mid_team.output
+    assert "Round 2" in res_mid_team.output
+
+    # CLI 1-char unknown queries fail cleanly rather than matching rosters[0]
+    for bad_q in ("x", "z 1st"):
+        res_bad = runner.invoke(app, ["class", "pick", bad_q])
+        assert res_bad.exit_code == 1
+        assert "no matching" in res_bad.output.lower()
+
+    # Saved `cfg.window_mode` propagates into `_run_league_mock` / `_league_windows`
+    res_set = runner.invoke(app, ["config", "set-window", "rebuild"])
+    assert res_set.exit_code == 0, res_set.output
+
+    captured: list[tuple[int | None, str | None]] = []
+    orig_windows = cli_mod._league_windows
+
+    def spy_windows(*args, **kwargs):
+        captured.append((kwargs.get("target_roster_id"), kwargs.get("window_mode")))
+        return orig_windows(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "_league_windows", spy_windows)
+    res_mock = runner.invoke(app, ["class", "mock", "--rounds", "2", "--sims", "50"])
+    assert res_mock.exit_code == 0, res_mock.output
+    assert captured == [(1, "rebuild")]
+
+    res_strat = runner.invoke(app, ["class", "strategy", "--sims", "50"])
+    assert res_strat.exit_code == 0, res_strat.output
+    assert "target: rebuild" in res_strat.output
