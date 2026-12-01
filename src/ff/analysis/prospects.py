@@ -2,17 +2,52 @@
 
 from __future__ import annotations
 
+import math
+import random
 import sys
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from ff.contracts import Format, Prospect, ProspectSnapshot, StockMove
+from ff.analysis.fit import detect_status, positional_standing
+from ff.contracts import (
+    DraftClassStrategy,
+    Format,
+    MockDraftResult,
+    MockPick,
+    PickOutlook,
+    PickProspectOdds,
+    PositionStanding,
+    Prospect,
+    ProspectLanding,
+    ProspectSnapshot,
+    ProspectTarget,
+    Roster,
+    RosterValuation,
+    StockMove,
+    TargetReachability,
+    TeamWindow,
+)
 
 _VALID_SOURCES = frozenset({"auto", "espn", "market", "import"})
 _MARKET_AUTO_MIN_COUNT = 10
 _TIER_DROP_THRESHOLD = 0.12
 _MAX_TIERS = 8
 _PICK_RANGE_PCT = 0.22
+_MOCK_SIGMA = 0.14
+_NEED_MAX_TILT: Dict[str, float] = {"rebuild": 0.08, "balanced": 0.14, "contend": 0.20}
+_CONTEND_WR_RB_BONUS = 0.02
+_CONTEND_TILT_CAP = 0.22
+_WINDOW_TO_STATUS: Dict[str, str] = {
+    "contend": "contend",
+    "rebuild": "rebuild",
+    "middle_trap": "balanced",
+}
+_STANDING_POSITIONS = ("QB", "RB", "WR", "TE")
+_PRIORITY_ORDER: Dict[str, int] = {"must": 0, "target": 1, "watch": 2, "fade": 3}
+_BUBBLE_MIN_PROB = 0.20
+_TRADE_UP_AVAIL_CUTOFF = 0.30
+_TRADE_UP_TARGET_AVAIL = 0.70
+_TIER_CLIFF_WINDOW = 2
 
 _ENRICH_FIELDS = (
     "espn_id",
@@ -423,3 +458,837 @@ def compute_stock_moves(
             )
         )
     return moves
+
+
+def _format_pick_label(overall_pick: int, num_teams: int) -> str:
+    n = max(1, num_teams)
+    rnd = ((overall_pick - 1) // n) + 1
+    slot = ((overall_pick - 1) % n) + 1
+    return f"{rnd}.{slot:02d}"
+
+
+def _format_round_slot(round_num: int, slot_float: float, num_teams: int) -> Tuple[int, str]:
+    n = max(1, num_teams)
+    slot_int = max(1, min(n, round(slot_float)))
+    return slot_int, f"{round_num}.{slot_int:02d}"
+
+
+def _pick_overall(po: PickOutlook, num_teams: int) -> int:
+    n = max(1, num_teams)
+    slot_int, _ = _format_round_slot(po.round, po.expected_slot, n)
+    return (po.round - 1) * n + slot_int
+
+
+def _percentile(sorted_vals: Sequence[int], q: float) -> int:
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = round(q * (len(sorted_vals) - 1))
+    return sorted_vals[max(0, min(len(sorted_vals) - 1, idx))]
+
+
+def _traded_owner_map(
+    traded_picks: Sequence[Dict[str, Any]],
+    draft_year: int,
+    valid_rids: Set[int],
+) -> Dict[Tuple[int, int], int]:
+    """Reconcile Sleeper `traded_picks` for `draft_year` (last row wins per pick)."""
+    season_str = str(draft_year)
+    current: Dict[Tuple[int, int], int] = {}
+    for t in traded_picks:
+        if str(t.get("season", "")) != season_str:
+            continue
+        rnd = t.get("round")
+        orig = t.get("roster_id")
+        owner = t.get("owner_id")
+        if (
+            isinstance(rnd, int)
+            and isinstance(orig, int)
+            and isinstance(owner, int)
+            and owner in valid_rids
+        ):
+            current[(rnd, orig)] = owner
+    return current
+
+
+def _normalize_draft_orders(
+    draft_orders: Sequence[Sequence[int]],
+    roster_ids: Sequence[int],
+    val_by_id: Dict[int, RosterValuation],
+) -> List[List[int]]:
+    valid_set = set(roster_ids)
+    normalized: List[List[int]] = []
+    for raw_order in draft_orders:
+        seen: Set[int] = set()
+        clean: List[int] = []
+        for rid in raw_order:
+            if rid in valid_set and rid not in seen:
+                seen.add(rid)
+                clean.append(rid)
+        if not clean:
+            continue
+        for rid in roster_ids:
+            if rid not in seen:
+                seen.add(rid)
+                clean.append(rid)
+        normalized.append(clean)
+
+    if normalized:
+        return normalized
+
+    mid = (len(roster_ids) + 1) / 2.0
+
+    def _fallback_key(rid: int) -> Tuple[float, int, int]:
+        v = val_by_id.get(rid)
+        pr = float(v.power_rank) if (v is not None and v.power_rank is not None) else mid
+        tv = v.total_value if v is not None else 0
+        return (pr, -tv, -rid)
+
+    fallback = sorted(roster_ids, key=_fallback_key, reverse=True)
+    return [fallback]
+
+
+def _team_need_profiles(
+    rosters: Sequence[Roster],
+    val_by_id: Dict[int, RosterValuation],
+    team_names: Dict[int, str],
+    roster_positions: Sequence[str],
+    windows: Optional[Dict[int, TeamWindow]],
+) -> Tuple[Dict[int, str], Dict[int, Dict[str, float]], Dict[int, Dict[str, float]]]:
+    """Compute per-team competitive mode, positional hole severity, and need tilt."""
+    all_vals: List[RosterValuation] = [
+        val_by_id.get(r.roster_id) or RosterValuation(roster_id=r.roster_id, team_name=team_names[r.roster_id])
+        for r in rosters
+    ]
+    val_map = {v.roster_id: v for v in all_vals}
+
+    inferred_ranks: Dict[int, Optional[int]] = {}
+    has_values = any(v.total_value > 0 for v in all_vals)
+    if has_values:
+        ranked = sorted(all_vals, key=lambda v: (-v.total_value, v.roster_id))
+        for idx, v in enumerate(ranked, start=1):
+            inferred_ranks[v.roster_id] = v.power_rank if v.power_rank is not None else idx
+    else:
+        for v in all_vals:
+            inferred_ranks[v.roster_id] = v.power_rank
+
+    pos_slots = list(roster_positions)
+    num_teams = len(rosters)
+    modes: Dict[int, str] = {}
+    holes: Dict[int, Dict[str, float]] = {}
+    tilts: Dict[int, Dict[str, float]] = {}
+
+    for r in rosters:
+        rid = r.roster_id
+        tw = windows.get(rid) if windows else None
+        if tw is not None:
+            mode = _WINDOW_TO_STATUS.get(tw.effective_target, "balanced")
+        else:
+            mode = detect_status(inferred_ranks.get(rid), num_teams)
+        modes[rid] = mode
+
+        standings = positional_standing(val_map[rid], all_vals, pos_slots)
+        pos_holes: Dict[str, float] = {p: 0.0 for p in _STANDING_POSITIONS}
+        for st in standings:
+            if st.is_hole and st.median > 0:
+                pos_holes[st.position] = max(0.0, min(1.0, (st.median - st.mine) / st.median))
+        holes[rid] = pos_holes
+
+        max_tilt = _NEED_MAX_TILT.get(mode, 0.14)
+        pos_tilts: Dict[str, float] = {}
+        for pos in _STANDING_POSITIONS:
+            tilt = max_tilt * pos_holes.get(pos, 0.0)
+            if mode == "contend" and pos in ("RB", "WR"):
+                tilt = min(_CONTEND_TILT_CAP, tilt + _CONTEND_WR_RB_BONUS)
+            pos_tilts[pos] = tilt
+        tilts[rid] = pos_tilts
+
+    return modes, holes, tilts
+
+
+def _compute_bubble_note(
+    slot_counts: Dict[int, int],
+    n_sims: int,
+    num_teams: int,
+    playoff_teams: int,
+) -> Optional[str]:
+    if n_sims <= 0 or num_teams <= 1:
+        return None
+    clamped_po = max(0, min(num_teams, playoff_teams))
+    cutoff = num_teams - clamped_po
+    if cutoff <= 0 or cutoff >= num_teams:
+        return None
+
+    non_po_slots = sorted(s for s in slot_counts if s <= cutoff)
+    po_slots = sorted(s for s in slot_counts if s > cutoff)
+    if not non_po_slots or not po_slots:
+        return None
+
+    non_po_cnt = sum(slot_counts[s] for s in non_po_slots)
+    po_cnt = sum(slot_counts[s] for s in po_slots)
+    # Require >= 20% probability on each side of the playoff boundary
+    if (non_po_cnt / n_sims) < (_BUBBLE_MIN_PROB - 1e-12) or (po_cnt / n_sims) < (
+        _BUBBLE_MIN_PROB - 1e-12
+    ):
+        return None
+
+    non_po_pct = round((non_po_cnt / n_sims) * 100)
+    po_pct = round((po_cnt / n_sims) * 100)
+    non_po_range = (
+        f"slot {non_po_slots[0]}"
+        if non_po_slots[0] == non_po_slots[-1]
+        else f"slots {non_po_slots[0]}-{non_po_slots[-1]}"
+    )
+    po_range = (
+        f"slot {po_slots[0]}"
+        if po_slots[0] == po_slots[-1]
+        else f"slots {po_slots[0]}-{po_slots[-1]}"
+    )
+    return f"Playoff bubble: {non_po_pct}% miss ({non_po_range}), {po_pct}% make ({po_range})"
+
+
+def _pick_rationale(mode: str, pos: str, hole: float, bpa_flipped: bool) -> str:
+    if mode == "contend":
+        if hole > 0.0:
+            return f"Contender need: {pos}"
+        if pos in ("RB", "WR") and bpa_flipped:
+            return f"Contender win-now: {pos}"
+        return "Contender BPA"
+    if mode == "rebuild":
+        if bpa_flipped and hole > 0.0:
+            return f"Rebuild need: {pos}"
+        return "Rebuild BPA"
+    if hole > 0.0:
+        return f"Balanced need: {pos}"
+    return "Balanced BPA"
+
+
+def _build_pick_outlooks(
+    *,
+    draft_year: int,
+    rounds: int,
+    num_teams: int,
+    roster_ids: Sequence[int],
+    team_names: Dict[int, str],
+    current_owner: Dict[Tuple[int, int], int],
+    slot_counts: Dict[int, Dict[int, int]],
+    expected_slot_by_orig: Dict[int, float],
+    slot_denom: int,
+    playoff_teams: int,
+    prospects: Sequence[Prospect],
+    avail_counts: Optional[Dict[Tuple[int, int], List[int]]] = None,
+    taken_counts: Optional[Dict[Tuple[int, int], List[int]]] = None,
+    priority_by_key: Optional[Dict[str, str]] = None,
+    n_sims: int = 0,
+) -> List[PickOutlook]:
+    orig_meta: Dict[int, Tuple[int, int, Dict[int, float], Optional[str]]] = {}
+    for orig_rid in roster_ids:
+        sc = slot_counts[orig_rid]
+        orig_meta[orig_rid] = (
+            min(sc),
+            max(sc),
+            {s: round(c / slot_denom, 4) for s, c in sorted(sc.items())},
+            _compute_bubble_note(sc, slot_denom, num_teams, playoff_teams),
+        )
+
+    prio = priority_by_key or {}
+    outlooks: List[PickOutlook] = []
+    for rnd in range(1, rounds + 1):
+        for orig_rid in roster_ids:
+            slot_low, slot_high, slot_odds, bubble_note = orig_meta[orig_rid]
+            owner_rid = current_owner.get((rnd, orig_rid), orig_rid)
+            prospect_odds: List[PickProspectOdds] = []
+            if avail_counts is not None and taken_counts is not None and n_sims > 0:
+                a_list = avail_counts[(rnd, orig_rid)]
+                t_list = taken_counts[(rnd, orig_rid)]
+                ranked_odds = sorted(
+                    (
+                        (t_list[i], a_list[i], i)
+                        for i in range(len(prospects))
+                        if a_list[i] > 0 or t_list[i] > 0
+                    ),
+                    key=lambda item: (
+                        -item[0],
+                        -item[1],
+                        prospects[item[2]].class_rank
+                        if prospects[item[2]].class_rank > 0
+                        else item[2] + 1,
+                        item[2],
+                    ),
+                )
+                prospect_odds = [
+                    PickProspectOdds(
+                        prospect_key=prospects[i].prospect_key,
+                        name=prospects[i].name,
+                        position=prospects[i].position,
+                        class_rank=(
+                            prospects[i].class_rank if prospects[i].class_rank > 0 else i + 1
+                        ),
+                        tier=prospects[i].tier,
+                        avail_pct=round(a_cnt / n_sims, 4),
+                        taken_pct=round(t_cnt / n_sims, 4),
+                        priority=prio.get(prospects[i].prospect_key),
+                    )
+                    for t_cnt, a_cnt, i in ranked_odds
+                ]
+
+            outlooks.append(
+                PickOutlook(
+                    season=str(draft_year),
+                    round=rnd,
+                    owner_roster_id=owner_rid,
+                    owner_team=team_names[owner_rid],
+                    original_roster_id=orig_rid,
+                    original_team=team_names[orig_rid],
+                    acquired=owner_rid != orig_rid,
+                    expected_slot=expected_slot_by_orig[orig_rid],
+                    slot_low=slot_low,
+                    slot_high=slot_high,
+                    slot_odds=slot_odds,
+                    bubble_note=bubble_note,
+                    prospects=prospect_odds,
+                )
+            )
+    outlooks.sort(key=lambda po: (po.round, po.expected_slot, po.original_roster_id))
+    return outlooks
+
+
+def _build_illustrative_mock(
+    *,
+    prospects: Sequence[Prospect],
+    base_scores: Sequence[float],
+    positions: Sequence[str],
+    expected_order: Sequence[int],
+    rounds: int,
+    total_picks: int,
+    current_owner: Dict[Tuple[int, int], int],
+    team_names: Dict[int, str],
+    team_mults: Dict[int, Dict[str, float]],
+    team_modes: Dict[int, str],
+    team_holes: Dict[int, Dict[str, float]],
+) -> List[MockPick]:
+    remaining_ill = sorted(
+        range(len(prospects)),
+        key=lambda i: (
+            -base_scores[i],
+            prospects[i].class_rank if prospects[i].class_rank > 0 else i + 1,
+            prospects[i].prospect_key,
+        ),
+    )
+    illustrative: List[MockPick] = []
+    overall_ill = 0
+    for rnd in range(1, rounds + 1):
+        if overall_ill >= total_picks:
+            break
+        for slot, orig_rid in enumerate(expected_order, start=1):
+            if overall_ill >= total_picks:
+                break
+            overall_ill += 1
+            owner_rid = current_owner.get((rnd, orig_rid), orig_rid)
+            mults = team_mults[owner_rid]
+            bpa_idx = remaining_ill[0]
+            best_pos_in_rem = 0
+            best_idx = bpa_idx
+            best_val = -1.0
+            for pos_in_rem, p_idx in enumerate(remaining_ill):
+                score = base_scores[p_idx] * mults.get(positions[p_idx], 1.0)
+                if score > best_val:
+                    best_val = score
+                    best_idx = p_idx
+                    best_pos_in_rem = pos_in_rem
+            remaining_ill.pop(best_pos_in_rem)
+            chosen = prospects[best_idx]
+            hole = team_holes[owner_rid].get(chosen.position, 0.0)
+            illustrative.append(
+                MockPick(
+                    overall_pick=overall_ill,
+                    round=rnd,
+                    slot=slot,
+                    pick_label=f"{rnd}.{slot:02d}",
+                    owner_roster_id=owner_rid,
+                    owner_team=team_names[owner_rid],
+                    original_team=team_names[orig_rid],
+                    acquired=owner_rid != orig_rid,
+                    prospect_key=chosen.prospect_key,
+                    prospect_name=chosen.name,
+                    position=chosen.position,
+                    class_rank=chosen.class_rank if chosen.class_rank > 0 else best_idx + 1,
+                    rationale=_pick_rationale(
+                        team_modes[owner_rid],
+                        chosen.position,
+                        hole,
+                        best_idx != bpa_idx,
+                    ),
+                )
+            )
+    return illustrative
+
+
+def simulate_rookie_mock(
+    board: Sequence[Prospect],
+    rosters: Sequence[Roster],
+    valuations: Sequence[RosterValuation],
+    traded_picks: Sequence[Dict[str, Any]],
+    draft_orders: Sequence[Sequence[int]],
+    roster_positions: Sequence[str],
+    fmt: Format,
+    *,
+    draft_year: int,
+    rounds: int = 2,
+    sims: int = 1000,
+    seed: int = 0,
+    targets: Optional[Sequence[ProspectTarget]] = (),
+    windows: Optional[Dict[int, TeamWindow]] = None,
+    playoff_teams: int = 6,
+) -> MockDraftResult:
+    """Run a seeded league-aware Monte Carlo rookie mock draft simulation."""
+    del fmt  # format is already encoded in `board` scores and `roster_positions`
+    rounds_clean = max(0, int(rounds))
+    n_sims = max(0, int(sims))
+    deduped_board = _dedup_by_key(board)
+    prospects = sorted(
+        deduped_board,
+        key=lambda p: (
+            p.class_rank if p.class_rank > 0 else sys.maxsize,
+            -p.class_score,
+            p.prospect_key,
+        ),
+    )
+    source_label = prospects[0].source_label if prospects else ""
+
+    if not rosters:
+        return MockDraftResult(
+            draft_year=draft_year,
+            source_label=source_label,
+            sims=n_sims,
+            rounds=rounds_clean,
+            num_teams=0,
+            prospect_count=len(prospects),
+            truncated=False,
+            illustrative=[],
+            pick_outlooks=[],
+            landings={},
+        )
+
+    num_teams = len(rosters)
+    roster_ids = [r.roster_id for r in rosters]
+    valid_rids = set(roster_ids)
+    val_by_id = {v.roster_id: v for v in valuations}
+    team_names: Dict[int, str] = {}
+    for r in rosters:
+        v = val_by_id.get(r.roster_id)
+        if r.team_name and r.team_name != "Unknown":
+            team_names[r.roster_id] = r.team_name
+        elif v is not None and v.team_name:
+            team_names[r.roster_id] = v.team_name
+        else:
+            team_names[r.roster_id] = r.team_name or f"Team {r.roster_id}"
+
+    current_owner = _traded_owner_map(traded_picks, draft_year, valid_rids)
+    orders = _normalize_draft_orders(draft_orders, roster_ids, val_by_id)
+    slot_denom = n_sims if n_sims > 0 else len(orders)
+
+    slot_counts: Dict[int, Dict[int, int]] = {rid: {} for rid in roster_ids}
+    for t in range(slot_denom):
+        order = orders[t % len(orders)]
+        for slot, orig_rid in enumerate(order, start=1):
+            counts = slot_counts[orig_rid]
+            counts[slot] = counts.get(slot, 0) + 1
+
+    expected_slot_by_orig: Dict[int, float] = {
+        orig_rid: round(sum(s * c for s, c in slot_counts[orig_rid].items()) / slot_denom, 2)
+        for orig_rid in roster_ids
+    }
+
+    max_picks = rounds_clean * num_teams
+    total_picks = min(max_picks, len(prospects))
+    truncated = max_picks > 0 and len(prospects) < max_picks
+
+    if not prospects or total_picks == 0 or n_sims == 0:
+        outlooks_empty = _build_pick_outlooks(
+            draft_year=draft_year,
+            rounds=rounds_clean,
+            num_teams=num_teams,
+            roster_ids=roster_ids,
+            team_names=team_names,
+            current_owner=current_owner,
+            slot_counts=slot_counts,
+            expected_slot_by_orig=expected_slot_by_orig,
+            slot_denom=slot_denom,
+            playoff_teams=playoff_teams,
+            prospects=prospects,
+        )
+        return MockDraftResult(
+            draft_year=draft_year,
+            source_label=source_label,
+            sims=n_sims,
+            rounds=rounds_clean,
+            num_teams=num_teams,
+            prospect_count=len(prospects),
+            truncated=truncated,
+            illustrative=[],
+            pick_outlooks=outlooks_empty,
+            landings={},
+        )
+
+    team_modes, team_holes, team_tilts = _team_need_profiles(
+        rosters, val_by_id, team_names, roster_positions, windows
+    )
+    team_mults: Dict[int, Dict[str, float]] = {
+        rid: {pos: 1.0 + tilt for pos, tilt in pos_tilts.items()}
+        for rid, pos_tilts in team_tilts.items()
+    }
+    priority_by_key: Dict[str, str] = {t.prospect_key: t.priority for t in (targets or ())}
+
+    num_prospects = len(prospects)
+    base_scores = [
+        p.class_score
+        if p.class_score > 0.0
+        else 100.0 / ((p.class_rank if p.class_rank > 0 else idx + 1) ** 0.55)
+        for idx, p in enumerate(prospects)
+    ]
+    positions = [p.position for p in prospects]
+
+    avail_counts: Dict[Tuple[int, int], List[int]] = {
+        (rnd, rid): [0] * num_prospects
+        for rnd in range(1, rounds_clean + 1)
+        for rid in roster_ids
+    }
+    taken_counts: Dict[Tuple[int, int], List[int]] = {
+        (rnd, rid): [0] * num_prospects
+        for rnd in range(1, rounds_clean + 1)
+        for rid in roster_ids
+    }
+    landing_picks: List[List[int]] = [[] for _ in range(num_prospects)]
+    landing_team_counts: List[Dict[int, int]] = [{} for _ in range(num_prospects)]
+
+    rng = random.Random(seed)
+    for t in range(n_sims):
+        order = orders[t % len(orders)]
+        trial_scores = [
+            base_scores[i] * math.exp(rng.gauss(0.0, _MOCK_SIGMA))
+            for i in range(num_prospects)
+        ]
+        remaining = list(range(num_prospects))
+        overall_pick = 0
+        for rnd in range(1, rounds_clean + 1):
+            if overall_pick >= total_picks:
+                break
+            for orig_rid in order:
+                if overall_pick >= total_picks:
+                    break
+                overall_pick += 1
+                pick_key = (rnd, orig_rid)
+                owner_rid = current_owner.get(pick_key, orig_rid)
+                mults = team_mults[owner_rid]
+
+                a_counts = avail_counts[pick_key]
+                best_pos_in_rem = 0
+                best_idx = remaining[0]
+                best_val = -1.0
+                for pos_in_rem, p_idx in enumerate(remaining):
+                    a_counts[p_idx] += 1
+                    score = trial_scores[p_idx] * mults.get(positions[p_idx], 1.0)
+                    if score > best_val:
+                        best_val = score
+                        best_idx = p_idx
+                        best_pos_in_rem = pos_in_rem
+
+                remaining.pop(best_pos_in_rem)
+                taken_counts[pick_key][best_idx] += 1
+                landing_picks[best_idx].append(overall_pick)
+                team_counts = landing_team_counts[best_idx]
+                team_counts[owner_rid] = team_counts.get(owner_rid, 0) + 1
+
+    pick_outlooks = _build_pick_outlooks(
+        draft_year=draft_year,
+        rounds=rounds_clean,
+        num_teams=num_teams,
+        roster_ids=roster_ids,
+        team_names=team_names,
+        current_owner=current_owner,
+        slot_counts=slot_counts,
+        expected_slot_by_orig=expected_slot_by_orig,
+        slot_denom=n_sims,
+        playoff_teams=playoff_teams,
+        prospects=prospects,
+        avail_counts=avail_counts,
+        taken_counts=taken_counts,
+        priority_by_key=priority_by_key,
+        n_sims=n_sims,
+    )
+
+    landings: Dict[str, ProspectLanding] = {}
+    for i, p in enumerate(prospects):
+        picks_list = landing_picks[i]
+        if not picks_list:
+            continue
+        sorted_picks = sorted(picks_list)
+        top_team_rows = sorted(
+            landing_team_counts[i].items(),
+            key=lambda item: (-item[1], team_names[item[0]], item[0]),
+        )[:3]
+        landings[p.prospect_key] = ProspectLanding(
+            prospect_key=p.prospect_key,
+            name=p.name,
+            position=p.position,
+            class_rank=p.class_rank if p.class_rank > 0 else i + 1,
+            p10_pick=_percentile(sorted_picks, 0.10),
+            median_pick=_percentile(sorted_picks, 0.50),
+            p90_pick=_percentile(sorted_picks, 0.90),
+            top_teams=[
+                (team_names[rid], round(cnt / n_sims, 4)) for rid, cnt in top_team_rows
+            ],
+        )
+
+    expected_order = sorted(roster_ids, key=lambda rid: (expected_slot_by_orig[rid], rid))
+    illustrative = _build_illustrative_mock(
+        prospects=prospects,
+        base_scores=base_scores,
+        positions=positions,
+        expected_order=expected_order,
+        rounds=rounds_clean,
+        total_picks=total_picks,
+        current_owner=current_owner,
+        team_names=team_names,
+        team_mults=team_mults,
+        team_modes=team_modes,
+        team_holes=team_holes,
+    )
+
+    return MockDraftResult(
+        draft_year=draft_year,
+        source_label=source_label,
+        sims=n_sims,
+        rounds=rounds_clean,
+        num_teams=num_teams,
+        prospect_count=len(prospects),
+        truncated=truncated,
+        illustrative=illustrative,
+        pick_outlooks=pick_outlooks,
+        landings=landings,
+    )
+
+
+def _find_tier_cliffs(
+    board: Sequence[Prospect],
+    mock: MockDraftResult,
+    owned_picks: Sequence[PickOutlook],
+) -> List[str]:
+    if not board or not owned_picks:
+        return []
+    num_teams = max(1, mock.num_teams)
+    ordered = sorted(
+        board,
+        key=lambda p: (
+            p.class_rank if p.class_rank > 0 else sys.maxsize,
+            -p.class_score,
+            p.prospect_key,
+        ),
+    )
+    fallback_ranks = {p.prospect_key: idx for idx, p in enumerate(ordered, start=1)}
+    all_tier_one = all(p.tier <= 1 for p in ordered)
+    owned_overalls = [
+        (_pick_overall(po, num_teams), _format_round_slot(po.round, po.expected_slot, num_teams)[1])
+        for po in owned_picks
+    ]
+
+    by_pos: Dict[str, List[Prospect]] = {}
+    for p in ordered:
+        by_pos.setdefault(p.position, []).append(p)
+
+    cliffs: List[Tuple[int, str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for pos in _STANDING_POSITIONS:
+        pos_list = by_pos.get(pos, [])
+        for prev_p, curr_p in zip(pos_list, pos_list[1:]):
+            tier_drop = curr_p.tier > prev_p.tier
+            score_drop = (
+                all_tier_one
+                and prev_p.class_score > 0.0
+                and ((prev_p.class_score - curr_p.class_score) / prev_p.class_score)
+                > _TIER_DROP_THRESHOLD
+            )
+            if not (tier_drop or score_drop):
+                continue
+
+            landing = mock.landings.get(prev_p.prospect_key)
+            cliff_pick = (
+                landing.median_pick
+                if landing is not None
+                else (
+                    prev_p.class_rank
+                    if prev_p.class_rank > 0
+                    else fallback_ranks[prev_p.prospect_key]
+                )
+            )
+            near_owned = [
+                (abs(cliff_pick - owned_ov), owned_lbl)
+                for owned_ov, owned_lbl in owned_overalls
+                if abs(cliff_pick - owned_ov) <= _TIER_CLIFF_WINDOW
+            ]
+            if not near_owned:
+                continue
+
+            cliff_key = (pos, prev_p.prospect_key)
+            if cliff_key in seen:
+                continue
+            seen.add(cliff_key)
+            _, nearest_label = min(near_owned, key=lambda item: item[0])
+            cliff_label = _format_pick_label(cliff_pick, num_teams)
+            if tier_drop:
+                msg = (
+                    f"{pos} Tier {prev_p.tier}->{curr_p.tier} drop after {prev_p.name} "
+                    f"(~{cliff_label}, near {nearest_label})"
+                )
+            else:
+                msg = (
+                    f"{pos} tier drop after {prev_p.name} (~{cliff_label}, near {nearest_label})"
+                )
+            cliffs.append((cliff_pick, pos, msg))
+
+    cliffs.sort(key=lambda item: (item[0], item[1]))
+    return [msg for _, _, msg in cliffs]
+
+
+def build_class_strategy(
+    mock: MockDraftResult,
+    my_roster_id: int,
+    my_window_label: str,
+    my_standings: Sequence[PositionStanding],
+    targets: Sequence[ProspectTarget],
+    board: Sequence[Prospect],
+) -> DraftClassStrategy:
+    """Summarize team-specific target reachability, trade-up slots, and tier cliffs."""
+    num_teams = max(1, mock.num_teams)
+    source_label = mock.source_label or (board[0].source_label if board else "")
+    positional_holes = [
+        st.position
+        for st in sorted(my_standings, key=lambda s: (s.mine - s.median, s.position))
+        if st.is_hole
+    ]
+
+    owned_picks = sorted(
+        (po for po in mock.pick_outlooks if po.owner_roster_id == my_roster_id),
+        key=lambda po: (po.round, po.expected_slot, po.original_roster_id),
+    )
+
+    board_by_key: Dict[str, Prospect] = {p.prospect_key: p for p in board}
+    avail_by_pick: Dict[Tuple[int, int], Dict[str, float]] = {
+        (po.round, po.original_roster_id): {
+            ppo.prospect_key: ppo.avail_pct for ppo in po.prospects
+        }
+        for po in mock.pick_outlooks
+    }
+    overall_by_pick: List[Tuple[int, PickOutlook]] = [
+        (_pick_overall(po, num_teams), po) for po in mock.pick_outlooks
+    ]
+
+    ordered_targets = sorted(
+        targets,
+        key=lambda t: (
+            _PRIORITY_ORDER.get(t.priority, 99),
+            t.my_rank if t.my_rank is not None else sys.maxsize,
+            board_by_key[t.prospect_key].class_rank
+            if t.prospect_key in board_by_key and board_by_key[t.prospect_key].class_rank > 0
+            else sys.maxsize,
+            t.name.lower(),
+        ),
+    )
+
+    reachability: List[TargetReachability] = []
+    for target in ordered_targets:
+        key = target.prospect_key
+        prospect = board_by_key.get(key)
+        landing = mock.landings.get(key)
+        class_rank = (
+            prospect.class_rank
+            if (prospect is not None and prospect.class_rank > 0)
+            else (landing.class_rank if landing is not None else None)
+        )
+        p10_pick = landing.p10_pick if landing is not None else None
+        median_pick = landing.median_pick if landing is not None else None
+        p90_pick = landing.p90_pick if landing is not None else None
+
+        if not owned_picks:
+            best_label = None
+            avail_best = 0.0
+            best_overall: Optional[int] = None
+        else:
+            best_po = max(
+                owned_picks,
+                key=lambda po: (
+                    avail_by_pick[(po.round, po.original_roster_id)].get(key, 0.0),
+                    -_pick_overall(po, num_teams),
+                ),
+            )
+            _, best_label = _format_round_slot(best_po.round, best_po.expected_slot, num_teams)
+            best_overall = _pick_overall(best_po, num_teams)
+            avail_best = avail_by_pick[(best_po.round, best_po.original_roster_id)].get(key, 0.0)
+
+        rec_slot: Optional[int] = None
+        if target.priority == "fade":
+            action = "Fade / pass"
+        elif prospect is None and landing is None:
+            action = "Off-board sleeper (unranked in consensus)"
+        elif landing is None:
+            action = "Likely available (late/UDFA)"
+        elif not owned_picks:
+            if target.priority in ("must", "target"):
+                rec_slot = landing.p10_pick
+                rec_label = _format_pick_label(rec_slot, num_teams)
+                action = f"No owned picks; trade into ~{rec_label}"
+            else:
+                action = "No owned picks; monitor"
+        elif (
+            target.priority in ("must", "target")
+            and avail_best < _TRADE_UP_AVAIL_CUTOFF
+            and best_overall is not None
+            and best_overall > 1
+        ):
+            candidates = [
+                (ov_slot, avail_by_pick[(po.round, po.original_roster_id)].get(key, 0.0))
+                for ov_slot, po in overall_by_pick
+                if ov_slot < best_overall
+                and avail_by_pick[(po.round, po.original_roster_id)].get(key, 0.0)
+                >= _TRADE_UP_TARGET_AVAIL
+            ]
+            if candidates:
+                rec_slot = max(candidates, key=lambda item: (item[0], item[1]))[0]
+            else:
+                rec_slot = max(1, min(best_overall - 1, landing.p10_pick))
+            rec_label = _format_pick_label(rec_slot, num_teams)
+            action = f"Trade up to ~{rec_label} ({avail_best:.0%} at {best_label})"
+        elif avail_best >= 0.75:
+            action = f"Hold / likely available at {best_label} ({avail_best:.0%})"
+        elif avail_best >= _TRADE_UP_AVAIL_CUTOFF:
+            if target.priority in ("must", "target"):
+                action = f"Coin-flip at {best_label} ({avail_best:.0%}); watch trade-up"
+            else:
+                action = f"Watch at {best_label} ({avail_best:.0%})"
+        else:
+            action = f"Unlikely at {best_label} ({avail_best:.0%}); monitor"
+
+        reachability.append(
+            TargetReachability(
+                target=target,
+                class_rank=class_rank,
+                p10_pick=p10_pick,
+                median_pick=median_pick,
+                p90_pick=p90_pick,
+                best_owned_pick=best_label,
+                avail_at_best_pick=avail_best,
+                recommended_slot=rec_slot,
+                action=action,
+            )
+        )
+
+    tier_cliffs = _find_tier_cliffs(board, mock, owned_picks)
+    return DraftClassStrategy(
+        draft_year=mock.draft_year,
+        source_label=source_label,
+        window_label=my_window_label,
+        positional_holes=positional_holes,
+        owned_picks=owned_picks,
+        target_reachability=reachability,
+        tier_cliffs=tier_cliffs,
+    )
