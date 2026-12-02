@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -274,6 +274,7 @@ class StandingProjection(BaseModel):
     exp_wins: float  # expected final wins (ties count half)
     playoff_odds: float  # 0..1
     draft_slot: float  # expected pick slot in next year's rookie draft (1 = first)
+    slot_odds: Dict[int, float] = Field(default_factory=dict)
 
 
 class FabClaim(BaseModel):
@@ -1028,3 +1029,173 @@ class TeamWindow(BaseModel):
     pick_value: int = 0
     season_phase: SeasonPhase
     flags: List[AssetDurationFlag] = Field(default_factory=list)
+
+
+class Prospect(BaseModel):
+    """An upcoming rookie draft prospect normalized across ESPN, market, or imported boards."""
+
+    prospect_key: str
+    name: str
+    position: Literal["QB", "RB", "WR", "TE"]
+    draft_year: int
+    espn_id: Optional[str] = None
+    sleeper_id: Optional[str] = None
+    college: Optional[str] = None
+    height: Optional[str] = None
+    weight: Optional[str] = None
+    nfl_overall_rank: Optional[int] = None
+    nfl_pos_rank: Optional[int] = None
+    nfl_grade: Optional[float] = None
+    nfl_draft_round: Optional[int] = None
+    nfl_draft_pick: Optional[int] = None
+    nfl_team: Optional[str] = None
+    market_value: Optional[int] = None
+    secondary_value: Optional[int] = None
+    imported_rank: Optional[int] = None
+    source: Literal["espn", "market", "import", "blended"]
+    source_label: str
+    class_score: float = 0.0
+    class_rank: int = 0
+    pos_rank: int = 0
+    tier: int = 1
+    expected_pick_low: int = 1
+    expected_pick_high: int = 1
+
+
+class ProspectTarget(BaseModel):
+    """A manager's watchlist entry, priority tag, and optional personal rank override."""
+
+    prospect_key: str
+    name: str
+    position: Optional[str] = None
+    priority: Literal["must", "target", "watch", "fade"] = "target"
+    my_rank: Optional[int] = None
+    note: str = ""
+    updated_at: str
+
+
+class ProspectSnapshot(BaseModel):
+    """A dated consensus board snapshot used to track prospect stock movement."""
+
+    date: str
+    source: str
+    source_label: str
+    format_key: str
+    ranks: Dict[str, int]
+    nfl_ranks: Dict[str, int] = Field(default_factory=dict)
+
+
+class StockMove(BaseModel):
+    """Rank delta for a prospect between the current board and a prior same-source snapshot."""
+
+    prospect_key: str
+    name: str
+    position: str
+    current_rank: int
+    previous_rank: Optional[int] = None
+    rank_delta: Optional[int] = None
+    nfl_rank_delta: Optional[int] = None
+    is_new: bool = False
+
+
+class PickProspectOdds(BaseModel):
+    """Simulated availability and selection odds for one prospect at a specific rookie pick."""
+
+    prospect_key: str
+    name: str
+    position: str
+    class_rank: int
+    tier: int
+    avail_pct: float
+    taken_pct: float
+    priority: Optional[str] = None
+
+
+class PickOutlook(BaseModel):
+    """Simulated draft slot range, playoff-bubble split, and likely prospects for one pick."""
+
+    season: str
+    round: int
+    owner_roster_id: int
+    owner_team: str
+    original_roster_id: int
+    original_team: str
+    acquired: bool = False
+    expected_slot: float
+    slot_low: int
+    slot_high: int
+    slot_odds: Dict[int, float] = Field(default_factory=dict)
+    bubble_note: Optional[str] = None
+    prospects: List[PickProspectOdds] = Field(default_factory=list)
+
+
+class ProspectLanding(BaseModel):
+    """Simulated draft-range percentiles and most likely drafting teams for a prospect."""
+
+    prospect_key: str
+    name: str
+    position: str
+    class_rank: int
+    p10_pick: int
+    median_pick: int
+    p90_pick: int
+    top_teams: List[Tuple[str, float]] = Field(default_factory=list)
+
+
+class MockPick(BaseModel):
+    """One selection in an illustrative deterministic rookie mock draft."""
+
+    overall_pick: int
+    round: int
+    slot: int
+    pick_label: str
+    owner_roster_id: int
+    owner_team: str
+    original_team: str
+    acquired: bool
+    prospect_key: str
+    prospect_name: str
+    position: str
+    class_rank: int
+    rationale: str
+
+
+class MockDraftResult(BaseModel):
+    """Complete output of a league-aware Monte Carlo rookie mock draft simulation."""
+
+    draft_year: int
+    source_label: str
+    sims: int
+    rounds: int
+    num_teams: int
+    prospect_count: int
+    truncated: bool
+    illustrative: List[MockPick]
+    pick_outlooks: List[PickOutlook]
+    landings: Dict[str, ProspectLanding]
+
+
+class TargetReachability(BaseModel):
+    """Reachability and trade-up guidance for a targeted prospect relative to owned picks."""
+
+    target: ProspectTarget
+    class_rank: Optional[int]
+    p10_pick: Optional[int]
+    median_pick: Optional[int]
+    p90_pick: Optional[int]
+    best_owned_pick: Optional[str]
+    avail_at_best_pick: float
+    recommended_slot: Optional[int]
+    action: str
+
+
+class DraftClassStrategy(BaseModel):
+    """Team-specific draft class strategy combining window, owned picks, targets, and cliffs."""
+
+    draft_year: int
+    source_label: str
+    window_label: str
+    positional_holes: List[str]
+    owned_picks: List[PickOutlook]
+    target_reachability: List[TargetReachability]
+    tier_cliffs: List[str]

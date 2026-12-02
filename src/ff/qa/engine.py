@@ -23,6 +23,8 @@ from ff.qa.validators import (
     validate_news_review,
     validate_picks,
     validate_power,
+    validate_prospect_board,
+    validate_rookie_mock,
     validate_roster,
     validate_setup,
     validate_trade,
@@ -47,6 +49,8 @@ VALIDATOR_MAP: Dict[str, Callable[..., List[QACheck]]] = {
     "news_review": validate_news_review,
     "waivers": validate_waivers,
     "draft": validate_draft,
+    "prospect_board": validate_prospect_board,
+    "rookie_mock": validate_rookie_mock,
     "window": validate_window,
     "ask": validate_ask,
 }

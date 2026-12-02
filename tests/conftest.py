@@ -58,6 +58,39 @@ def offline_news_review(monkeypatch):
             pass
 
 
+@pytest.fixture(autouse=True)
+def offline_prospects(monkeypatch):
+    """Keep existing offline CLI/dispatcher tests network-free; prospect integration tests
+    explicitly restore `ProspectClient` and mock HTTP with `responses` or stub it."""
+    from ff.prospects.client import RawProspectBundle
+
+    class _OfflineProspectClient:
+        def __init__(self, *args, **kwargs):
+            self.store = kwargs.get("store")
+
+        def fetch_raw(self, draft_year, *, source="auto", fresh=False, retries=True, **kwargs):
+            imp_raw = []
+            imp_label = None
+            if self.store is not None and source in ("auto", "import"):
+                loaded = self.store.load_imported_board()
+                if loaded is not None:
+                    imp_label, imp_raw = loaded
+            return RawProspectBundle(
+                import_raw=imp_raw,
+                import_label=imp_label,
+                warnings=[f"ESPN draft feed unavailable for {draft_year} (offline test stub)"],
+            )
+
+    for target in (
+        "ff.cli.ProspectClient",
+        "ff.services.llm.dispatcher.ProspectClient",
+    ):
+        try:
+            monkeypatch.setattr(target, _OfflineProspectClient, raising=False)
+        except Exception:
+            pass
+
+
 @pytest.fixture
 def fc_entries():
     return load("fantasycalc_sf")
