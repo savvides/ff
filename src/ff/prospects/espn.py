@@ -273,7 +273,9 @@ class EspnDraftClient:
                 )
                 if inner:
                     merged = dict(inner)
-                    merged.update(athlete)
+                    for k, v in athlete.items():
+                        if v is not None and (not isinstance(v, str) or v.strip() != ""):
+                            merged[k] = v
                     athlete = merged
             except (requests.RequestException, ValueError, TypeError):
                 pass

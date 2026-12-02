@@ -49,7 +49,14 @@ from rich.text import Text
 
 from ff import __version__
 from ff.analysis.fab import bid_summary, winning_bids
-from ff.analysis.picks import pick_tier
+from ff.analysis.picks import (
+    clean_team_text,
+    extract_roster_from_query,
+    match_roster_by_query,
+    parse_pick_query,
+    pick_tier,
+    resolve_pick_query,
+)
 from ff.analysis.plan import buy_candidates, sell_candidates, trade_stance
 from ff.analysis.prospects import build_prospect_board, simulate_rookie_mock
 from ff.analysis.compare import compare_players, resolve_player
@@ -78,15 +85,7 @@ from ff.analysis import (
     value_roster,
     waiver_targets,
 )
-from ff.class_cli import (
-    _TAG_STYLES,
-    _clean_team_text,
-    _extract_roster_from_query,
-    _match_roster_by_query,
-    _parse_pick_query,
-    class_app,
-    resolve_pick_query,
-)
+from ff.class_cli import TAG_STYLES, class_app
 from ff.contracts import (
     Asset,
     FuturePick,
@@ -1312,10 +1311,10 @@ class _TradePickContext:
 
 
 def _match_partner_roster(partner: str, rosters: Sequence[Roster]) -> Optional[Roster]:
-    explicit, _ = _extract_roster_from_query(partner, rosters)
+    explicit, _ = extract_roster_from_query(partner, rosters)
     if explicit is not None:
         return explicit
-    return _match_roster_by_query(_clean_team_text(partner), rosters)
+    return match_roster_by_query(clean_team_text(partner), rosters)
 
 
 def _season_sim_safe(
@@ -1340,7 +1339,7 @@ def _extract_pick_years_and_rounds(
     for tok in tokens:
         for ym in re.findall(r"\b(20\d{2})\b", tok):
             years.add(ym)
-        _, slot_pair, parsed_round, _, _, _ = _parse_pick_query(tok)
+        _, slot_pair, parsed_round, _, _, _ = parse_pick_query(tok)
         if parsed_round is not None:
             max_round = max(max_round, parsed_round)
         if slot_pair is not None:
@@ -1443,7 +1442,7 @@ def _resolve_trade_pick_tokens(
                 out.append(tok)
                 continue
 
-            parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster = _parse_pick_query(
+            parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster = parse_pick_query(
                 tok, rosters
             )
 
@@ -1467,7 +1466,7 @@ def _resolve_trade_pick_tokens(
                 target_roster = (
                     explicit_roster
                     if explicit_roster is not None
-                    else _match_roster_by_query(team_frag, rosters)
+                    else match_roster_by_query(team_frag, rosters)
                 )
                 if target_roster is None:
                     console.print(f"[yellow]note: could not match team in '{tok}'; pricing without team link.[/]")
@@ -1803,8 +1802,8 @@ def _render_upcoming_class_context(
 
         def _fmt_prospect(ppo: PickProspectOdds) -> str:
             tag = ""
-            if ppo.priority in _TAG_STYLES:
-                tag = f" [{_TAG_STYLES[ppo.priority]}][{ppo.priority.upper()}][/]"
+            if ppo.priority in TAG_STYLES:
+                tag = f" [{TAG_STYLES[ppo.priority]}][{ppo.priority.upper()}][/]"
             return f"{ppo.name}{tag} ({ppo.position}, {ppo.avail_pct:.0%} avail)"
 
         likely_txt = ", ".join(_fmt_prospect(p) for p in realistic) or "-"

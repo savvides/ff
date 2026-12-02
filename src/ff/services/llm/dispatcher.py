@@ -3,18 +3,21 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import requests
+
 from ff.analysis import cleanup, fit, lineup, movers, picks, plan, roster, trade, waivers, window
 from ff.analysis.draft import available
 from ff.analysis.compare import compare_players, resolve_player
+from ff.analysis.picks import parse_pick_query, resolve_pick_query
 from ff.analysis.prospects import (
     build_class_strategy,
     build_prospect_board,
     compute_stock_moves,
+    prospect_format_key,
     simulate_rookie_mock,
 )
 from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
 from ff.analysis.weekly_waivers import weekly_waivers
-from ff.class_cli import _parse_pick_query, resolve_pick_query
 from ff.contracts import Format, NewsReview, PickOutlook, Prospect, ProspectTarget, TradeEvaluation
 from ff.news import review_players
 from ff.prospects import ProspectClient, ProspectStore
@@ -258,8 +261,22 @@ def _load_class_board(
     source: str,
 ) -> Tuple[ProspectStore, List[Prospect], List[str]]:
     store = ProspectStore(draft_year)
-    book = ctx.get("value_book") if (source in ("auto", "market") or "value_book" in ctx) else None
-    players_meta = ctx.get("players_meta") if (source in ("auto", "market") or "players_meta" in ctx) else None
+    extra_warnings: List[str] = []
+    book: Optional[ValueBook] = None
+    if source in ("auto", "market") or "value_book" in ctx:
+        try:
+            book = ctx.get("value_book")
+        except requests.exceptions.RequestException:
+            book = None
+            extra_warnings.append(
+                "Market values unavailable right now; using non-market prospect boards."
+            )
+    players_meta: Optional[Dict[str, Any]] = None
+    if source in ("auto", "market") or "players_meta" in ctx:
+        try:
+            players_meta = ctx.get("players_meta")
+        except requests.exceptions.RequestException:
+            players_meta = None
     bundle = ProspectClient(store=store).fetch_raw(
         draft_year,
         source=source,
@@ -277,7 +294,7 @@ def _load_class_board(
         import_raw=bundle.import_raw,
         import_label=bundle.import_label,
     )
-    return store, board, list(bundle.warnings)
+    return store, board, extra_warnings + list(bundle.warnings)
 
 
 def _compact_pick_outlook(po: PickOutlook, *, max_prospects: int = 12) -> Dict[str, Any]:
@@ -304,8 +321,14 @@ def _run_class_mock_for_ctx(
 ) -> Tuple[Any, List[Any], Dict[int, Any]]:
     cfg = ctx.get("config")
     fmt: Format = getattr(cfg, "format", None) or Format(num_teams=max(1, len(rosters)))
-    book = ctx.get("value_book") or ValueBook([])
-    players_meta = ctx.get("players_meta") or {}
+    try:
+        book = ctx.get("value_book") or ValueBook([])
+    except requests.exceptions.RequestException:
+        book = ValueBook([])
+    try:
+        players_meta = ctx.get("players_meta") or {}
+    except requests.exceptions.RequestException:
+        players_meta = {}
     valuations = roster.value_all_rosters(rosters, book, players_meta) if rosters else []
 
     sc = getattr(ctx, "_sc", None)
@@ -342,7 +365,10 @@ def _run_class_mock_for_ctx(
     if "draft_orders" in ctx and ctx["draft_orders"]:
         draft_orders = [list(o) for o in ctx["draft_orders"]]
     elif "season_schedule" in ctx or (hasattr(ctx, "_sc") and (sc is None or hasattr(sc, "matchups"))):
-        sched = ctx.get("season_schedule")
+        try:
+            sched = ctx.get("season_schedule")
+        except requests.exceptions.RequestException:
+            sched = None
         if isinstance(sched, tuple) and len(sched) == 4:
             scores, remaining, po_teams, median = sched
             playoff_teams = int(po_teams or playoff_teams)
@@ -402,7 +428,12 @@ def _handle_draft_class_board(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Di
     targets_by_key = {t.prospect_key: t for t in class_targets}
     moves_by_key: Dict[str, Any] = {}
     if board:
-        moves = compute_stock_moves(board, store.load_snapshots(), board[0].source)
+        moves = compute_stock_moves(
+            board,
+            store.load_snapshots(),
+            board[0].source,
+            format_key=prospect_format_key(fmt),
+        )
         moves_by_key = {m.prospect_key: m for m in moves}
     display = sorted(
         board,
@@ -464,24 +495,38 @@ def _handle_draft_class_pick(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dic
         raise ValueError("league rosters are required")
     cfg = ctx.get("config")
     fmt = getattr(cfg, "format", None) or Format(num_teams=len(rosters))
-    draft_year, default_rounds = _draft_class_year_and_rounds(ctx, kwargs.get("year"))
+    parsed_year, _, parsed_round, _, _, _ = parse_pick_query(query, rosters)
+    raw_year = kwargs.get("year")
+    effective_year = raw_year if raw_year is not None else parsed_year
+    draft_year, default_rounds = _draft_class_year_and_rounds(ctx, effective_year)
 
-    book = ctx.get("value_book") or ValueBook([])
-    players_meta = ctx.get("players_meta") or {}
+    try:
+        book = ctx.get("value_book") or ValueBook([])
+    except requests.exceptions.RequestException:
+        book = ValueBook([])
+    try:
+        players_meta = ctx.get("players_meta") or {}
+    except requests.exceptions.RequestException:
+        players_meta = {}
     valuations = roster.value_all_rosters(rosters, book, players_meta)
-    sim = sorted(ctx.get("season_sim") or [], key=lambda p: p.draft_slot, reverse=True)
+    sc = getattr(ctx, "_sc", None)
+    raw_sim: List[Any] = []
+    if "season_sim" in ctx or sc is None or hasattr(sc, "matchups"):
+        try:
+            raw_sim = ctx.get("season_sim") or []
+        except requests.exceptions.RequestException:
+            raw_sim = []
+    sim = sorted(raw_sim, key=lambda p: p.draft_slot, reverse=True)
     ranks: Dict[int, Optional[int]] = (
         {p.roster_id: i for i, p in enumerate(sim, 1)}
         if sim
         else {v.roster_id: v.power_rank for v in valuations}
     )
-    sc = getattr(ctx, "_sc", None)
     traded_picks = (
         list(ctx["traded_picks"])
         if ("traded_picks" in ctx and ctx["traded_picks"] is not None)
         else (list(ctx.get("traded_picks") or []) if (sc is None or hasattr(sc, "traded_picks")) else [])
     )
-    _, _, parsed_round, _, _, _ = _parse_pick_query(query, rosters)
     ledger = picks.pick_ledger(
         rosters,
         traded_picks,

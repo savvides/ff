@@ -315,7 +315,7 @@ def class_env(monkeypatch, ff_home):
 
 
 def test_resolve_pick_query_slots_tiers_and_troy_owned():
-    from ff.class_cli import resolve_pick_query
+    from ff.analysis.picks import resolve_pick_query
 
     rosters = build_rosters(_sample_rosters_raw(), _sample_users())
     book = _sample_book()
@@ -440,6 +440,9 @@ def test_class_target_add_list_remove_and_risers(class_env):
     assert "No targets" in res_list_empty.output
 
     # Seed a prior snapshot so risers/fallers/new entrants show up
+    from ff.analysis.prospects import prospect_format_key
+    from ff.core.config import load_config
+
     yesterday = (date.today() - timedelta(days=3)).isoformat()
     store = ProspectStore(2027)
     store.record_snapshot(
@@ -447,7 +450,7 @@ def test_class_target_add_list_remove_and_risers(class_env):
             date=yesterday,
             source="espn",
             source_label="ESPN",
-            format_key="sf",
+            format_key=prospect_format_key(load_config().format),
             ranks={
                 "jeremiah smith": 2,
                 "arch manning": 1,
@@ -591,7 +594,7 @@ def test_class_import_validation_and_standalone_year(ff_home, monkeypatch, tmp_p
 
 
 def test_resolve_pick_query_preserves_team_modifier_words_and_rejects_one_char():
-    from ff.class_cli import resolve_pick_query
+    from ff.analysis.picks import resolve_pick_query
     from ff.contracts import FuturePick, TeamPicks
 
     rosters = build_rosters(_sample_rosters_raw(), _sample_users())
@@ -685,12 +688,14 @@ def test_class_pick_deep_round_possessive_team_playoff_reuse_and_import_dir(
         assert res_deep.exit_code == 0, f"{q} failed: {res_deep.output}"
         assert "Round 4" in res_deep.output
 
-    # 2. _extract_roster_from_query matches possessive inside multi-word team name ("Bob's Ballers")
+    # 2. extract_roster_from_query matches possessive inside multi-word team name ("Bob's Ballers")
+    from ff.analysis.picks import extract_roster_from_query
+
     bob_rosters = build_rosters(
         [{"roster_id": 7, "owner_id": "u7", "players": []}],
         [{"user_id": "u7", "display_name": "bob", "metadata": {"team_name": "Bob's Ballers"}}],
     )
-    matched_r, rem = class_cli_mod._extract_roster_from_query("Bob's Ballers 2027 1st", bob_rosters)
+    matched_r, rem = extract_roster_from_query("Bob's Ballers 2027 1st", bob_rosters)
     assert matched_r is not None and matched_r.roster_id == 7
     assert "2027 1st" in rem
 
@@ -718,4 +723,70 @@ def test_class_pick_deep_round_possessive_team_playoff_reuse_and_import_dir(
     res_dir = runner.invoke(app, ["class", "import", str(dir_path), "--year", "2027"])
     assert res_dir.exit_code == 1
     assert "file not found" in res_dir.output.lower()
+
+
+def test_class_import_malformed_json_pick_year_inference_and_single_sim(
+    class_env, monkeypatch, tmp_path
+):
+    from ff.contracts import ProspectSnapshot
+    from ff.prospects import ProspectStore
+
+    # 1. Malformed JSON import reports import error, not corrupt config.json
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{bad json", encoding="utf-8")
+    res_bad = runner.invoke(app, ["class", "import", str(bad_json), "--year", "2027"])
+    assert res_bad.exit_code == 1
+    assert "invalid json" in res_bad.output.lower()
+    assert "config is corrupt" not in res_bad.output.lower()
+
+    # 2. `ff class pick "2028 1st mid"` infers year 2028 when --year is omitted,
+    #    and runs _season_schedule_data only once.
+    board_2028 = tmp_path / "board_2028.csv"
+    board_2028.write_text(
+        "rank,name,pos,college\n"
+        "1,Future QB,QB,Texas\n"
+        "2,Future WR,WR,Ohio State\n"
+        "3,Future RB,RB,Georgia\n"
+        "4,Future TE,TE,Notre Dame\n"
+        "5,Future WR2,WR,Alabama\n"
+        "6,Future RB2,RB,Oregon\n",
+        encoding="utf-8",
+    )
+    res_imp = runner.invoke(app, ["class", "import", str(board_2028), "--year", "2028"])
+    assert res_imp.exit_code == 0, res_imp.output
+
+    sched_calls = 0
+    orig_sched = cli_mod._season_schedule_data
+
+    def spy_sched(*args, **kwargs):
+        nonlocal sched_calls
+        sched_calls += 1
+        return orig_sched(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "_season_schedule_data", spy_sched)
+    res_2028 = runner.invoke(app, ["class", "pick", "2028 1st mid", "--sims", "20"])
+    assert res_2028.exit_code == 0, res_2028.output
+    assert "2028 Round 1" in res_2028.output
+    assert sched_calls == 1
+
+    res_conflict = runner.invoke(
+        app, ["class", "pick", "2028 1st mid", "--year", "2027", "--sims", "20"]
+    )
+    assert res_conflict.exit_code == 1
+    assert "no matching 2027 picks" in res_conflict.output.lower()
+
+    # 3. `ff class risers` ignores prior snapshots from a different format_key
+    store_2027 = ProspectStore(2027)
+    store_2027.record_snapshot(
+        ProspectSnapshot(
+            date="2026-11-30",
+            source="espn",
+            source_label="ESPN",
+            format_key="1qb-ppr1-tep0-t6",
+            ranks={"arch manning": 5, "jeremiah smith": 1},
+        )
+    )
+    res_risers = runner.invoke(app, ["class", "risers", "--year", "2027"])
+    assert res_risers.exit_code == 0, res_risers.output
+    assert "no prior 'espn' snapshots" in res_risers.output.lower()
 

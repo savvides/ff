@@ -79,10 +79,16 @@ def _parse_int(val: Any, *, allow_zero: bool = False) -> Optional[int]:
 def _load_rows(path: Path) -> List[Any]:
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as handle:
-            return list(csv.DictReader(handle))
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as handle:
+                return list(csv.DictReader(handle))
+        except (UnicodeDecodeError, csv.Error) as exc:
+            raise ValueError(f"Invalid CSV in board file {path}: {exc}") from exc
     if suffix == ".json":
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Invalid JSON in board file {path}: {exc}") from exc
         if isinstance(payload, list):
             return payload
         if isinstance(payload, dict):

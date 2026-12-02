@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import re
 import sys
 from datetime import date
 from pathlib import Path
@@ -17,17 +16,22 @@ from rich.panel import Panel
 from rich.table import Table
 
 from ff.analysis import positional_standing, value_all_rosters
-from ff.analysis.picks import pick_ledger, pick_tier
+from ff.analysis.picks import (
+    match_roster_by_query,
+    parse_pick_query,
+    pick_ledger,
+    resolve_pick_query,
+)
 from ff.analysis.prospects import (
     build_class_strategy,
     build_prospect_board,
     compute_stock_moves,
+    prospect_format_key,
     simulate_rookie_mock,
 )
 from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
 from ff.contracts import (
     Format,
-    FuturePick,
     MockDraftResult,
     PickOutlook,
     Prospect,
@@ -37,7 +41,6 @@ from ff.contracts import (
     RosterValuation,
     StockMove,
     TargetReachability,
-    TeamPicks,
     TeamWindow,
 )
 from ff.core.config import Config, config_exists, load_config
@@ -61,24 +64,12 @@ _VALID_TAGS: Dict[str, Priority] = {
     "watch": "watch",
     "fade": "fade",
 }
-_TAG_STYLES = {
+TAG_STYLES = {
     "must": "bold green",
     "target": "cyan",
     "watch": "yellow",
     "fade": "dim red",
 }
-_ROUND_WORDS: Dict[str, int] = {
-    "first": 1,
-    "second": 2,
-    "third": 3,
-    "fourth": 4,
-    "fifth": 5,
-    "sixth": 6,
-    "seventh": 7,
-    "eighth": 8,
-    "ninth": 9,
-}
-_TIER_ORDER: Dict[Optional[str], int] = {"early": 0, "mid": 1, "late": 2, None: 1}
 
 
 def _cli() -> Any:
@@ -128,11 +119,6 @@ def _validate_tag(tag: str) -> Priority:
     if clean not in _VALID_TAGS:
         _fail("--tag must be must, target, watch, or fade.")
     return _VALID_TAGS[clean]
-
-
-def _format_key(fmt: Format) -> str:
-    qb = "sf" if (fmt.superflex or fmt.num_qbs >= 2) else "1qb"
-    return f"{qb}-ppr{fmt.ppr:g}-tep{fmt.tep:g}-t{fmt.num_teams}"
 
 
 def _format_pick_label(overall_pick: int, num_teams: int) -> str:
@@ -202,7 +188,7 @@ def _record_board_snapshot(
             date=date.today().isoformat(),
             source=board[0].source,
             source_label=board[0].source_label,
-            format_key=_format_key(fmt),
+            format_key=prospect_format_key(fmt),
             ranks=ranks,
             nfl_ranks=nfl_ranks,
         )
@@ -276,6 +262,54 @@ def _load_league_bundle(
     return cfg, sc, league, rosters, book, players_meta, valuations, traded_picks, draft_year, rounds_n
 
 
+def _league_draft_orders(
+    cfg: Config,
+    sc: Any,
+    league: Dict[str, Any],
+    rosters: List[Roster],
+    valuations: List[RosterValuation],
+    sims: int,
+) -> Tuple[List[List[int]], int, str]:
+    cli = _cli()
+    scores, remaining, playoff_teams, median = cli._season_schedule_data(cfg, sc, league, rosters)
+    draft_orders = simulate_draft_orders(
+        rosters,
+        scores,
+        remaining,
+        playoff_teams=playoff_teams,
+        median_game=median,
+        sims=sims,
+        seed=0,
+    )
+    order_basis = "simulated standings"
+    if not draft_orders:
+        power_ranks = {v.roster_id: v.power_rank for v in valuations}
+        draft_orders = power_rank_draft_orders(power_ranks, sims=sims, seed=0)
+        order_basis = "power rank (pre-week-1)"
+    return draft_orders, playoff_teams, order_basis
+
+
+def _ranks_from_draft_orders(
+    draft_orders: Sequence[Sequence[int]],
+    order_basis: str,
+    valuations: Sequence[RosterValuation],
+) -> Dict[int, Optional[int]]:
+    if order_basis == "simulated standings" and draft_orders:
+        totals: Dict[int, int] = {}
+        counts: Dict[int, int] = {}
+        for order in draft_orders:
+            for slot, rid in enumerate(order, start=1):
+                totals[rid] = totals.get(rid, 0) + slot
+                counts[rid] = counts.get(rid, 0) + 1
+        power_by_rid = {v.roster_id: v.power_rank for v in valuations}
+        ordered_rids = sorted(
+            totals,
+            key=lambda rid: (-(totals[rid] / counts[rid]), power_by_rid.get(rid, sys.maxsize), rid),
+        )
+        return {rid: rank for rank, rid in enumerate(ordered_rids, start=1)}
+    return {v.roster_id: v.power_rank for v in valuations}
+
+
 def _run_league_mock(
     *,
     cfg: Config,
@@ -292,6 +326,7 @@ def _run_league_mock(
     rounds_n: int,
     sims: int,
     windows_map: Optional[Dict[int, TeamWindow]] = None,
+    precomputed_orders: Optional[Tuple[List[List[int]], int, str]] = None,
 ) -> Tuple[MockDraftResult, Dict[int, TeamWindow], str]:
     cli = _cli()
     if windows_map is None:
@@ -309,21 +344,12 @@ def _run_league_mock(
         )
         windows_map = {w.roster_id: w for w in windows}
 
-    scores, remaining, playoff_teams, median = cli._season_schedule_data(cfg, sc, league, rosters)
-    draft_orders = simulate_draft_orders(
-        rosters,
-        scores,
-        remaining,
-        playoff_teams=playoff_teams,
-        median_game=median,
-        sims=sims,
-        seed=0,
-    )
-    order_basis = "simulated standings"
-    if not draft_orders:
-        power_ranks = {v.roster_id: v.power_rank for v in valuations}
-        draft_orders = power_rank_draft_orders(power_ranks, sims=sims, seed=0)
-        order_basis = "power rank (pre-week-1)"
+    if precomputed_orders is not None:
+        draft_orders, playoff_teams, order_basis = precomputed_orders
+    else:
+        draft_orders, playoff_teams, order_basis = _league_draft_orders(
+            cfg, sc, league, rosters, valuations, sims
+        )
 
     mock = simulate_rookie_mock(
         board,
@@ -366,343 +392,6 @@ def _render_owned_picks_table(
         ) or "-"
         ot.add_row(pick_lbl, origin_lbl, range_lbl, likely)
     con.print(ot)
-
-
-# --- pick query resolution ------------------------------------------------
-
-_PICK_MODIFIER_TOKENS = frozenset(
-    {"early", "mid", "late", "pick", "picks", *_ROUND_WORDS.keys()}
-)
-
-
-def _clean_team_text(text: str) -> str:
-    s = re.sub(r"(?:'s|’s)\b", " ", text, flags=re.IGNORECASE)
-    s = re.sub(r"([A-Za-z0-9])['’](?=\s|$)", r"\1 ", s)
-    s = s.replace("@", " ")
-    s = re.sub(r"[^A-Za-z0-9 ]+", " ", s)
-    return " ".join(s.lower().split())
-
-
-def _extract_roster_from_query(
-    query: str,
-    rosters: Sequence[Roster],
-) -> Tuple[Optional[Roster], str]:
-    """Match an explicit roster name/handle inside `query` before stripping pick modifiers."""
-    if not rosters:
-        return None, query
-    cleaned_full = _clean_team_text(query)
-    if not cleaned_full:
-        return None, query
-
-    # Exact full-query match on roster full name, display name, or @handle.
-    for r in rosters:
-        handle_m = re.search(r"@([a-z0-9_.-]+)", r.team_name.lower())
-        handle = _clean_team_text(handle_m.group(1)) if handle_m else ""
-        display = _clean_team_text(re.sub(r"\(@[^)]+\)", "", r.team_name))
-        full = _clean_team_text(r.team_name)
-        if cleaned_full in {c for c in (full, display, handle) if c}:
-            return r, ""
-
-    # Whole-phrase match inside query (e.g. "Mid Pack's 2027 1st"), longest phrase first.
-    best: Optional[Tuple[int, int, int, Roster, str]] = None
-    for idx, r in enumerate(rosters):
-        handle_m = re.search(r"@([a-z0-9_.-]+)", r.team_name.lower())
-        handle = _clean_team_text(handle_m.group(1)) if handle_m else ""
-        display = _clean_team_text(re.sub(r"\(@[^)]+\)", "", r.team_name))
-        full = _clean_team_text(r.team_name)
-        for cand in (full, display, handle):
-            if not cand:
-                continue
-            cand_tokens = cand.split()
-            if len(cand_tokens) == 1 and (
-                cand_tokens[0] in _PICK_MODIFIER_TOKENS or len(cand_tokens[0]) < 2
-            ):
-                continue
-            pat = (
-                r"(?<![A-Za-z0-9])@?"
-                + r"(?:['’]s\b|[^A-Za-z0-9])+".join(re.escape(tok) for tok in cand_tokens)
-                + r"(?:['’]s|['’])?(?![A-Za-z0-9])"
-            )
-            m = re.search(pat, query, flags=re.IGNORECASE)
-            if m is not None:
-                rem = f"{query[:m.start()]} {query[m.end():]}"
-                cand_key = (-len(cand_tokens), -len(cand), idx)
-                if best is None or cand_key < best[:3]:
-                    best = (*cand_key, r, rem)
-    if best is not None:
-        return best[3], best[4]
-    return None, query
-
-
-def _parse_pick_query(
-    query: str,
-    rosters: Sequence[Roster] = (),
-) -> Tuple[Optional[int], Optional[Tuple[int, int]], Optional[int], Optional[str], str, Optional[Roster]]:
-    """Parse `(year, slot_pair, round_num, tier, team_fragment, explicit_roster)` from a query."""
-    raw = query.strip()
-    if not raw:
-        return None, None, None, None, "", None
-
-    explicit_roster, text = _extract_roster_from_query(raw, rosters)
-    parsed_year: Optional[int] = None
-    slot_pair: Optional[Tuple[int, int]] = None
-    parsed_round: Optional[int] = None
-    parsed_tier: Optional[str] = None
-    had_pick_token = False
-
-    def _strip_first(pattern: str, s: str, flags: int = re.IGNORECASE) -> Tuple[Optional[re.Match[str]], str]:
-        m = re.search(pattern, s, flags)
-        if m is None:
-            return None, s
-        return m, f"{s[:m.start()]} {s[m.end():]}"
-
-    ym, text = _strip_first(r"\b(20\d{2})\b", text)
-    if ym is not None:
-        parsed_year = int(ym.group(1))
-        had_pick_token = True
-
-    sm, text = _strip_first(r"\b([1-9])\.(\d{1,2})\b", text)
-    if sm is not None:
-        slot_pair = (int(sm.group(1)), int(sm.group(2)))
-        parsed_round = slot_pair[0]
-        had_pick_token = True
-
-    tm, text = _strip_first(r"\b(early|mid|late)\b", text)
-    if tm is not None:
-        parsed_tier = tm.group(1).lower()
-        had_pick_token = True
-
-    # Require explicit round markers so team names like "Team 1" do not parse "1" as Round 1.
-    rm, text = _strip_first(r"\b([1-9])(?:st|nd|rd|th)\b", text)
-    if rm is not None:
-        parsed_round = parsed_round or int(rm.group(1))
-        had_pick_token = True
-    else:
-        rm, text = _strip_first(r"\b(?:round|rnd|rd)\s*([1-9])\b", text)
-        if rm is not None:
-            parsed_round = parsed_round or int(rm.group(1))
-            had_pick_token = True
-        else:
-            rm, text = _strip_first(r"\br([1-9])\b", text)
-            if rm is not None:
-                parsed_round = parsed_round or int(rm.group(1))
-                had_pick_token = True
-            else:
-                word_pat = r"\b(" + "|".join(_ROUND_WORDS) + r")\b"
-                rm, text = _strip_first(word_pat, text)
-                if rm is not None:
-                    parsed_round = parsed_round or _ROUND_WORDS[rm.group(1).lower()]
-                    had_pick_token = True
-
-    if had_pick_token:
-        text = re.sub(r"\bpicks?\b", " ", text, flags=re.IGNORECASE)
-
-    team_frag = _clean_team_text(text) if explicit_roster is None else ""
-    return parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster
-
-
-def _match_roster_by_query(team_frag: str, rosters: Sequence[Roster]) -> Optional[Roster]:
-    if not team_frag:
-        return None
-    frag_alnum = re.sub(r"[^a-z0-9]", "", team_frag)
-    frag_tokens = team_frag.split()
-    if not frag_tokens:
-        return None
-    long_tokens = [tok for tok in frag_tokens if len(tok) >= 2]
-
-    best_score: Optional[Tuple[int, int]] = None
-    best_roster: Optional[Roster] = None
-    for idx, r in enumerate(rosters):
-        full = r.team_name.lower()
-        handle_m = re.search(r"@([a-z0-9_.-]+)", full)
-        handle = handle_m.group(1) if handle_m else ""
-        display = re.sub(r"\(@[^)]+\)", "", full).strip()
-
-        full_alnum = re.sub(r"[^a-z0-9]", "", full)
-        disp_alnum = re.sub(r"[^a-z0-9]", "", display)
-        handle_alnum = re.sub(r"[^a-z0-9]", "", handle)
-        name_tokens = re.findall(r"[a-z0-9]+", full)
-
-        score: Optional[int] = None
-        if team_frag in (full, display, handle) or (
-            frag_alnum and frag_alnum in (full_alnum, disp_alnum, handle_alnum)
-        ):
-            score = 0
-        elif all(tok in name_tokens for tok in frag_tokens):
-            score = 1
-        elif (len(team_frag) >= 2 and team_frag in full) or (
-            len(frag_alnum) >= 3 and frag_alnum in full_alnum
-        ):
-            score = 2
-        elif long_tokens and all(
-            (tok in name_tokens) if len(tok) < 2 else any(tok in nt for nt in name_tokens)
-            for tok in frag_tokens
-        ):
-            score = 3
-
-        if score is not None:
-            cand_key = (score, idx)
-            if best_score is None or cand_key < best_score:
-                best_score = cand_key
-                best_roster = r
-    return best_roster
-
-
-def _order_picks(
-    picks: Sequence[FuturePick],
-    rosters_by_id: Dict[int, Roster],
-    outlook_order: Dict[Tuple[int, int], float],
-) -> List[FuturePick]:
-    def _sort_key(pk: FuturePick) -> Tuple[int, float, int, float, int]:
-        sim_slot = outlook_order.get((pk.round, pk.original_roster_id))
-        if sim_slot is not None:
-            return (pk.round, sim_slot, 0, 0.0, pk.original_roster_id)
-        r = rosters_by_id.get(pk.original_roster_id)
-        record_score = (r.wins - r.losses) if r is not None else 0
-        pf = r.points_for if r is not None else 0.0
-        return (
-            pk.round,
-            float(-pk.value),
-            _TIER_ORDER.get(pk.tier, 1) * 1000 + record_score,
-            pf,
-            pk.original_roster_id,
-        )
-
-    return sorted(picks, key=_sort_key)
-
-
-def _inferred_tiers_for_round(
-    round_picks: Sequence[FuturePick],
-    rosters_by_id: Dict[int, Roster],
-    outlook_order: Dict[Tuple[int, int], float],
-) -> Dict[int, str]:
-    ordered = _order_picks(round_picks, rosters_by_id, outlook_order)
-    n = len(ordered)
-    tiers: Dict[int, str] = {}
-    for idx, pk in enumerate(ordered, start=1):
-        rank_best_first = n - idx + 1
-        tiers[pk.original_roster_id] = pick_tier(rank_best_first, n)
-    return tiers
-
-
-def _resolve_slot_owner(
-    slot_pair: Tuple[int, int],
-    all_season_picks: Sequence[FuturePick],
-    rosters_by_id: Dict[int, Roster],
-    outlook_order: Dict[Tuple[int, int], float],
-    outlooks: Optional[Sequence[PickOutlook]],
-) -> Optional[Tuple[int, int]]:
-    rnd, slot_num = slot_pair
-    if outlooks:
-        rnd_outlooks = sorted(
-            (po for po in outlooks if po.round == rnd),
-            key=lambda po: (po.expected_slot, po.original_roster_id),
-        )
-        if 1 <= slot_num <= len(rnd_outlooks):
-            return (rnd, rnd_outlooks[slot_num - 1].original_roster_id)
-        return None
-    rnd_picks = _order_picks(
-        [pk for pk in all_season_picks if pk.round == rnd],
-        rosters_by_id,
-        outlook_order,
-    )
-    if 1 <= slot_num <= len(rnd_picks):
-        return (rnd, rnd_picks[slot_num - 1].original_roster_id)
-    return None
-
-
-def resolve_pick_query(
-    query: str,
-    ledger: Sequence[TeamPicks],
-    rosters: Sequence[Roster],
-    *,
-    draft_year: int,
-    outlooks: Optional[Sequence[PickOutlook]] = None,
-) -> List[Tuple[int, int]]:
-    """Resolve a slot (`1.06`), tier (`2027 1st mid`), or manager/team (`Troy Harris`)
-    pick query into matching `(round, original_roster_id)` pairs against currently owned picks.
-    """
-    parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster = _parse_pick_query(
-        query, rosters
-    )
-    if parsed_year is not None and parsed_year != int(draft_year):
-        return []
-
-    season_str = str(draft_year)
-    rosters_by_id = {r.roster_id: r for r in rosters}
-    outlook_order: Dict[Tuple[int, int], float] = {
-        (po.round, po.original_roster_id): po.expected_slot for po in (outlooks or ())
-    }
-
-    all_season_picks: List[FuturePick] = [
-        pk
-        for tp in ledger
-        for pk in tp.picks
-        if pk.season == season_str
-    ]
-
-    if slot_pair is not None and explicit_roster is None and not team_frag:
-        hit = _resolve_slot_owner(slot_pair, all_season_picks, rosters_by_id, outlook_order, outlooks)
-        return [hit] if hit is not None else []
-
-    if explicit_roster is not None or team_frag:
-        matched = explicit_roster if explicit_roster is not None else _match_roster_by_query(team_frag, rosters)
-        if matched is None:
-            return []
-        tp = next((t for t in ledger if t.roster_id == matched.roster_id), None)
-        if tp is None:
-            return []
-        owned = [pk for pk in tp.picks if pk.season == season_str]
-        if slot_pair is not None:
-            hit = _resolve_slot_owner(slot_pair, all_season_picks, rosters_by_id, outlook_order, outlooks)
-            if hit is not None and any((pk.round, pk.original_roster_id) == hit for pk in owned):
-                return [hit]
-            return []
-        if parsed_round is not None:
-            owned = [pk for pk in owned if pk.round == parsed_round]
-        if parsed_tier is not None:
-            filtered: List[FuturePick] = []
-            for pk in owned:
-                rnd_pool = [p for p in all_season_picks if p.round == pk.round]
-                if any(p.tier is not None for p in rnd_pool):
-                    if pk.tier == parsed_tier:
-                        filtered.append(pk)
-                else:
-                    inferred = _inferred_tiers_for_round(rnd_pool, rosters_by_id, outlook_order)
-                    if inferred.get(pk.original_roster_id) == parsed_tier:
-                        filtered.append(pk)
-            owned = filtered
-        ordered_owned = _order_picks(owned, rosters_by_id, outlook_order)
-        return list(dict.fromkeys((pk.round, pk.original_roster_id) for pk in ordered_owned))
-
-    if parsed_round is None and parsed_tier is None:
-        return []
-
-    candidates = list(all_season_picks)
-    if parsed_round is not None:
-        candidates = [pk for pk in candidates if pk.round == parsed_round]
-    if parsed_tier is not None:
-        filtered = []
-        rounds_present = sorted({pk.round for pk in candidates})
-        for rnd in rounds_present:
-            rnd_pool = [pk for pk in all_season_picks if pk.round == rnd]
-            use_explicit = any(pk.tier is not None for pk in rnd_pool)
-            inferred = (
-                {}
-                if use_explicit
-                else _inferred_tiers_for_round(rnd_pool, rosters_by_id, outlook_order)
-            )
-            for pk in candidates:
-                if pk.round != rnd:
-                    continue
-                eff_tier = pk.tier if use_explicit else inferred.get(pk.original_roster_id)
-                if eff_tier == parsed_tier:
-                    filtered.append(pk)
-        candidates = filtered
-
-    ordered = _order_picks(candidates, rosters_by_id, outlook_order)
-    return list(dict.fromkeys((pk.round, pk.original_roster_id) for pk in ordered))
-
 
 # --- board ----------------------------------------------------------------
 
@@ -765,7 +454,12 @@ def _run_board(
 
     targets = store.load_targets()
     targets_by_key = {t.prospect_key: t for t in targets}
-    moves = compute_stock_moves(board_list, prior_snapshots, board_list[0].source)
+    moves = compute_stock_moves(
+        board_list,
+        prior_snapshots,
+        board_list[0].source,
+        format_key=prospect_format_key(cfg.format),
+    )
     moves_by_key = {m.prospect_key: m for m in moves}
 
     # Personal `my_rank` reorders the user's personal board only.
@@ -807,7 +501,7 @@ def _run_board(
         tgt = targets_by_key.get(p.prospect_key)
         my_rk = str(tgt.my_rank) if (tgt is not None and tgt.my_rank is not None) else "-"
         tag_cell = (
-            f"[{_TAG_STYLES[tgt.priority]}]{tgt.priority.upper()}[/]"
+            f"[{TAG_STYLES[tgt.priority]}]{tgt.priority.upper()}[/]"
             if tgt is not None
             else "-"
         )
@@ -961,7 +655,7 @@ def mock(
         )
         tgt = targets_by_key.get(mp.prospect_key)
         prospect_cell = (
-            f"{mp.prospect_name} [{_TAG_STYLES[tgt.priority]}][{tgt.priority.upper()}][/]"
+            f"{mp.prospect_name} [{TAG_STYLES[tgt.priority]}][{tgt.priority.upper()}][/]"
             if tgt is not None
             else mp.prospect_name
         )
@@ -1007,7 +701,6 @@ def pick(
     sims: int = typer.Option(1000, "--sims", help="Monte Carlo simulation trials."),
 ) -> None:
     """Inspect simulated slot odds and prospect availability for a pick or manager."""
-    cli = _cli()
     con = _console()
     src_clean = _validate_source(source)
     if sims < 1:
@@ -1016,8 +709,12 @@ def pick(
     cfg, sc, league, rosters, book, players_meta, valuations, traded_picks, draft_year, default_rounds = _load_league_bundle(
         year=year,
     )
-    ranks, _ = cli._finish_ranks(cli._season_sim(cfg, sc, league, rosters), valuations)
-    _, _, parsed_round, _, team_frag, explicit_roster = _parse_pick_query(query, rosters)
+    parsed_year, _, parsed_round, _, team_frag, explicit_roster = parse_pick_query(query, rosters)
+    if year is None and parsed_year is not None:
+        draft_year = parsed_year
+
+    precomputed = _league_draft_orders(cfg, sc, league, rosters, valuations, sims)
+    ranks = _ranks_from_draft_orders(precomputed[0], precomputed[2], valuations)
     ledger = pick_ledger(
         rosters,
         traded_picks,
@@ -1062,6 +759,7 @@ def pick(
         draft_year=draft_year,
         rounds_n=rounds_n,
         sims=sims,
+        precomputed_orders=precomputed,
     )
 
     matches = resolve_pick_query(
@@ -1075,7 +773,7 @@ def pick(
         matched_team = (
             explicit_roster
             if explicit_roster is not None
-            else (_match_roster_by_query(team_frag, rosters) if team_frag else None)
+            else (match_roster_by_query(team_frag, rosters) if team_frag else None)
         )
         if matched_team is not None:
             con.print(
@@ -1127,8 +825,8 @@ def pick(
             is_target = ppo.priority is not None
             name_cell = f"[bold]{ppo.name}[/]" if is_target else ppo.name
             tag_cell = (
-                f"[{_TAG_STYLES[ppo.priority]}]{ppo.priority.upper()}[/]"
-                if ppo.priority is not None and ppo.priority in _TAG_STYLES
+                f"[{TAG_STYLES[ppo.priority]}]{ppo.priority.upper()}[/]"
+                if ppo.priority is not None and ppo.priority in TAG_STYLES
                 else "-"
             )
             pt.add_row(
@@ -1187,7 +885,9 @@ def target_add(
     name: str = typer.Argument(..., help="Prospect name (fuzzy-matched against active board)."),
     tag: str = typer.Option("target", "--tag", "-t", help="Priority tag: must, target, watch, or fade."),
     rank: Optional[int] = typer.Option(None, "--rank", "-r", help="Optional personal rank override."),
-    note: str = typer.Option("", "--note", "-n", help="Scouting note."),
+    note: Optional[str] = typer.Option(
+        None, "--note", "-n", help="Scouting note (omitting preserves existing note on update)."
+    ),
     pos: Optional[str] = typer.Option(None, "--pos", "-p", help="Optional position (QB/RB/WR/TE)."),
     year: Optional[int] = typer.Option(None, "--year", "-y", help="Draft class year."),
 ) -> None:
@@ -1209,7 +909,7 @@ def target_add(
         position=pos_clean,
         board=board_list,
     )
-    details = [f"[{_TAG_STYLES[saved.priority]}]{saved.priority}[/]"]
+    details = [f"[{TAG_STYLES[saved.priority]}]{saved.priority}[/]"]
     if saved.position:
         details.append(saved.position)
     if saved.my_rank is not None:
@@ -1275,7 +975,12 @@ def target_list(
             )
             board_by_key = {p.prospect_key: p for p in board_list}
             if board_list:
-                moves = compute_stock_moves(board_list, prior_snaps, board_list[0].source)
+                moves = compute_stock_moves(
+                    board_list,
+                    prior_snaps,
+                    board_list[0].source,
+                    format_key=prospect_format_key(cfg.format),
+                )
                 moves_by_key = {m.prospect_key: m for m in moves}
                 mine = cli._pick_roster(rosters, None, cfg.user_id)
                 if mine is not None:
@@ -1350,7 +1055,7 @@ def target_list(
         t.add_row(
             tgt.name,
             tgt.position or (p.position if p is not None else "-"),
-            f"[{_TAG_STYLES[tgt.priority]}]{tgt.priority.upper()}[/]",
+            f"[{TAG_STYLES[tgt.priority]}]{tgt.priority.upper()}[/]",
             str(tgt.my_rank) if tgt.my_rank is not None else "-",
             rk,
             _format_move(moves_by_key.get(tgt.prospect_key)),
@@ -1409,7 +1114,13 @@ def risers(
     _print_warnings_and_empty(draft_year, warnings, empty_board=False)
 
     active_source = board_list[0].source
-    moves = compute_stock_moves(board_list, prior_snapshots, active_source, days=days)
+    moves = compute_stock_moves(
+        board_list,
+        prior_snapshots,
+        active_source,
+        format_key=prospect_format_key(cfg.format),
+        days=days,
+    )
     if not moves:
         con.print(
             f"[dim]No prior '{active_source}' snapshots found for {draft_year}. "
@@ -1620,7 +1331,7 @@ def strategy(
             tt.add_row(
                 tr.target.name,
                 tr.target.position or "-",
-                f"[{_TAG_STYLES[tr.target.priority]}]{tr.target.priority.upper()}[/]",
+                f"[{TAG_STYLES[tr.target.priority]}]{tr.target.priority.upper()}[/]",
                 str(tr.class_rank) if tr.class_rank is not None else "-",
                 rng,
                 tr.best_owned_pick or "-",

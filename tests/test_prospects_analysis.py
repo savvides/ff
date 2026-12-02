@@ -422,6 +422,49 @@ def test_compute_stock_moves_ignores_other_sources():
     assert compute_stock_moves([], snapshots, source="espn", today=date(2026, 12, 1)) == []
 
 
+def test_compute_stock_moves_scopes_by_format_key():
+    board = [
+        _mock_prospect("Arch Manning", "QB", 1, 95.0),
+        _mock_prospect("Jeremiah Smith", "WR", 2, 90.0),
+    ]
+    snaps = [
+        ProspectSnapshot(
+            date="2026-11-30",
+            source="espn",
+            source_label="ESPN",
+            format_key="1qb-ppr1-tep0-t12",
+            ranks={"jeremiah smith": 1, "arch manning": 6},
+        ),
+        ProspectSnapshot(
+            date="2026-11-29",
+            source="espn",
+            source_label="ESPN",
+            format_key="sf-ppr1-tep0.5-t12",
+            ranks={"arch manning": 1, "jeremiah smith": 2},
+        ),
+    ]
+    sf_moves = compute_stock_moves(
+        board,
+        snaps,
+        source="espn",
+        format_key="sf-ppr1-tep0.5-t12",
+        today=date(2026, 12, 1),
+    )
+    assert [m.rank_delta for m in sf_moves] == [0, 0]
+
+    # Different format key with no matching snapshot produces no fake risers
+    assert (
+        compute_stock_moves(
+            board,
+            snaps,
+            source="espn",
+            format_key="sf-ppr0.5-tep1-t10",
+            today=date(2026, 12, 1),
+        )
+        == []
+    )
+
+
 def _mock_prospect(
     name: str,
     position: str,

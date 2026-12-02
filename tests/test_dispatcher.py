@@ -690,3 +690,99 @@ def test_dispatch_draft_class_reads_lazy_state_context(monkeypatch) -> None:
     res_min = dispatch_tool("draft_class_strategy", {"sims": 20}, minimal_ctx)
     assert res_min["draft_year"] == 2027
     assert seen_states == [None]
+
+
+def test_dispatch_draft_class_infers_year_degrades_and_decouples_from_class_cli(
+    ff_home, monkeypatch
+) -> None:
+    import ast
+    from pathlib import Path
+    import requests
+    from ff.contracts import Asset, Format, Prospect
+    from ff.core.config import Config
+    from ff.prospects.client import RawProspectBundle
+    from ff.services.llm.dispatcher import dispatch_tool
+    from ff.sleeper import build_rosters
+    from ff.values import ValueBook
+    import ff.services.llm.dispatcher as dispatcher_mod
+
+    # 1. dispatcher must not import ff.class_cli
+    tree = ast.parse(Path(dispatcher_mod.__file__).read_text(encoding="utf-8"))
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+    } | {
+        node.module
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    }
+    assert "ff.class_cli" not in imported
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        format=Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=2, ppr=1.0, tep=0.5),
+        user_id="u1",
+        user_name="alice",
+    )
+    rosters = build_rosters(
+        [
+            {"roster_id": 1, "owner_id": "u1", "players": ["p1"]},
+            {"roster_id": 2, "owner_id": "u2", "players": ["p2"]},
+        ],
+        [
+            {"user_id": "u1", "display_name": "alice", "metadata": {"team_name": "Team A"}},
+            {"user_id": "u2", "display_name": "bob", "metadata": {"team_name": "Team B"}},
+        ],
+    )
+    espn_2028 = [
+        Prospect(prospect_key="p2028a", name="Future QB", position="QB", draft_year=2028,
+                 nfl_overall_rank=1, source="espn", source_label="ESPN"),
+        Prospect(prospect_key="p2028b", name="Future WR", position="WR", draft_year=2028,
+                 nfl_overall_rank=2, source="espn", source_label="ESPN"),
+    ]
+
+    class StubProspectClient:
+        def __init__(self, store=None, espn_client=None):
+            self.store = store
+
+        def fetch_raw(self, draft_year, *, source="auto", fresh=False, retries=True, **kwargs):
+            return RawProspectBundle(espn_raw=list(espn_2028) if draft_year == 2028 else [])
+
+    monkeypatch.setattr("ff.services.llm.dispatcher.ProspectClient", StubProspectClient)
+
+    # 2. Year inferred from query when omitted; explicit conflicting year returns []
+    ctx = {
+        "config": cfg,
+        "rosters": rosters,
+        "value_book": ValueBook([], fmt=cfg.format),
+        "players_meta": {},
+        "traded_picks": [],
+        "roster_positions": ["QB", "WR"],
+        "seasons": ["2027"],
+        "rounds": 2,
+    }
+    inferred = dispatch_tool("draft_class_pick", {"query": "2028 1st mid", "sims": 20}, ctx)
+    assert inferred["draft_year"] == 2028
+    assert len(inferred["picks"]) == 2
+
+    conflict = dispatch_tool("draft_class_pick", {"query": "2028 1st mid", "year": 2027, "sims": 20}, ctx)
+    assert conflict["draft_year"] == 2027
+    assert conflict["picks"] == []
+
+    # 3. RequestException in lazy ctx keys degrades cleanly
+    class FailingCtx(dict):
+        def get(self, key, default=None):
+            if key in ("value_book", "season_sim", "season_schedule"):
+                raise requests.ConnectionError("provider down")
+            return super().get(key, default)
+
+    failing_ctx = FailingCtx(ctx)
+    board_res = dispatch_tool("draft_class_board", {"limit": 5}, failing_ctx)
+    assert board_res["draft_year"] == 2027
+    assert any("market values unavailable" in w.lower() for w in board_res["warnings"])
+    pick_res = dispatch_tool("draft_class_pick", {"query": "2028 1st mid", "sims": 20}, failing_ctx)
+    assert pick_res["draft_year"] == 2028
+    assert len(pick_res["picks"]) == 2

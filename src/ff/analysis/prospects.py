@@ -94,7 +94,7 @@ def _pick_bounds(class_rank: int, num_teams: int, rounds: int) -> Tuple[int, int
 
 
 def _dedup_by_key(prospects: Sequence[Prospect]) -> List[Prospect]:
-    seen: set[str] = set()
+    seen: Set[str] = set()
     unique: List[Prospect] = []
     for p in prospects:
         if p.prospect_key in seen:
@@ -367,17 +367,27 @@ def build_prospect_board(
     return _finalize_board(scored, num_teams, rounds, preserve_tiers=preserve_tiers)
 
 
+def prospect_format_key(fmt: Format) -> str:
+    """Canonical format key scoping saved prospect snapshots to one league format."""
+    qb = "sf" if (fmt.superflex or fmt.num_qbs >= 2) else "1qb"
+    return f"{qb}-ppr{fmt.ppr:g}-tep{fmt.tep:g}-t{fmt.num_teams}"
+
+
 def _select_baseline_snapshot(
     snapshots: Sequence[ProspectSnapshot],
     source: str,
     *,
+    format_key: Optional[str] = None,
     days: Optional[int],
     ref_today: date,
 ) -> Optional[ProspectSnapshot]:
     target_source = (source or "").strip().lower()
+    target_fmt = format_key.strip() if format_key is not None and format_key.strip() else None
     dated: List[Tuple[int, date, ProspectSnapshot]] = []
     for idx, snap in enumerate(snapshots):
         if snap.source.strip().lower() != target_source:
+            continue
+        if target_fmt is not None and snap.format_key.strip() != target_fmt:
             continue
         try:
             snap_date = date.fromisoformat(snap.date.strip())
@@ -414,6 +424,7 @@ def compute_stock_moves(
     snapshots: Sequence[ProspectSnapshot],
     source: str,
     *,
+    format_key: Optional[str] = None,
     days: Optional[int] = None,
     today: Optional[date] = None,
 ) -> List[StockMove]:
@@ -422,7 +433,9 @@ def compute_stock_moves(
         return []
 
     ref_today = today if today is not None else date.today()
-    baseline = _select_baseline_snapshot(snapshots, source, days=days, ref_today=ref_today)
+    baseline = _select_baseline_snapshot(
+        snapshots, source, format_key=format_key, days=days, ref_today=ref_today
+    )
     if baseline is None:
         return []
 

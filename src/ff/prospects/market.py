@@ -140,7 +140,7 @@ def _index_players_meta(
     if not players_meta:
         return by_id, by_key
 
-    ambiguous: set[str] = set()
+    ambiguous: Set[str] = set()
     for pid, meta in players_meta.items():
         if not isinstance(meta, dict):
             continue

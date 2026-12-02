@@ -731,3 +731,132 @@ def test_espn_extract_name_and_importer_market_edge_cases(ff_home, tmp_path):
     assert store.remove_target("   ") is False
     assert len(store.load_targets()) == 1
 
+
+def test_importer_and_store_raise_value_error_on_corrupt_files_and_preserve_target(ff_home, tmp_path):
+    bad_json = tmp_path / "malformed.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed\\.json"):
+        parse_board_file(bad_json, 2027)
+
+    store = ProspectStore(2027)
+    store._targets_path.parent.mkdir(parents=True, exist_ok=True)
+    store._targets_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="targets\\.json"):
+        store.load_targets()
+    store._targets_path.unlink()
+
+    store._board_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="imported_board\\.json"):
+        store.load_imported_board()
+    store._board_path.unlink()
+
+    valid_snap = ProspectSnapshot(
+        date="2026-12-01",
+        source="espn",
+        source_label="ESPN",
+        format_key="sf-ppr1-tep0.5-t12",
+        ranks={"jeremiah smith": 1},
+    )
+    store._snapshots_path.write_text(
+        valid_snap.model_dump_json() + "\n{bad line\n",
+        encoding="utf-8",
+    )
+    snaps = store.load_snapshots()
+    assert len(snaps) == 1
+    assert snaps[0].ranks["jeremiah smith"] == 1
+
+    # upsert_target preserves my_rank/note when omitted, and clears note when note=""
+    store.upsert_target("Arch Manning", priority="target", position="QB", my_rank=2, note="QB1 upside")
+    updated = store.upsert_target("Arch Manning", priority="must")
+    assert updated.my_rank == 2
+    assert updated.note == "QB1 upside"
+    cleared = store.upsert_target("Arch Manning", priority="watch", note="")
+    assert cleared.my_rank == 2
+    assert cleared.note == ""
+
+
+def test_espn_stale_cache_fallback_and_inner_athlete_merge(ff_home):
+    prospects = [
+        Prospect(
+            prospect_key="jeremiah smith",
+            name="Jeremiah Smith",
+            position="WR",
+            draft_year=2027,
+            espn_id="101",
+            source="espn",
+            source_label="ESPN",
+        )
+    ]
+
+    class FlakyEspn:
+        def __init__(self) -> None:
+            self.fail = False
+
+        def fetch_prospects(self, draft_year, *, fresh=False, retries=True):
+            if self.fail:
+                raise requests.ConnectionError("espn down")
+            return list(prospects)
+
+    store = ProspectStore(2027)
+    espn = FlakyEspn()
+    client = ProspectClient(store=store, espn_client=espn)  # type: ignore[arg-type]
+
+    first = client.fetch_raw(2027, source="espn")
+    assert len(first.espn_raw) == 1
+    assert store._espn_cache_path.exists()
+
+    espn.fail = True
+    fallback = client.fetch_raw(2027, source="espn")
+    assert len(fallback.espn_raw) == 1
+    assert fallback.espn_raw[0].prospect_key == "jeremiah smith"
+    assert any("cached ESPN board" in w for w in fallback.warnings)
+
+    store._espn_cache_path.write_text("{corrupt", encoding="utf-8")
+    empty = client.fetch_raw(2027, source="espn")
+    assert empty.espn_raw == []
+    assert any("ESPN draft feed unavailable" in w for w in empty.warnings)
+
+    # Outer athlete None/"" fields do not clobber inner college-football athlete bio
+    with responses.RequestsMock() as rsps:
+        base = ESPN_DRAFT_BASE
+        rsps.add(
+            responses.GET,
+            f"{base}/seasons/2027/draft/athletes",
+            json={"items": [{"$ref": f"{base}/athletes/outer1"}]},
+            status=200,
+        )
+        rsps.add(
+            responses.GET,
+            f"{base}/athletes/outer1",
+            json={
+                "id": "outer1",
+                "fullName": "",
+                "displayHeight": None,
+                "displayWeight": "",
+                "athlete": {"$ref": f"{base}/college/athletes/inner1"},
+                "position": {"$ref": f"{base}/positions/wr"},
+            },
+            status=200,
+        )
+        rsps.add(
+            responses.GET,
+            f"{base}/college/athletes/inner1",
+            json={
+                "fullName": "Jeremiah Smith",
+                "displayHeight": "6' 3\"",
+                "displayWeight": "215 lbs",
+            },
+            status=200,
+        )
+        rsps.add(
+            responses.GET,
+            f"{base}/positions/wr",
+            json={"abbreviation": "WR"},
+            status=200,
+        )
+        resolved = EspnDraftClient().fetch_prospects(2027, retries=False)
+        assert len(resolved) == 1
+        assert resolved[0].name == "Jeremiah Smith"
+        assert resolved[0].height == "6' 3\""
+        assert resolved[0].weight == "215 lbs"
+

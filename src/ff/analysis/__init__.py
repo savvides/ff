@@ -23,7 +23,7 @@ from ff.analysis.lineup import (
     starting_slots,
 )
 from ff.analysis.movers import find_arbitrage_movers, top_movers, value_redraft_gap
-from ff.analysis.picks import pick_ledger, pick_tier, price_pick
+from ff.analysis.picks import pick_ledger, pick_tier, price_pick, resolve_pick_query
 from ff.analysis.standings import simulate_season
 from ff.analysis.roster import value_all_rosters, value_roster
 from ff.analysis.trade import (
@@ -72,6 +72,7 @@ __all__ = [
     "simulate_season",
     "pick_tier",
     "price_pick",
+    "resolve_pick_query",
     "rank_fits",
     "detect_status",
     "positional_standing",

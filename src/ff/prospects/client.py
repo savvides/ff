@@ -105,8 +105,21 @@ class ProspectClient:
                 espn_raw = self.espn_client.fetch_prospects(
                     draft_year, fresh=fresh, retries=retries
                 )
+                if espn_raw:
+                    try:
+                        store.save_espn_cache(espn_raw)
+                    except OSError:
+                        pass
             except (requests.RequestException, ValueError) as exc:
-                warnings.append(f"ESPN draft feed unavailable for {draft_year}: {exc}")
+                cached = store.load_espn_cache()
+                if cached is not None and cached[1]:
+                    fetched_at, espn_raw = cached
+                    warnings.append(
+                        f"ESPN draft feed unavailable for {draft_year} ({exc}); "
+                        f"using cached ESPN board from {fetched_at}."
+                    )
+                else:
+                    warnings.append(f"ESPN draft feed unavailable for {draft_year}: {exc}")
 
         return RawProspectBundle(
             espn_raw=espn_raw,
