@@ -584,3 +584,121 @@ def test_dispatch_review_with_lazy_analysis_ctx(fake_clients, league):
         assert run_qa("review", review=parsed).passed
         assert run_qa("ask", tool_name=tool_name, result=res, query="review check").passed
 
+
+def test_dispatch_review_trade_ktc_fallback_never_uses_dp_book(
+    league,
+    rosters_raw,
+    users_raw,
+    players_meta,
+    multi_market_book,
+):
+    from ff.qa import run_qa
+    from ff.services.llm.dispatcher import dispatch_tool
+    from ff.sleeper import build_rosters
+    from ff.values import ValueBook
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        name="Test Dynasty",
+        format=detect_format(league),
+        username="alice",
+        user_id="userA",
+    )
+    dp_book = ValueBook(
+        list(multi_market_book.assets),
+        fmt=cfg.format,
+        secondary_source="dp",
+        secondary_label="DynastyProcess",
+    )
+
+    def failing_fetcher(_market: str):
+        raise requests.exceptions.ConnectionError("ktc offline")
+
+    ctx = {
+        "config": cfg,
+        "value_book": dp_book,
+        "value_book_for_market": failing_fetcher,
+        "rosters": build_rosters(rosters_raw, users_raw),
+        "players_meta": players_meta,
+        "roster_positions": league["roster_positions"],
+        "league": league,
+        "state": {"season": "2026", "season_type": "regular", "week": 1},
+    }
+
+    res = dispatch_tool(
+        "review_trade",
+        {"give": ["Jahmyr Gibbs"], "get": ["Bijan Robinson"], "market": "ktc"},
+        ctx,
+    )
+    parsed = DecisionReview.model_validate(res)
+    assert run_qa("review", review=parsed).passed
+    assert parsed.findings[0].check_id == "asset_resolution"
+    assert parsed.findings[0].severity == "UNKNOWN"
+    assert parsed.findings[2].check_id == "offer_realism"
+    assert parsed.findings[2].severity == "UNKNOWN"
+    assert any("KTC" in gap for gap in parsed.data_gaps)
+    joined = " ".join(
+        f.summary + " " + " ".join(f.evidence) for f in parsed.findings
+    )
+    assert "DynastyProcess" not in joined
+    assert dp_book.secondary_source == "dp"
+
+    with pytest.raises(requests.exceptions.RequestException):
+        dispatch_tool(
+            "review_trade",
+            {"give": ["Jahmyr Gibbs"], "get": ["Bijan Robinson"], "market": "ktc"},
+            {"config": cfg, "value_book": None, "value_book_for_market": failing_fetcher},
+        )
+
+
+def test_dispatch_review_handles_unreachable_state_week(
+    league,
+    rosters_raw,
+    users_raw,
+    players_meta,
+    multi_market_book,
+):
+    from ff.cli import _analysis_ctx
+    from ff.qa import run_qa
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        name="Test Dynasty",
+        format=detect_format(league),
+        username="alice",
+        user_id="userA",
+    )
+
+    class StateDownSleeper:
+        def state(self, sport="nfl", *, fresh=False):
+            raise requests.exceptions.ConnectionError("state down")
+
+        def league(self, lid, *, fresh=False):
+            return league
+
+        def rosters(self, lid, *, fresh=False):
+            return rosters_raw
+
+        def league_users(self, lid):
+            return users_raw
+
+        def players(self, sport="nfl", *, fresh=False):
+            return players_meta
+
+    ctx = _analysis_ctx(cfg, StateDownSleeper())
+    ctx["value_book"] = multi_market_book
+
+    lineup_res = dispatch_tool("review_lineup", {"week": 5}, ctx)
+    lineup_parsed = DecisionReview.model_validate(lineup_res)
+    assert run_qa("review", review=lineup_parsed).passed
+    assert lineup_parsed.findings[0].severity == "UNKNOWN"
+    assert lineup_parsed.data_gaps
+
+    waiver_res = dispatch_tool("review_waiver", {"add": "Rome Odunze"}, ctx)
+    waiver_parsed = DecisionReview.model_validate(waiver_res)
+    assert run_qa("review", review=waiver_parsed).passed
+
+

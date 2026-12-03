@@ -711,6 +711,27 @@ def _ctx_state(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return raw if isinstance(raw, dict) else None
 
 
+def _ctx_week(ctx: Dict[str, Any]) -> int:
+    """Read current NFL week safely even when `sc.state()` is missing or unreachable."""
+    sc = getattr(ctx, "_sc", None)
+    if "week" not in ctx and sc is not None and not hasattr(sc, "state"):
+        return 0
+    try:
+        return int(ctx.get("week") or 0)
+    except requests.exceptions.RequestException:
+        return 0
+
+
+def _ctx_season(ctx: Dict[str, Any]) -> str:
+    """Read configured season safely."""
+    cfg = ctx.get("config")
+    try:
+        raw = ctx.get("season")
+    except requests.exceptions.RequestException:
+        raw = None
+    return str(raw or (cfg.season if cfg else ""))
+
+
 def _ctx_standings(ctx: Dict[str, Any]) -> List[StandingProjection]:
     """Read simulated standings from `standings` or `season_sim` safely."""
     sc = getattr(ctx, "_sc", None)
@@ -749,28 +770,66 @@ def _resolve_player_id(
     return None
 
 
+def _strip_secondary_book(book: ValueBook) -> ValueBook:
+    """Return an FC-only copy of `book` with all secondary-market prices cleared."""
+    stripped_assets = [
+        a.model_copy(update={"secondary_value": None, "secondary_approx": False})
+        for a in book.assets
+    ]
+    return ValueBook(
+        stripped_assets,
+        secondary_top=None,
+        fmt=book.format,
+        fetched_at=book.fetched_at,
+        secondary_fetched_at=None,
+        secondary_html="",
+        secondary_map={},
+        secondary_source="none",
+        secondary_label="none",
+        secondary_notes=list(book.secondary_notes),
+    )
+
+
 def _resolve_review_trade_book(
     ctx: Dict[str, Any],
     *,
     market_raw: str,
     fc_only: bool,
-) -> ValueBook:
-    """Reuse `ctx["value_book"]` safely, switching market only when a fetcher is available."""
+) -> Tuple[ValueBook, List[str]]:
+    """Reuse `ctx["value_book"]` safely, never substituting a mismatched secondary market."""
     book = ctx.get("value_book")
     if fc_only:
-        return book if book is not None else ValueBook([])
+        return (book if book is not None else ValueBook([])), []
+
     wanted = "ktc" if market_raw in ("ktc", "dealer") else ("dp" if market_raw in ("dp", "both") else "none")
     current_src = getattr(book, "secondary_source", None) if book is not None else None
-    if book is None or (wanted in ("dp", "ktc") and current_src not in (None, wanted)):
-        fetcher = ctx.get("value_book_for_market")
-        if callable(fetcher):
-            try:
-                fetched = fetcher(wanted)
-                if fetched is not None:
-                    return fetched
-            except requests.exceptions.RequestException:
-                pass
-    return book if book is not None else ValueBook([])
+    if book is not None and (wanted == "none" or current_src in (None, wanted)):
+        return book, []
+
+    fetcher = ctx.get("value_book_for_market")
+    fetch_err: Optional[str] = None
+    if callable(fetcher):
+        try:
+            fetched = fetcher(wanted)
+            if fetched is not None:
+                fetched_src = getattr(fetched, "secondary_source", None)
+                if fetched_src in (None, wanted):
+                    return fetched, []
+                fetch_err = f"returned '{fetched_src}' instead of '{wanted}'"
+        except requests.exceptions.RequestException as exc:
+            fetch_err = str(exc)
+
+    if book is None:
+        if fetch_err is not None:
+            raise requests.exceptions.RequestException(
+                f"Failed to fetch {wanted.upper()} market values: {fetch_err}"
+            )
+        return ValueBook([]), []
+
+    label = "KTC" if wanted == "ktc" else "DynastyProcess"
+    detail = f" ({fetch_err})" if fetch_err else ""
+    gap = f"{label} secondary market unavailable{detail}; evaluated without {label} values."
+    return _strip_secondary_book(book), [gap]
 
 
 def _resolve_trade_picks_for_ctx(
@@ -906,7 +965,7 @@ def _handle_review_trade(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[st
     league = _ctx_league(ctx)
     roster_positions = ctx.get("roster_positions") or league.get("roster_positions") or []
     league_settings = league.get("settings") or {}
-    book = _resolve_review_trade_book(ctx, market_raw=market_raw, fc_only=fc_only)
+    book, market_gaps = _resolve_review_trade_book(ctx, market_raw=market_raw, fc_only=fc_only)
 
     my_roster = _find_roster(rosters, None, ctx) if rosters else None
     partner_roster = _find_partner_roster(rosters, partner, ctx)
@@ -978,6 +1037,9 @@ def _handle_review_trade(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[st
         pick_attributions=pick_attributions or None,
         fc_only=fc_only,
     )
+    if market_gaps:
+        merged_gaps = list(dict.fromkeys([*review.data_gaps, *market_gaps]))
+        review = review.model_copy(update={"data_gaps": merged_gaps})
     return review.model_dump(mode="json")
 
 
@@ -1067,8 +1129,8 @@ def _handle_review_waiver(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
         if isinstance(t, dict) and t.get("player_id")
     }
 
-    season_str = str(ctx.get("season") or (cfg.season if cfg else ""))
-    week_num = int(ctx.get("week") or 0) if ("week" in ctx or sc is None or hasattr(sc, "state")) else 0
+    season_str = _ctx_season(ctx)
+    week_num = _ctx_week(ctx)
     weekly_matches_target = (
         "weekly" in ctx
         and ctx["weekly"] is not None
@@ -1147,7 +1209,6 @@ def _handle_review_lineup(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
     req_week = kwargs.get("week")
     req_season = kwargs.get("season")
 
-    cfg = ctx.get("config")
     sc = getattr(ctx, "_sc", None)
     rosters: List[Roster] = list(ctx.get("rosters") or [])
     players_meta: Dict[str, Any] = ctx.get("players_meta") or {}
@@ -1155,9 +1216,9 @@ def _handle_review_lineup(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
     scoring = ctx.get("scoring") or league.get("scoring_settings") or {}
     roster_positions = ctx.get("roster_positions") or league.get("roster_positions") or []
 
-    default_season = str(ctx.get("season") or (cfg.season if cfg else ""))
+    default_season = _ctx_season(ctx)
     season_val = str(req_season) if req_season is not None else default_season
-    ctx_week = int(ctx.get("week") or 0) if ("week" in ctx or sc is None or hasattr(sc, "state")) else 0
+    ctx_week = _ctx_week(ctx)
     week_val = max(1, int(req_week if req_week is not None else (ctx_week or 1)))
     same_week = (req_week is None or week_val == ctx_week) and (
         req_season is None or season_val == default_season
