@@ -2571,6 +2571,138 @@ def test_review_lineup_starter_legality() -> None:
     assert rev_clear.posture == "GO"
 
 
+def test_review_lineup_availability_precedence_and_parity() -> None:
+    slots = ["QB", "RB", "WR", "FLEX", "BN", "BN"]
+    proj = {
+        "qb1": {"pass_yd": 250.0, "pass_td": 2.0},  # 18.0
+        "rb1": {"rush_yd": 120.0},  # 12.0
+        "wr1": {"rec": 6.0, "rec_yd": 90.0},  # 15.0
+        "wr2": {"rec": 5.0, "rec_yd": 70.0},  # 12.0
+        "bn_wr": {"rec": 4.0, "rec_yd": 65.0},  # 10.5 (within 2.0 pts of wr2)
+        "bn_rb": {"rush_yd": 40.0},  # 4.0
+    }
+    base_roster = Roster(
+        roster_id=1,
+        team_name="Alpha Squad",
+        player_ids=["qb1", "rb1", "wr1", "wr2", "bn_wr", "bn_rb"],
+        starters=["qb1", "rb1", "wr1", "wr2"],
+    )
+
+    # (a) Verified healthy WeeklyPlayer overrides stale players_meta "Out" and "Questionable"
+    stale_out_meta = _lineup_meta()
+    stale_out_meta["wr2"] = {"full_name": "Starter WR2", "position": "WR", "status": "Active", "injury_status": "Out"}
+    verified_weekly = _lineup_weekly(
+        base_roster.player_ids,
+        overrides={
+            "wr2": WeeklyPlayer(
+                kickoff=_AS_OF + timedelta(hours=2),
+                game_status="scheduled",
+                injury_status=None,
+                source="https://api.sleeper.com/players/nfl/wr2",
+            )
+        },
+    )
+    rev_live_clear = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=verified_weekly,
+    )
+    assert _finding(rev_live_clear, "starter_legality").severity == "CLEAR"
+
+    rev_live_clear_no_opt = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=verified_weekly,
+        auto_optimal=False,
+        optimal=None,
+    )
+    assert _finding(rev_live_clear_no_opt, "starter_legality").severity == "CLEAR"
+
+    stale_q_meta = _lineup_meta()
+    stale_q_meta["wr2"] = {"full_name": "Starter WR2", "position": "WR", "status": "Active", "injury_status": "Questionable"}
+    rev_live_not_q = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_q_meta,
+        projections=proj,
+        weekly=verified_weekly,
+    )
+    assert _finding(rev_live_not_q, "tossup_margins").severity == "WATCH"
+    assert _finding(rev_live_not_q, "kickoff_flex_trap").severity == "CLEAR"
+
+    # (b) Parity between optimal is not None and optimal is None when weekly is None or fact is unverified
+    rev_proj_only_opt = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=None,
+    )
+    rev_proj_only_no_opt = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=None,
+        auto_optimal=False,
+        optimal=None,
+    )
+    assert _finding(rev_proj_only_opt, "starter_legality").severity == "UNKNOWN"
+    assert _finding(rev_proj_only_no_opt, "starter_legality").severity == "UNKNOWN"
+    assert rev_proj_only_opt.data_gaps
+    assert rev_proj_only_no_opt.data_gaps
+
+    wk_unverified_fact = _lineup_weekly(
+        base_roster.player_ids,
+        overrides={"wr2": WeeklyPlayer(game_status="unknown", source="", injury_status=None)},
+    )
+    rev_unver_opt = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=wk_unverified_fact,
+    )
+    rev_unver_no_opt = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=wk_unverified_fact,
+        auto_optimal=False,
+        optimal=None,
+    )
+    assert _finding(rev_unver_opt, "starter_legality").severity == "UNKNOWN"
+    assert _finding(rev_unver_no_opt, "starter_legality").severity == "UNKNOWN"
+    assert rev_unver_opt.data_gaps
+    assert rev_unver_no_opt.data_gaps
+
+    # Also verify parity when wr2 is absent from weekly.players (fact is None)
+    wk_missing_fact = _lineup_weekly([pid for pid in base_roster.player_ids if pid != "wr2"])
+    rev_missing_opt = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=wk_missing_fact,
+    )
+    rev_missing_no_opt = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=stale_out_meta,
+        projections=proj,
+        weekly=wk_missing_fact,
+        auto_optimal=False,
+        optimal=None,
+    )
+    assert _finding(rev_missing_opt, "starter_legality").severity == "UNKNOWN"
+    assert _finding(rev_missing_no_opt, "starter_legality").severity == "UNKNOWN"
+
+
 def test_review_lineup_points_left_on_bench() -> None:
     meta = _lineup_meta()
     slots = ["QB", "RB", "WR", "FLEX", "BN"]

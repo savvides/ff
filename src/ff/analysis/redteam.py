@@ -2212,30 +2212,18 @@ def _lineup_player_pos(
 
 
 def _effective_availability(
-    pid: str,
     slot_obj: Optional[LineupSlot],
     fact: Optional[WeeklyPlayer],
-    meta: Dict[str, Any],
 ) -> str:
     if fact is not None:
         if fact.game_status == "bye":
             return "bye"
         if fact.injury_status:
             return fact.injury_status
+        if fact.source or fact.game_status != "unknown":
+            return "no injury designation"
+        return "unverified"
     if slot_obj is not None and slot_obj.availability:
-        low = slot_obj.availability.strip().lower()
-        if low == "unverified":
-            return "unverified"
-        if low in _LINEUP_UNAVAILABLE_STATUSES or low in _WATCH_INJURY_STATUSES:
-            return slot_obj.availability.strip()
-    raw_row = meta.get(pid)
-    meta_row = raw_row if isinstance(raw_row, dict) else {}
-    meta_desig = designation(meta_row) if meta_row else None
-    if isinstance(meta_desig, str) and meta_desig.strip():
-        return meta_desig.strip()
-    if fact is not None and (fact.source or fact.game_status != "unknown"):
-        return "no injury designation"
-    if slot_obj is not None and slot_obj.availability and slot_obj.availability.strip().lower() != "unverified":
         return slot_obj.availability.strip()
     return "unverified"
 
@@ -2244,7 +2232,6 @@ def _unavailable_lineup_reason(
     pid: str,
     slot_obj: Optional[LineupSlot],
     weekly: Optional[WeeklyContext],
-    meta: Dict[str, Any],
     roster: Roster,
 ) -> Optional[str]:
     if pid in set(roster.reserve):
@@ -2256,7 +2243,7 @@ def _unavailable_lineup_reason(
         return "on bye"
     if fact is not None and unavailable(fact):
         return f"status {fact.injury_status}"
-    avail = _effective_availability(pid, slot_obj, fact, meta)
+    avail = _effective_availability(slot_obj, fact)
     if avail.strip().lower() in _LINEUP_UNAVAILABLE_STATUSES:
         return f"status {avail}"
     return None
@@ -2279,7 +2266,6 @@ def _eligible_bench_slots(
     optimal: Lineup,
     target_roster: Roster,
     weekly: Optional[WeeklyContext],
-    meta: Dict[str, Any],
     *,
     require_fully_healthy: bool = False,
 ) -> List[LineupSlot]:
@@ -2296,10 +2282,10 @@ def _eligible_bench_slots(
         fact = weekly.players.get(b.player_id) if weekly is not None else None
         if weekly is not None and fact is not None and game_locked(fact, weekly):
             continue
-        if _unavailable_lineup_reason(b.player_id, b, weekly, meta, target_roster) is not None:
+        if _unavailable_lineup_reason(b.player_id, b, weekly, target_roster) is not None:
             continue
         if require_fully_healthy:
-            avail_low = _effective_availability(b.player_id, b, fact, meta).strip().lower()
+            avail_low = _effective_availability(b, fact).strip().lower()
             if avail_low in _WATCH_INJURY_STATUSES:
                 continue
         candidates.append(b)
@@ -2359,13 +2345,13 @@ def _check_lineup_starter_legality(
     for pid in current_starter_pids:
         name = _lineup_player_name(pid, eff_info, slot_by_pid, meta)
         slot_obj = slot_by_pid.get(pid)
-        bad_reason = _unavailable_lineup_reason(pid, slot_obj, weekly, meta, target_roster)
+        bad_reason = _unavailable_lineup_reason(pid, slot_obj, weekly, target_roster)
         if bad_reason is not None:
             blocker_evidence.append(f"Current starter {name}: {bad_reason}")
             continue
         if weekly is not None:
             fact = weekly.players.get(pid)
-            avail = _effective_availability(pid, slot_obj, fact, meta)
+            avail = _effective_availability(slot_obj, fact)
             if avail.strip().lower() == "unverified":
                 unverified_names.append(name)
 
@@ -2387,7 +2373,7 @@ def _check_lineup_starter_legality(
             b_fact = weekly.players.get(b_pid) if weekly is not None else None
             if weekly is not None and b_fact is not None and game_locked(b_fact, weekly):
                 continue
-            if _unavailable_lineup_reason(b_pid, b_slot, weekly, meta, target_roster) is not None:
+            if _unavailable_lineup_reason(b_pid, b_slot, weekly, target_roster) is not None:
                 continue
             healthy_bench_names.append(_lineup_player_name(b_pid, eff_info, slot_by_pid, meta))
         if healthy_bench_names:
@@ -2538,7 +2524,6 @@ def _check_lineup_tossup_margins(
     optimal: Optional[Lineup],
     target_roster: Roster,
     weekly: Optional[WeeklyContext],
-    meta: Dict[str, Any],
     news_review: Optional[NewsReview],
     effective_unsupported: Sequence[str],
     gaps: List[str],
@@ -2564,7 +2549,7 @@ def _check_lineup_tossup_margins(
         if not s.player_id or s.locked:
             continue
         eligible_bench = _eligible_bench_slots(
-            s, optimal, target_roster, weekly, meta, require_fully_healthy=False
+            s, optimal, target_roster, weekly, require_fully_healthy=False
         )
         if not eligible_bench:
             continue
@@ -2574,13 +2559,13 @@ def _check_lineup_tossup_margins(
             continue
 
         fact = weekly.players.get(s.player_id) if weekly is not None else None
-        avail = _effective_availability(s.player_id, s, fact, meta)
+        avail = _effective_availability(s, fact)
         is_cond = avail.strip().lower() in _WATCH_INJURY_STATUSES
         brief = brief_by_id.get(s.player_id)
         neg_flags = [fl for fl in (brief.flags if brief is not None else ()) if _is_negative_start_flag(fl)]
 
         healthy_bench = _eligible_bench_slots(
-            s, optimal, target_roster, weekly, meta, require_fully_healthy=True
+            s, optimal, target_roster, weekly, require_fully_healthy=True
         )
         healthy_alt = next(
             (b for b in healthy_bench if 0.0 <= round(s.points - b.points, 2) <= 2.0),
@@ -2635,7 +2620,6 @@ def _check_lineup_kickoff_flex_trap(
     optimal: Optional[Lineup],
     target_roster: Roster,
     weekly: Optional[WeeklyContext],
-    meta: Dict[str, Any],
     effective_unsupported: Sequence[str],
     gaps: List[str],
 ) -> ReviewFinding:
@@ -2673,14 +2657,14 @@ def _check_lineup_kickoff_flex_trap(
             missing_kickoffs.append(f"{s.name} ({s.slot}): missing kickoff timestamp")
 
         fact = weekly.players.get(s.player_id)
-        avail_low = _effective_availability(s.player_id, s, fact, meta).strip().lower()
+        avail_low = _effective_availability(s, fact).strip().lower()
         if avail_low not in _WATCH_INJURY_STATUSES:
             continue
         if s_ko is None:
             continue
 
         healthy_backups = _eligible_bench_slots(
-            s, optimal, target_roster, weekly, meta, require_fully_healthy=True
+            s, optimal, target_roster, weekly, require_fully_healthy=True
         )
         if not healthy_backups:
             risk_evidence.append(
@@ -3032,7 +3016,6 @@ def review_lineup(
             optimal=optimal,
             target_roster=target_roster,
             weekly=weekly,
-            meta=meta,
             news_review=news_review,
             effective_unsupported=effective_unsupported,
             gaps=gaps,
@@ -3041,7 +3024,6 @@ def review_lineup(
             optimal=optimal,
             target_roster=target_roster,
             weekly=weekly,
-            meta=meta,
             effective_unsupported=effective_unsupported,
             gaps=gaps,
         ),
