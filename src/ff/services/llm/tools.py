@@ -245,7 +245,109 @@ TOOL_SCHEMAS = [
                 "sims": {"type": "integer", "description": "Monte Carlo simulation trials (default 500)."},
             },
         },
-    }
+    },
+    {
+        "name": "review_trade",
+        "description": (
+            "Run all 7 deterministic red-team checks on a proposed trade "
+            "(asset resolution, net value consensus, offer realism, window filters, "
+            "roster-spot tax, pick sensitivity, and news/injury risk) and return a DecisionReview."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "give": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Assets you give up (player names or picks)",
+                },
+                "get": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Assets you receive (player names or picks)",
+                },
+                "partner": {
+                    "type": "string",
+                    "description": "Optional trade partner team name or username for pick attribution and window fit",
+                },
+                "market": {
+                    "type": "string",
+                    "enum": ["dp", "ktc", "fc", "both"],
+                    "description": "Secondary market to evaluate alongside FantasyCalc (default: dp)",
+                },
+                "fc_only": {
+                    "type": "boolean",
+                    "description": "If true, evaluate using FantasyCalc only and skip secondary market checks",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "contend", "rebuild"],
+                    "description": "Optional window target override (auto, contend, or rebuild)",
+                },
+            },
+            "required": ["give", "get"],
+        },
+    },
+    {
+        "name": "review_waiver",
+        "description": (
+            "Run all 6 deterministic red-team checks on a proposed waiver claim "
+            "(eligibility, free IR/taxi slot check, drop opportunity cost, window fit, "
+            "FAAB calibration, and news/injury risk) and return a DecisionReview."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "add": {
+                    "type": "string",
+                    "description": "Player name or Sleeper ID to add",
+                },
+                "drop": {
+                    "type": "string",
+                    "description": "Optional player name or Sleeper ID to drop",
+                },
+                "bid": {
+                    "type": "integer",
+                    "description": "Optional proposed FAAB bid in dollars",
+                },
+                "team": {
+                    "type": "string",
+                    "description": "Team name or roster owner (defaults to your team)",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "contend", "rebuild"],
+                    "description": "Optional window target override (auto, contend, or rebuild)",
+                },
+            },
+            "required": ["add"],
+        },
+    },
+    {
+        "name": "review_lineup",
+        "description": (
+            "Run all 6 deterministic red-team checks on a weekly starting lineup "
+            "(starter legality, points left on bench, toss-up margins, kickoff flex trap, "
+            "immediate waiver upgrades, and news/window context) and return a DecisionReview."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "team": {
+                    "type": "string",
+                    "description": "Team name or roster owner (defaults to your team)",
+                },
+                "week": {
+                    "type": "integer",
+                    "description": "NFL week number (defaults to the current/upcoming week)",
+                },
+                "season": {
+                    "type": "string",
+                    "description": "Season year (defaults to your league season)",
+                },
+            },
+        },
+    },
 ]
 
 ALLOWED_TOOLS: list[str] = [str(t["name"]) for t in TOOL_SCHEMAS]

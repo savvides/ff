@@ -5,10 +5,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import requests
 
-from ff.analysis import cleanup, fit, lineup, movers, picks, plan, roster, trade, waivers, window
+from ff.analysis import cleanup, fit, lineup, movers, picks, plan, redteam, roster, trade, waivers, window
 from ff.analysis.draft import available
 from ff.analysis.compare import compare_players, resolve_player
-from ff.analysis.picks import parse_pick_query, resolve_pick_query
+from ff.analysis.picks import (
+    clean_team_text,
+    match_roster_by_query,
+    parse_pick_query,
+    resolve_pick_query,
+)
 from ff.analysis.prospects import (
     build_class_strategy,
     build_prospect_board,
@@ -18,7 +23,20 @@ from ff.analysis.prospects import (
 )
 from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
 from ff.analysis.weekly_waivers import weekly_waivers
-from ff.contracts import Format, NewsReview, PickOutlook, Prospect, ProspectTarget, TradeEvaluation
+from ff.contracts import (
+    FabClaim,
+    Format,
+    Lineup,
+    NewsReview,
+    PickOutlook,
+    Prospect,
+    ProspectTarget,
+    Roster,
+    StandingProjection,
+    TeamWindow,
+    TradeEvaluation,
+)
+from ff.contracts.models import WeeklyContext, WeeklyWaivers
 from ff.news import review_players
 from ff.prospects import ProspectClient, ProspectStore
 from ff.services.llm.tools import ALLOWED_TOOLS
@@ -651,6 +669,720 @@ def _handle_draft_class_strategy(kwargs: Dict[str, Any], ctx: Dict[str, Any]) ->
     return out
 
 
+def _split_asset_tokens(raw: Any) -> List[str]:
+    """Normalize a string or sequence of asset strings into clean comma-split tokens."""
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else list(raw)
+    out: List[str] = []
+    for item in items:
+        for part in str(item).split(","):
+            tok = part.strip()
+            if tok:
+                out.append(tok)
+    return out
+
+
+def _ctx_league(ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """Read league metadata from a plain or lazy context."""
+    league = ctx.get("league")
+    if isinstance(league, dict) and league:
+        return league
+    getter = getattr(ctx, "_get_league", None)
+    if callable(getter):
+        try:
+            loaded = getter()
+            if isinstance(loaded, dict):
+                return loaded
+        except requests.exceptions.RequestException:
+            pass
+    return league if isinstance(league, dict) else {}
+
+
+def _ctx_state(ctx: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Read Sleeper NFL state safely even when a minimal mock SleeperClient lacks `state`."""
+    sc = getattr(ctx, "_sc", None)
+    if "state" not in ctx and sc is not None and not hasattr(sc, "state"):
+        return None
+    try:
+        raw = ctx.get("state")
+    except requests.exceptions.RequestException:
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _ctx_week(ctx: Dict[str, Any]) -> int:
+    """Read current NFL week safely even when `sc.state()` is missing or unreachable."""
+    sc = getattr(ctx, "_sc", None)
+    if "week" not in ctx and sc is not None and not hasattr(sc, "state"):
+        return 0
+    try:
+        return int(ctx.get("week") or 0)
+    except requests.exceptions.RequestException:
+        return 0
+
+
+def _ctx_season(ctx: Dict[str, Any]) -> str:
+    """Read configured season safely."""
+    cfg = ctx.get("config")
+    try:
+        raw = ctx.get("season")
+    except requests.exceptions.RequestException:
+        raw = None
+    return str(raw or (cfg.season if cfg else ""))
+
+
+def _ctx_standings(ctx: Dict[str, Any]) -> List[StandingProjection]:
+    """Read simulated standings from `standings` or `season_sim` safely."""
+    sc = getattr(ctx, "_sc", None)
+    for key in ("standings", "season_sim"):
+        if key in ctx and ctx[key] is not None:
+            return list(ctx[key])
+    if sc is None or hasattr(sc, "matchups"):
+        try:
+            rows = ctx.get("standings") or ctx.get("season_sim") or []
+            return list(rows)
+        except requests.exceptions.RequestException:
+            return []
+    return []
+
+
+def _resolve_player_id(
+    token: Optional[str],
+    book: ValueBook,
+    meta: Dict[str, Any],
+) -> Optional[str]:
+    if token is None:
+        return None
+    tok = token.strip()
+    if not tok:
+        return None
+    if tok in meta and isinstance(meta[tok], dict):
+        return tok
+    if meta:
+        try:
+            return resolve_player(tok, meta)
+        except ValueError:
+            pass
+    resolved = book.resolve(tok)
+    if resolved is not None and not resolved.is_pick:
+        return resolved.id
+    return None
+
+
+def _strip_secondary_book(book: ValueBook) -> ValueBook:
+    """Return an FC-only copy of `book` with all secondary-market prices cleared."""
+    stripped_assets = [
+        a.model_copy(update={"secondary_value": None, "secondary_approx": False})
+        for a in book.assets
+    ]
+    return ValueBook(
+        stripped_assets,
+        secondary_top=None,
+        fmt=book.format,
+        fetched_at=book.fetched_at,
+        secondary_fetched_at=None,
+        secondary_html="",
+        secondary_map={},
+        secondary_source="none",
+        secondary_label="None",
+        secondary_notes=list(book.secondary_notes),
+    )
+
+
+def _resolve_review_trade_book(
+    ctx: Dict[str, Any],
+    *,
+    market_raw: str,
+    fc_only: bool,
+) -> Tuple[ValueBook, List[str]]:
+    """Reuse `ctx["value_book"]` safely, never substituting a mismatched secondary market."""
+    book = ctx.get("value_book")
+    if fc_only:
+        return (book if book is not None else ValueBook([])), []
+
+    wanted = "ktc" if market_raw in ("ktc", "dealer") else ("dp" if market_raw in ("dp", "both") else "none")
+    current_src = getattr(book, "secondary_source", None) if book is not None else None
+    if book is not None and (wanted == "none" or current_src in (None, wanted)):
+        return book, []
+
+    fetcher = ctx.get("value_book_for_market")
+    fetch_err: Optional[str] = None
+    if callable(fetcher):
+        try:
+            fetched = fetcher(wanted)
+            if fetched is not None:
+                fetched_src = getattr(fetched, "secondary_source", None)
+                if fetched_src in (None, wanted):
+                    return fetched, []
+                fetch_err = f"returned '{fetched_src}' instead of '{wanted}'"
+        except requests.exceptions.RequestException as exc:
+            fetch_err = str(exc)
+
+    if book is None:
+        if fetch_err is not None:
+            raise requests.exceptions.RequestException(
+                f"Failed to fetch {wanted.upper()} market values: {fetch_err}"
+            )
+        return ValueBook([]), []
+
+    label = "KTC" if wanted == "ktc" else "DynastyProcess"
+    detail = f" ({fetch_err})" if fetch_err else ""
+    gap = f"{label} secondary market unavailable{detail}; evaluated without {label} values."
+    return _strip_secondary_book(book), [gap]
+
+
+def _resolve_trade_picks_for_ctx(
+    ctx: Dict[str, Any],
+    *,
+    rosters: List[Roster],
+    book: ValueBook,
+    players_meta: Dict[str, Any],
+    give_tokens: List[str],
+    get_tokens: List[str],
+    partner_roster: Optional[Roster],
+) -> Tuple[List[str], List[str], List[Tuple[str, int, Optional[str]]]]:
+    """Resolve team-prefixed or partner bare picks against pick_ledger when available."""
+    if not rosters or not book.assets:
+        return give_tokens, get_tokens, []
+    cfg = ctx.get("config")
+    fmt = getattr(cfg, "format", None) if cfg else None
+    is_dynasty = bool(fmt.is_dynasty) if fmt is not None else True
+    valuations = roster.value_all_rosters(rosters, book, players_meta)
+    try:
+        ledger = _optional_pick_ledger(ctx, rosters, valuations, book, is_dynasty)
+    except requests.exceptions.RequestException:
+        ledger = None
+    if not ledger:
+        return give_tokens, get_tokens, []
+
+    seasons = ctx.get("seasons") or []
+    fallback_year = (
+        int(seasons[0])
+        if seasons
+        else (int(cfg.season) + 1 if cfg and getattr(cfg, "season", None) else date.today().year + 1)
+    )
+    ledger_by_rid = {tp.roster_id: tp for tp in ledger}
+    attributions: List[Tuple[str, int, Optional[str]]] = []
+
+    def _resolve_side(side: str, tokens: List[str], *, allow_partner: bool) -> List[str]:
+        out: List[str] = []
+        for raw_tok in tokens:
+            tok = raw_tok.strip()
+            existing = book.resolve(tok)
+            if existing is not None and not existing.is_pick:
+                out.append(tok)
+                continue
+
+            parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster = parse_pick_query(
+                tok, rosters
+            )
+            target_roster: Optional[Roster] = None
+            is_team_prefixed = (
+                (explicit_roster is not None or bool(team_frag))
+                and parsed_round is not None
+                and slot_pair is None
+            )
+            is_partner_bare = (
+                allow_partner
+                and partner_roster is not None
+                and explicit_roster is None
+                and not team_frag
+                and slot_pair is None
+                and parsed_tier is None
+                and parsed_round is not None
+            )
+            if is_team_prefixed:
+                target_roster = (
+                    explicit_roster
+                    if explicit_roster is not None
+                    else match_roster_by_query(team_frag, rosters)
+                )
+            elif is_partner_bare:
+                target_roster = partner_roster
+
+            if target_roster is not None and parsed_round is not None:
+                target_year = parsed_year if parsed_year is not None else fallback_year
+                tp = ledger_by_rid.get(target_roster.roster_id)
+                owned = (
+                    [
+                        pk
+                        for pk in tp.picks
+                        if pk.season == str(target_year) and pk.round == parsed_round
+                        and (parsed_tier is None or pk.tier == parsed_tier)
+                    ]
+                    if tp is not None
+                    else []
+                )
+                if len(owned) == 1:
+                    pk = owned[0]
+                    tier_str = f" ({pk.tier.capitalize()})" if pk.tier else ""
+                    resolved_tok = f"{pk.season} {redteam._ordinal_round(pk.round)}{tier_str}"
+                    out.append(resolved_tok)
+                    attributions.append((side, pk.original_roster_id, resolved_tok))
+                    continue
+            out.append(tok)
+        return out
+
+    return (
+        _resolve_side("give", give_tokens, allow_partner=False),
+        _resolve_side("get", get_tokens, allow_partner=True),
+        attributions,
+    )
+
+
+def _find_partner_roster(
+    rosters: List[Roster],
+    partner: Optional[str],
+    ctx: Dict[str, Any],
+) -> Optional[Roster]:
+    if not partner:
+        return None
+    found = _find_roster(rosters, partner, ctx)
+    if found is None and rosters:
+        found = match_roster_by_query(clean_team_text(partner), rosters)
+    if rosters and found is None:
+        raise ValueError(f"could not find team matching '{partner}'")
+    return found
+
+
+def _handle_review_trade(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    market_raw = str(kwargs.get("market") or "dp").strip().lower()
+    if market_raw not in ("fc", "dp", "dealer", "ktc", "both"):
+        raise ValueError("market must be fc, dp, ktc, or both")
+    mode_override = _parse_mode_override(kwargs.get("mode"))
+    fc_only = bool(kwargs.get("fc_only", False)) or (market_raw == "fc")
+    include_secondary = not fc_only
+
+    partner_raw = kwargs.get("partner")
+    partner = str(partner_raw).strip() or None if partner_raw is not None else None
+    give_tokens = _split_asset_tokens(kwargs.get("give"))
+    get_tokens = _split_asset_tokens(kwargs.get("get"))
+
+    cfg = ctx.get("config")
+    rosters: List[Roster] = list(ctx.get("rosters") or [])
+    players_meta: Dict[str, Any] = ctx.get("players_meta") or {}
+    league = _ctx_league(ctx)
+    roster_positions = ctx.get("roster_positions") or league.get("roster_positions") or []
+    league_settings = league.get("settings") or {}
+    book, market_gaps = _resolve_review_trade_book(ctx, market_raw=market_raw, fc_only=fc_only)
+
+    my_roster = _find_roster(rosters, None, ctx) if rosters else None
+    partner_roster = _find_partner_roster(rosters, partner, ctx)
+    give_tokens, get_tokens, pick_attributions = _resolve_trade_picks_for_ctx(
+        ctx,
+        rosters=rosters,
+        book=book,
+        players_meta=players_meta,
+        give_tokens=give_tokens,
+        get_tokens=get_tokens,
+        partner_roster=partner_roster,
+    )
+
+    evaluation, _ = trade.analyze_trade(
+        get_tokens,
+        give_tokens,
+        book,
+        labels=("You get", "You give"),
+        include_secondary=include_secondary,
+        players_meta=players_meta,
+    )
+    problems = tuple(ctx.get("calculator_problems") or ())
+    verdict = trade.offer_verdict(evaluation, calculator_problems=problems, fc_only=fc_only)
+
+    season_phase = window.detect_season_phase(_ctx_state(ctx))
+    my_window: Optional[TeamWindow] = None
+    partner_window: Optional[TeamWindow] = None
+    if rosters and (my_roster is not None or partner_roster is not None):
+        wm = getattr(cfg, "window_mode", "auto") if cfg else "auto"
+        cfg_mode = wm if isinstance(wm, str) else "auto"
+        windows = _compute_league_windows(
+            ctx,
+            rosters=rosters,
+            value_book=book,
+            players_meta=players_meta,
+            season_phase=season_phase,
+            target_roster_id=my_roster.roster_id if my_roster is not None else None,
+            window_mode=cfg_mode if my_roster is not None else "auto",
+            mode_override=mode_override,
+        )
+        if my_roster is not None:
+            my_window = next((w for w in windows if w.roster_id == my_roster.roster_id), None)
+        if partner_roster is not None:
+            partner_window = next(
+                (w for w in windows if w.roster_id == partner_roster.roster_id), None
+            )
+
+    standings = _ctx_standings(ctx) if rosters else []
+    trade_pids = [
+        a.id for a in (evaluation.side_a.assets + evaluation.side_b.assets) if not a.is_pick
+    ]
+    news_rev: Optional[NewsReview] = (
+        review_players(trade_pids, players_meta, "trade") if trade_pids else None
+    )
+
+    review = redteam.review_trade(
+        evaluation=evaluation,
+        verdict=verdict,
+        book=book,
+        my_roster=my_roster,
+        my_window=my_window,
+        season_phase=season_phase,
+        roster_positions=roster_positions,
+        players_meta=players_meta,
+        news_review=news_rev,
+        partner_window=partner_window,
+        league_settings=league_settings,
+        standings=standings,
+        pick_attributions=pick_attributions or None,
+        fc_only=fc_only,
+    )
+    if market_gaps:
+        merged_gaps = list(dict.fromkeys([*review.data_gaps, *market_gaps]))
+        review = review.model_copy(update={"data_gaps": merged_gaps})
+    return review.model_dump(mode="json")
+
+
+def _target_window_for_roster(
+    ctx: Dict[str, Any],
+    *,
+    target: Roster,
+    rosters: List[Roster],
+    book: ValueBook,
+    players_meta: Dict[str, Any],
+    season_phase: Any,
+    mode_override: Optional[str] = None,
+) -> Optional[TeamWindow]:
+    cfg = ctx.get("config")
+    my_roster = _find_roster(rosters, None, ctx) if cfg else None
+    is_mine = bool(my_roster is not None and target.roster_id == my_roster.roster_id)
+    wm = getattr(cfg, "window_mode", "auto") if cfg else "auto"
+    cfg_mode = wm if (is_mine and isinstance(wm, str)) else "auto"
+    windows = _compute_league_windows(
+        ctx,
+        rosters=rosters,
+        value_book=book,
+        players_meta=players_meta,
+        season_phase=season_phase,
+        target_roster_id=target.roster_id,
+        window_mode=cfg_mode,
+        mode_override=mode_override,
+    )
+    return next((w for w in windows if w.roster_id == target.roster_id), None)
+
+
+def _handle_review_waiver(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    add_token = str(kwargs.get("add") or "").strip()
+    if not add_token:
+        raise ValueError("add is required")
+    drop_raw = kwargs.get("drop")
+    drop_token: Optional[str] = str(drop_raw).strip() or None if drop_raw is not None else None
+    bid_raw = kwargs.get("bid")
+    bid: Optional[int] = int(bid_raw) if bid_raw is not None else None
+    team = kwargs.get("team")
+    mode_override = _parse_mode_override(kwargs.get("mode"))
+
+    cfg = ctx.get("config")
+    sc = getattr(ctx, "_sc", None)
+    rosters: List[Roster] = list(ctx.get("rosters") or [])
+    target = _require_roster(rosters, team, ctx)
+    book = ctx.get("value_book") or ValueBook([])
+    players_meta: Dict[str, Any] = ctx.get("players_meta") or {}
+    league = _ctx_league(ctx)
+    roster_positions = ctx.get("roster_positions") or league.get("roster_positions") or []
+    league_settings = league.get("settings") or {}
+    scoring = ctx.get("scoring") or league.get("scoring_settings") or {}
+
+    state = _ctx_state(ctx)
+    season_phase = window.detect_season_phase(state)
+    my_window = _target_window_for_roster(
+        ctx,
+        target=target,
+        rosters=rosters,
+        book=book,
+        players_meta=players_meta,
+        season_phase=season_phase,
+        mode_override=mode_override,
+    )
+
+    fab_claims: Sequence[FabClaim] = ()
+    if league_settings.get("waiver_type") == 2 and int(league_settings.get("waiver_budget") or 0) > 0:
+        if "fab_claims" in ctx and ctx["fab_claims"] is not None:
+            fab_claims = ctx["fab_claims"]
+        elif sc is None or (hasattr(sc, "transactions") and hasattr(sc, "state")):
+            try:
+                fab_claims = ctx.get("fab_claims") or ()
+            except requests.exceptions.RequestException:
+                fab_claims = ()
+
+    trending_rows: List[Any] = []
+    if "trending" in ctx and ctx["trending"] is not None:
+        trending_rows = list(ctx["trending"])
+    elif sc is None or hasattr(sc, "trending"):
+        try:
+            trending_rows = list(ctx.get("trending") or [])
+        except requests.exceptions.RequestException:
+            trending_rows = []
+    trending_ids = {
+        str(t["player_id"])
+        for t in trending_rows
+        if isinstance(t, dict) and t.get("player_id")
+    }
+
+    season_str = _ctx_season(ctx)
+    week_num = _ctx_week(ctx)
+    extra_gaps: List[str] = []
+    weekly_matches_target = (
+        "weekly" in ctx
+        and ctx["weekly"] is not None
+        and ctx.get("weekly_team") in (None, str(target.roster_id))
+    )
+    proj: Optional[Dict[str, Dict[str, Any]]] = (
+        ctx.get("projections") if weekly_matches_target and "projections" in ctx else None
+    )
+    weekly: Optional[WeeklyContext] = ctx.get("weekly") if weekly_matches_target else None
+    prepare = ctx.get("prepare_weekly")
+    needs_candidates = weekly is not None and not ctx.get("weekly_has_candidates")
+    if (
+        (weekly is None or needs_candidates)
+        and prepare is not None
+        and league.get("season_type", "regular") == "regular"
+    ):
+        prior_weekly, prior_proj = weekly, proj
+        ctx["weekly_candidates"] = True
+        try:
+            target = prepare(team)
+            weekly = ctx.get("weekly")
+            proj = ctx.get("projections") or None
+            players_meta = ctx.get("players_meta") or players_meta
+            rosters = list(ctx.get("rosters") or rosters)
+            season_str = str(ctx.get("season") or season_str)
+            week_num = int(ctx.get("week") or week_num)
+        except (ValueError, requests.exceptions.RequestException) as exc:
+            weekly = prior_weekly
+            proj = prior_proj
+            msg = str(exc)
+            if not (
+                season_phase.phase.startswith("offseason")
+                and msg.startswith("No projections available")
+            ):
+                extra_gaps.append(f"Weekly schedule/availability feed unavailable: {msg}")
+
+    add_pid = _resolve_player_id(add_token, book, players_meta)
+    drop_pid = _resolve_player_id(drop_token, book, players_meta)
+    if drop_token is None:
+        audit = cleanup.audit_roster(
+            target,
+            book,
+            players_meta,
+            roster_positions=roster_positions,
+            taxi_slots=int(league_settings.get("taxi_slots") or 0),
+            reserve_slots=int(league_settings.get("reserve_slots") or 0),
+            taxi_allow_vets=bool(league_settings.get("taxi_allow_vets")),
+            taxi_years=league_settings.get("taxi_years"),
+            is_superflex=bool(cfg.format.superflex) if cfg else True,
+            drop_limit=max(16, len(target.player_ids)),
+            ir_statuses=cleanup.ir_eligible_statuses(league_settings),
+        )
+        net_open = audit.active_open + len(audit.ir_candidates) + len(audit.taxi_candidates)
+        if net_open <= 0:
+            active_drops = [d for d in audit.drop_candidates if d.is_active]
+            if not active_drops:
+                active_drops = sorted(audit.starters, key=lambda s: (s.value, s.name))
+            if active_drops:
+                drop_pid = active_drops[0].player_id
+
+    news_pids = [pid for pid in (add_pid, drop_pid) if pid]
+    news_rev = review_players(news_pids, players_meta, "waiver")
+
+    review = redteam.review_waiver(
+        add_token=add_token,
+        drop_token=drop_token,
+        bid=bid,
+        target_roster=target,
+        rosters=rosters,
+        book=book,
+        players_meta=players_meta,
+        roster_positions=roster_positions,
+        league_settings=league_settings,
+        my_window=my_window,
+        news_review=news_rev,
+        fab_claims=fab_claims,
+        trending_ids=trending_ids,
+        projections=proj,
+        scoring=scoring,
+        weekly=weekly,
+        season=season_str,
+        week=week_num,
+    )
+    if extra_gaps:
+        merged_gaps = list(dict.fromkeys([*review.data_gaps, *extra_gaps]))
+        review = review.model_copy(update={"data_gaps": merged_gaps})
+    return review.model_dump(mode="json")
+
+
+def _handle_review_lineup(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[str, Any]:
+    team = kwargs.get("team")
+    req_week = kwargs.get("week")
+    req_season = kwargs.get("season")
+
+    sc = getattr(ctx, "_sc", None)
+    rosters: List[Roster] = list(ctx.get("rosters") or [])
+    players_meta: Dict[str, Any] = ctx.get("players_meta") or {}
+    league = _ctx_league(ctx)
+    scoring = ctx.get("scoring") or league.get("scoring_settings") or {}
+    roster_positions = ctx.get("roster_positions") or league.get("roster_positions") or []
+
+    default_season = _ctx_season(ctx)
+    season_val = str(req_season) if req_season is not None else default_season
+    ctx_week = _ctx_week(ctx)
+    week_val = max(1, int(req_week if req_week is not None else (ctx_week or 1)))
+    same_week = (req_week is None or week_val == ctx_week) and (
+        req_season is None or season_val == default_season
+    )
+
+    extra_gaps: List[str] = []
+    weekly: Optional[WeeklyContext] = None
+    proj: Dict[str, Dict[str, Any]] = {}
+    prepare = ctx.get("prepare_weekly")
+    target = _require_roster(rosters, team, ctx)
+
+    if same_week:
+        weekly_matches_target = (
+            "weekly" in ctx
+            and ctx["weekly"] is not None
+            and ctx.get("weekly_team") in (None, str(target.roster_id))
+        )
+        if weekly_matches_target:
+            weekly = ctx["weekly"]
+            proj = ctx.get("projections") or {}
+        elif prepare is not None:
+            try:
+                target = prepare(team)
+                weekly = ctx.get("weekly")
+                proj = ctx.get("projections") or {}
+                rosters = list(ctx.get("rosters") or rosters)
+                players_meta = ctx.get("players_meta") or players_meta
+            except (ValueError, requests.exceptions.RequestException) as exc:
+                weekly = None
+                proj = ctx.get("projections") or {}
+                extra_gaps.append(f"Weekly schedule/availability feed unavailable: {exc}")
+        else:
+            proj = ctx.get("projections") or {}
+    else:
+        proj_fn = ctx.get("projections_for_week")
+        if callable(proj_fn):
+            try:
+                proj = proj_fn(season_val, week_val) or {}
+            except (ValueError, requests.exceptions.RequestException) as exc:
+                extra_gaps.append(
+                    f"Weekly projections unavailable for {season_val} week {week_val}: {exc}"
+                )
+        extra_gaps.append(
+            f"Projection-only review for {season_val} week {week_val}; live game locks unverified."
+        )
+
+    if not proj:
+        extra_gaps.append(f"No projections available for {season_val} week {week_val}.")
+
+    unsupported_slots = [
+        s
+        for s in roster_positions
+        if s not in lineup.SLOT_ELIGIBILITY and s not in lineup.BENCH_SLOTS
+    ]
+    lu: Optional[Lineup] = None
+    if proj:
+        try:
+            lu = lineup.optimal_lineup(
+                target,
+                proj,
+                scoring,
+                roster_positions,
+                players_meta,
+                season=season_val,
+                week=week_val,
+                weekly=weekly,
+            )
+        except ValueError as exc:
+            msg = str(exc)
+            expected_blocked = (
+                weekly is not None and bool(weekly.blocked_reason) and msg == weekly.blocked_reason
+            )
+            expected_unsupported = (
+                weekly is not None
+                and bool(unsupported_slots)
+                and msg == "Unsupported lineup slots: " + ", ".join(unsupported_slots)
+            )
+            if not (expected_blocked or expected_unsupported):
+                raise
+
+    current_info = lineup.projected_points(target, proj, scoring, players_meta)
+    if lu is not None:
+        for slot in lu.slots + lu.bench:
+            if slot.player_id in current_info:
+                current_info[slot.player_id]["points"] = slot.points
+
+    weekly_waivers_result: Optional[WeeklyWaivers] = None
+    if weekly is not None and lu is not None and proj:
+        try:
+            weekly_waivers_result = weekly_waivers(
+                target,
+                rosters,
+                proj,
+                scoring,
+                roster_positions,
+                players_meta,
+                weekly,
+                season_val,
+                week_val,
+                limit=10,
+            )
+        except ValueError as exc:
+            extra_gaps.append(f"Weekly waiver upgrade scan unavailable: {exc}")
+
+    my_window: Optional[TeamWindow] = None
+    if rosters and ("value_book" in ctx or sc is None or hasattr(ctx, "_sc")):
+        try:
+            book = ctx.get("value_book")
+            if book is not None:
+                my_window = _target_window_for_roster(
+                    ctx,
+                    target=target,
+                    rosters=rosters,
+                    book=book,
+                    players_meta=players_meta,
+                    season_phase=window.detect_season_phase(_ctx_state(ctx)),
+                )
+        except requests.exceptions.RequestException as exc:
+            my_window = None
+            extra_gaps.append(f"Team competitive window unavailable: {exc}")
+
+    active_pids = [
+        pid
+        for pid in target.player_ids
+        if pid not in set(target.reserve) and pid not in set(target.taxi)
+    ]
+    news_rev = review_players(active_pids, players_meta, "start")
+
+    review = redteam.review_lineup(
+        target_roster=target,
+        optimal=lu,
+        current_info=current_info,
+        roster_positions=roster_positions,
+        players_meta=players_meta,
+        news_review=news_rev,
+        weekly=weekly,
+        weekly_waivers_result=weekly_waivers_result,
+        my_window=my_window,
+        unsupported_slots=unsupported_slots,
+        subject=f"{target.team_name} Wk {week_val}",
+    )
+    if extra_gaps:
+        merged_gaps = list(dict.fromkeys([*review.data_gaps, *extra_gaps]))
+        review = review.model_copy(update={"data_gaps": merged_gaps})
+    return review.model_dump(mode="json")
+
+
 def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Any:
     if tool_name not in ALLOWED_TOOLS:
         raise ValueError(f"Unknown tool: {tool_name}")
@@ -1027,5 +1759,14 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
 
     elif tool_name == "draft_class_strategy":
         return _handle_draft_class_strategy(kwargs, ctx)
+
+    elif tool_name == "review_trade":
+        return _handle_review_trade(kwargs, ctx)
+
+    elif tool_name == "review_waiver":
+        return _handle_review_waiver(kwargs, ctx)
+
+    elif tool_name == "review_lineup":
+        return _handle_review_lineup(kwargs, ctx)
 
     raise ValueError(f"Unknown tool: {tool_name}")

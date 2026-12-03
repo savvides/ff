@@ -86,6 +86,7 @@ from ff.analysis import (
     waiver_targets,
 )
 from ff.class_cli import TAG_STYLES, class_app
+from ff.review_cli import review_app
 from ff.contracts import (
     Asset,
     FuturePick,
@@ -120,6 +121,7 @@ app = typer.Typer(add_completion=False, help="Manage a Sleeper dynasty league wi
 config_app = typer.Typer(help="Manage configuration settings.")
 app.add_typer(config_app, name="config")
 app.add_typer(class_app, name="class")
+app.add_typer(review_app, name="review")
 console = Console()
 
 
@@ -463,6 +465,25 @@ class _LazyContext(dict):
             return settings.get("taxi_years")
         elif key == "ir_statuses":
             return ir_eligible_statuses(self._get_league().get("settings") or {})
+        elif key == "league":
+            return self._get_league()
+        elif key == "trending":
+            return _trending_adds(self._sc, 25) if hasattr(self._sc, "trending") else []
+        elif key == "fab_claims":
+            if hasattr(self._sc, "transactions") and hasattr(self._sc, "state"):
+                return _fab_claims(self._cfg, self._sc)
+            return []
+        elif key == "standings":
+            return self["season_sim"] if hasattr(self._sc, "matchups") else []
+        elif key == "value_book_for_market":
+            return lambda sec: _book(
+                self._cfg,
+                include_secondary=(sec != "none"),
+                secondary=sec,
+                sc=self._sc,
+            )
+        elif key == "projections_for_week":
+            return lambda s, w: ProjectionsClient().week(str(s), int(w))
         raise KeyError(key)
 
 
@@ -488,15 +509,17 @@ def _prepare_weekly(ctx: _LazyContext, team: Optional[str]) -> Roster:
     if target is None:
         raise ValueError("Could not find that team in the fresh roster snapshot.")
     candidates = None
-    if ctx.get("weekly_candidates", False):
-        ctx["projections"], candidates = ProjectionsClient().snapshot(str(cfg.season), ctx["week"], fresh=True)
+    proj_client = ProjectionsClient()
+    if ctx.get("weekly_candidates", False) and hasattr(proj_client, "snapshot"):
+        ctx["projections"], candidates = proj_client.snapshot(str(cfg.season), ctx["week"], fresh=True)
     else:
-        ctx["projections"] = ProjectionsClient().week(str(cfg.season), ctx["week"], fresh=True)
+        ctx["projections"] = proj_client.week(str(cfg.season), ctx["week"], fresh=True)
     if not ctx["projections"]:
         raise ValueError(f"No projections available for {cfg.season} week {ctx['week']}.")
     ctx["weekly"], ctx["players_meta"] = load_weekly(
         sc, cfg.league_id, target, str(cfg.season), ctx["week"], ctx._get_league(), ctx["players_meta"], candidate_meta=candidates)
     ctx["weekly_team"] = str(target.roster_id)
+    ctx["weekly_has_candidates"] = bool(ctx.get("weekly_candidates"))
     return target
 
 
