@@ -86,6 +86,7 @@ from ff.analysis import (
     waiver_targets,
 )
 from ff.class_cli import TAG_STYLES, class_app
+from ff.review_cli import review_app
 from ff.contracts import (
     Asset,
     FuturePick,
@@ -120,6 +121,7 @@ app = typer.Typer(add_completion=False, help="Manage a Sleeper dynasty league wi
 config_app = typer.Typer(help="Manage configuration settings.")
 app.add_typer(config_app, name="config")
 app.add_typer(class_app, name="class")
+app.add_typer(review_app, name="review")
 console = Console()
 
 
