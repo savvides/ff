@@ -3,14 +3,28 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from ff.analysis.cleanup import audit_roster, designation, ir_eligible_statuses
 from ff.analysis.compare import resolve_player
 from ff.analysis.depth import depth_chart_multiplier
 from ff.analysis.fab import bid_summary
-from ff.analysis.lineup import optimal_lineup, project_points
-from ff.analysis.news import _NEGATIVE_ROLE_KWS, _POSITIVE_TX_KWS, _flag_keywords
+from ff.analysis.lineup import (
+    BENCH_SLOTS,
+    SLOT_ELIGIBILITY,
+    UNAVAILABLE,
+    game_locked,
+    optimal_lineup,
+    project_points,
+    unavailable,
+)
+from ff.analysis.news import (
+    _NEGATIVE_ROLE_KWS,
+    _POSITIVE_ROLE_KWS,
+    _POSITIVE_TX_KWS,
+    _flag_keywords,
+)
 from ff.analysis.trade import analyze_trade, apply_site_adjustments
 from ff.analysis.window import evaluate_trade_filters
 from ff.contracts import (
@@ -18,6 +32,7 @@ from ff.contracts import (
     DecisionReview,
     FabClaim,
     Lineup,
+    LineupSlot,
     NewsFlag,
     NewsReview,
     OfferVerdict,
@@ -34,7 +49,7 @@ from ff.contracts import (
     TradeEvaluation,
     TradeSide,
 )
-from ff.contracts.models import WeeklyContext
+from ff.contracts.models import WeeklyContext, WeeklyPlayer, WeeklyWaivers
 from ff.sleeper import player_name
 from ff.values import ValueBook, normalize_pick
 
@@ -90,6 +105,7 @@ def compute_posture(findings: Sequence[ReviewFinding]) -> ReviewPosture:
 _UNHEALTHY_ACTIVE_STATUSES: FrozenSet[str] = frozenset(
     {"ir", "injured reserve", "pup", "physically unable to perform", "sus", "suspended", "out"}
 )
+_LINEUP_UNAVAILABLE_STATUSES: FrozenSet[str] = frozenset(UNAVAILABLE) | {"na", "cov", "dnr", "bye"}
 _WATCH_INJURY_STATUSES: FrozenSet[str] = frozenset({"questionable", "doubtful"})
 _HIGH_RISK_FLAG_CODES: FrozenSet[str] = frozenset({"INJURY", "DISCIPLINE", "ROLE_CHANGE"})
 _WAIVER_HIGH_FLAG_CODES: FrozenSet[str] = frozenset({"INJURY", "DISCIPLINE"})
@@ -2145,6 +2161,913 @@ def review_waiver(
     return DecisionReview(
         action="waiver",
         subject=_waiver_subject(add_token, drop_token, bid, add_asset, drop_asset, subject),
+        posture=compute_posture(findings),
+        findings=findings,
+        data_gaps=deduped_gaps,
+    )
+
+
+def _lineup_subject(
+    target_roster: Roster,
+    optimal: Optional[Lineup],
+    subject: Optional[str],
+) -> str:
+    if subject and subject.strip():
+        return subject.strip()
+    team = target_roster.team_name or f"Roster {target_roster.roster_id}"
+    if optimal is not None and optimal.week > 0:
+        return f"{team} Wk {optimal.week}"
+    return team
+
+
+def _lineup_player_name(
+    pid: str,
+    eff_info: Dict[str, Dict[str, Any]],
+    slot_by_pid: Dict[str, LineupSlot],
+    meta: Dict[str, Any],
+) -> str:
+    slot_obj = slot_by_pid.get(pid)
+    if slot_obj is not None and slot_obj.name and slot_obj.name != "(empty)":
+        return slot_obj.name
+    info_name = eff_info.get(pid, {}).get("name")
+    if isinstance(info_name, str) and info_name.strip():
+        return info_name.strip()
+    return player_name(pid, meta)
+
+
+def _lineup_player_pos(
+    pid: str,
+    eff_info: Dict[str, Dict[str, Any]],
+    slot_by_pid: Dict[str, LineupSlot],
+    meta: Dict[str, Any],
+) -> Optional[str]:
+    slot_obj = slot_by_pid.get(pid)
+    if slot_obj is not None and slot_obj.position:
+        return slot_obj.position
+    info_pos = eff_info.get(pid, {}).get("position")
+    if isinstance(info_pos, str) and info_pos.strip():
+        return info_pos.strip()
+    raw_row = meta.get(pid)
+    return raw_row.get("position") if isinstance(raw_row, dict) else None
+
+
+def _effective_availability(
+    pid: str,
+    slot_obj: Optional[LineupSlot],
+    fact: Optional[WeeklyPlayer],
+    meta: Dict[str, Any],
+) -> str:
+    if fact is not None:
+        if fact.game_status == "bye":
+            return "bye"
+        if fact.injury_status:
+            return fact.injury_status
+    if slot_obj is not None and slot_obj.availability:
+        low = slot_obj.availability.strip().lower()
+        if low == "unverified":
+            return "unverified"
+        if low in _LINEUP_UNAVAILABLE_STATUSES or low in _WATCH_INJURY_STATUSES:
+            return slot_obj.availability.strip()
+    raw_row = meta.get(pid)
+    meta_row = raw_row if isinstance(raw_row, dict) else {}
+    meta_desig = designation(meta_row) if meta_row else None
+    if isinstance(meta_desig, str) and meta_desig.strip():
+        return meta_desig.strip()
+    if fact is not None and (fact.source or fact.game_status != "unknown"):
+        return "no injury designation"
+    if slot_obj is not None and slot_obj.availability and slot_obj.availability.strip().lower() != "unverified":
+        return slot_obj.availability.strip()
+    return "unverified"
+
+
+def _unavailable_lineup_reason(
+    pid: str,
+    slot_obj: Optional[LineupSlot],
+    weekly: Optional[WeeklyContext],
+    meta: Dict[str, Any],
+    roster: Roster,
+) -> Optional[str]:
+    if pid in set(roster.reserve):
+        return "on IR/reserve"
+    if pid in set(roster.taxi):
+        return "on taxi squad"
+    fact = weekly.players.get(pid) if weekly is not None else None
+    if fact is not None and fact.game_status == "bye":
+        return "on bye"
+    if fact is not None and unavailable(fact):
+        return f"status {fact.injury_status}"
+    avail = _effective_availability(pid, slot_obj, fact, meta)
+    if avail.strip().lower() in _LINEUP_UNAVAILABLE_STATUSES:
+        return f"status {avail}"
+    return None
+
+
+def _norm_ko(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _slot_kickoff(slot: LineupSlot, weekly: Optional[WeeklyContext]) -> Optional[datetime]:
+    if slot.kickoff is not None:
+        return slot.kickoff
+    if weekly is not None and slot.player_id and slot.player_id in weekly.players:
+        return weekly.players[slot.player_id].kickoff
+    return None
+
+
+def _eligible_bench_slots(
+    starter_slot: LineupSlot,
+    optimal: Lineup,
+    target_roster: Roster,
+    weekly: Optional[WeeklyContext],
+    meta: Dict[str, Any],
+    *,
+    require_fully_healthy: bool = False,
+) -> List[LineupSlot]:
+    eligible_positions = SLOT_ELIGIBILITY.get(starter_slot.slot, set())
+    excluded_pool = set(target_roster.taxi) | set(target_roster.reserve)
+    candidates: List[LineupSlot] = []
+    for b in optimal.bench:
+        if not b.player_id or b.player_id in excluded_pool:
+            continue
+        if b.position not in eligible_positions:
+            continue
+        if b.locked:
+            continue
+        fact = weekly.players.get(b.player_id) if weekly is not None else None
+        if weekly is not None and fact is not None and game_locked(fact, weekly):
+            continue
+        if _unavailable_lineup_reason(b.player_id, b, weekly, meta, target_roster) is not None:
+            continue
+        if require_fully_healthy:
+            avail_low = _effective_availability(b.player_id, b, fact, meta).strip().lower()
+            if avail_low in _WATCH_INJURY_STATUSES:
+                continue
+        candidates.append(b)
+    candidates.sort(key=lambda b: (-b.points, b.name, b.player_id or ""))
+    return candidates
+
+
+def _is_negative_start_flag(fl: NewsFlag) -> bool:
+    if fl.code in ("INJURY", "DISCIPLINE"):
+        return True
+    if fl.code == "ROLE_CHANGE":
+        kws = _flag_keywords(fl)
+        if kws:
+            if kws & _NEGATIVE_ROLE_KWS:
+                return True
+            if kws.issubset(_POSITIVE_ROLE_KWS | {"workhorse", "snap share", "depth chart", "elevated", "lead back"}):
+                return False
+            return True
+        low = f"{fl.headline} {fl.reason}".lower()
+        return not any(p in low for p in _POSITIVE_ROLE_KWS)
+    if fl.code == "TRANSACTION":
+        return bool(_flag_keywords(fl) & {"released", "waived", "cut"})
+    return False
+
+
+def _optimal_unavailable_reason(
+    weekly: Optional[WeeklyContext],
+    effective_unsupported: Sequence[str],
+) -> str:
+    if weekly is not None and weekly.blocked_reason:
+        return f"Optimal lineup unavailable ({weekly.blocked_reason})"
+    if effective_unsupported:
+        return f"Optimal lineup unavailable (unsupported slot(s): {', '.join(effective_unsupported)})"
+    return "Optimal lineup unavailable"
+
+
+def _check_lineup_starter_legality(
+    *,
+    target_roster: Roster,
+    eff_info: Dict[str, Dict[str, Any]],
+    slot_by_pid: Dict[str, LineupSlot],
+    supported_pairs: Sequence[Tuple[str, Optional[str]]],
+    meta: Dict[str, Any],
+    weekly: Optional[WeeklyContext],
+    gaps: List[str],
+) -> ReviewFinding:
+    blocker_evidence: List[str] = []
+    unverified_names: List[str] = []
+    empty_without_replacement: List[str] = []
+
+    if weekly is not None and weekly.blocked_reason:
+        blocker_evidence.append(f"Weekly lineup blocked: {weekly.blocked_reason}")
+
+    current_starter_pids = list(
+        dict.fromkeys(pid for pid in target_roster.starters if pid and pid != "0")
+    )
+    for pid in current_starter_pids:
+        name = _lineup_player_name(pid, eff_info, slot_by_pid, meta)
+        slot_obj = slot_by_pid.get(pid)
+        bad_reason = _unavailable_lineup_reason(pid, slot_obj, weekly, meta, target_roster)
+        if bad_reason is not None:
+            blocker_evidence.append(f"Current starter {name}: {bad_reason}")
+            continue
+        if weekly is not None:
+            fact = weekly.players.get(pid)
+            avail = _effective_availability(pid, slot_obj, fact, meta)
+            if avail.strip().lower() == "unverified":
+                unverified_names.append(name)
+
+    excluded_pool = set(target_roster.taxi) | set(target_roster.reserve)
+    starter_set = set(current_starter_pids)
+    bench_pids = [
+        pid for pid in target_roster.player_ids if pid not in excluded_pool and pid not in starter_set
+    ]
+    for idx, (slot_name, cur_pid) in enumerate(supported_pairs):
+        if cur_pid is not None:
+            continue
+        elig_pos = SLOT_ELIGIBILITY.get(slot_name, set())
+        healthy_bench_names: List[str] = []
+        for b_pid in bench_pids:
+            b_pos = _lineup_player_pos(b_pid, eff_info, slot_by_pid, meta)
+            if b_pos not in elig_pos:
+                continue
+            b_slot = slot_by_pid.get(b_pid)
+            b_fact = weekly.players.get(b_pid) if weekly is not None else None
+            if weekly is not None and b_fact is not None and game_locked(b_fact, weekly):
+                continue
+            if _unavailable_lineup_reason(b_pid, b_slot, weekly, meta, target_roster) is not None:
+                continue
+            healthy_bench_names.append(_lineup_player_name(b_pid, eff_info, slot_by_pid, meta))
+        if healthy_bench_names:
+            blocker_evidence.append(
+                f"Empty {slot_name} slot #{idx + 1} with healthy eligible bench player(s): "
+                f"{', '.join(healthy_bench_names)}"
+            )
+        else:
+            empty_without_replacement.append(f"{slot_name} slot #{idx + 1}")
+
+    proj_only_msg: Optional[str] = None
+    if weekly is None:
+        proj_only_msg = "Projection-only week (weekly context omitted); live injuries, byes, and game locks unverified"
+        gaps.append(proj_only_msg)
+
+    unverified_msg: Optional[str] = None
+    if unverified_names:
+        unverified_msg = f"Unverified starter availability: {', '.join(unverified_names)}"
+        gaps.append(unverified_msg)
+
+    if blocker_evidence:
+        return ReviewFinding(
+            check_id="starter_legality",
+            dimension="Inactive, Bye, Empty, or Unverified Starters",
+            severity="BLOCKER",
+            summary="Starting lineup contains blocked, inactive, bye, or avoidable empty slots.",
+            evidence=blocker_evidence,
+        )
+
+    if proj_only_msg is not None or unverified_msg is not None:
+        ev = [msg for msg in (proj_only_msg, unverified_msg) if msg is not None]
+        return ReviewFinding(
+            check_id="starter_legality",
+            dimension="Inactive, Bye, Empty, or Unverified Starters",
+            severity="UNKNOWN",
+            summary="Starter legality cannot be fully verified without fresh weekly availability.",
+            evidence=ev,
+        )
+
+    if empty_without_replacement:
+        return ReviewFinding(
+            check_id="starter_legality",
+            dimension="Inactive, Bye, Empty, or Unverified Starters",
+            severity="WATCH",
+            summary="Empty supported starting slot(s) remain with no healthy eligible bench replacement.",
+            evidence=[f"Empty slot(s): {', '.join(empty_without_replacement)}"],
+        )
+
+    return ReviewFinding(
+        check_id="starter_legality",
+        dimension="Inactive, Bye, Empty, or Unverified Starters",
+        severity="CLEAR",
+        summary=f"All {len(current_starter_pids)} current starters are verified active with no avoidable empty slots.",
+        evidence=[],
+    )
+
+
+def _check_lineup_points_left_on_bench(
+    *,
+    optimal: Optional[Lineup],
+    eff_info: Dict[str, Dict[str, Any]],
+    slot_by_pid: Dict[str, LineupSlot],
+    supported_pairs: Sequence[Tuple[str, Optional[str]]],
+    unsupported_set: Set[str],
+    meta: Dict[str, Any],
+    weekly: Optional[WeeklyContext],
+    effective_unsupported: Sequence[str],
+    gaps: List[str],
+) -> ReviewFinding:
+    if optimal is None:
+        reason = _optimal_unavailable_reason(weekly, effective_unsupported)
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="points_left_on_bench",
+            dimension="Current vs. Optimal Delta",
+            severity="UNKNOWN",
+            summary="Points left on bench unjudged because optimal lineup is unavailable.",
+            evidence=[reason],
+        )
+
+    opt_supported = [s for s in optimal.slots if s.slot not in unsupported_set]
+    opt_total = round(sum(s.points for s in opt_supported), 2)
+    current_pids = [pid for _, pid in supported_pairs if pid]
+    current_total = round(sum(eff_info.get(pid, {}).get("points", 0.0) for pid in current_pids), 2)
+    gain = round(opt_total - current_total, 2)
+
+    current_id_set = set(current_pids)
+    optimal_id_set = {s.player_id for s in opt_supported if s.player_id}
+    sit = [pid for pid in current_pids if pid not in optimal_id_set]
+    start = [s for s in opt_supported if s.player_id and s.player_id not in current_id_set]
+
+    slot_changes: List[str] = []
+    if current_id_set == optimal_id_set and len(current_pids) == len(optimal_id_set):
+        cur_slot_map = {pid: slot_name for slot_name, pid in supported_pairs if pid}
+        opt_slot_map = {s.player_id: s.slot for s in opt_supported if s.player_id}
+        for pid in current_pids:
+            cur_slot = cur_slot_map.get(pid)
+            opt_slot = opt_slot_map.get(pid)
+            if cur_slot != opt_slot:
+                name = _lineup_player_name(pid, eff_info, slot_by_pid, meta)
+                slot_changes.append(f"Move {name}: {cur_slot} -> {opt_slot}")
+
+    evidence: List[str] = []
+    if start or sit or gain >= 0.1:
+        evidence.append(f"Projected supported total: {current_total:g} -> {opt_total:g} ({gain:+.2f} pts)")
+        for s in start:
+            evidence.append(f"START {s.name} ({s.points:g} pts) in {s.slot}")
+        for pid in sit:
+            name = _lineup_player_name(pid, eff_info, slot_by_pid, meta)
+            pts = eff_info.get(pid, {}).get("points", 0.0)
+            evidence.append(f"SIT {name} ({pts:g} pts)")
+    evidence.extend(slot_changes)
+
+    if gain >= 3.0:
+        return ReviewFinding(
+            check_id="points_left_on_bench",
+            dimension="Current vs. Optimal Delta",
+            severity="RISK",
+            summary=f"Current lineup leaves {gain:.2f} points on the bench (>= 3.0 pts).",
+            evidence=evidence,
+        )
+
+    if gain >= 0.1 or slot_changes:
+        summary = (
+            f"Current lineup leaves {gain:.2f} points on the bench (0.1-2.99 pts)."
+            if gain >= 0.1
+            else "Starters match optimal, but slot assignment wastes flex flexibility."
+        )
+        return ReviewFinding(
+            check_id="points_left_on_bench",
+            dimension="Current vs. Optimal Delta",
+            severity="WATCH",
+            summary=summary,
+            evidence=evidence,
+        )
+
+    return ReviewFinding(
+        check_id="points_left_on_bench",
+        dimension="Current vs. Optimal Delta",
+        severity="CLEAR",
+        summary=f"Current lineup matches optimal projected value ({current_total:g} vs {opt_total:g} pts).",
+        evidence=[],
+    )
+
+
+def _check_lineup_tossup_margins(
+    *,
+    optimal: Optional[Lineup],
+    target_roster: Roster,
+    weekly: Optional[WeeklyContext],
+    meta: Dict[str, Any],
+    news_review: Optional[NewsReview],
+    effective_unsupported: Sequence[str],
+    gaps: List[str],
+) -> ReviewFinding:
+    if optimal is None:
+        reason = _optimal_unavailable_reason(weekly, effective_unsupported)
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="tossup_margins",
+            dimension="Razor-Thin Start/Sit Calls",
+            severity="UNKNOWN",
+            summary="Start/sit tossup margins unjudged because optimal lineup is unavailable.",
+            evidence=[reason],
+        )
+
+    brief_by_id: Dict[str, PlayerNewsBrief] = (
+        {b.player_id: b for b in news_review.briefs} if news_review is not None else {}
+    )
+    risk_evidence: List[str] = []
+    watch_evidence: List[str] = []
+
+    for s in optimal.slots:
+        if not s.player_id or s.locked:
+            continue
+        eligible_bench = _eligible_bench_slots(
+            s, optimal, target_roster, weekly, meta, require_fully_healthy=False
+        )
+        if not eligible_bench:
+            continue
+        best_alt = eligible_bench[0]
+        margin = round(s.points - best_alt.points, 2)
+        if not (0.0 <= margin <= 2.0):
+            continue
+
+        fact = weekly.players.get(s.player_id) if weekly is not None else None
+        avail = _effective_availability(s.player_id, s, fact, meta)
+        is_cond = avail.strip().lower() in _WATCH_INJURY_STATUSES
+        brief = brief_by_id.get(s.player_id)
+        neg_flags = [fl for fl in (brief.flags if brief is not None else ()) if _is_negative_start_flag(fl)]
+
+        healthy_bench = _eligible_bench_slots(
+            s, optimal, target_roster, weekly, meta, require_fully_healthy=True
+        )
+        healthy_alt = next(
+            (b for b in healthy_bench if 0.0 <= round(s.points - b.points, 2) <= 2.0),
+            None,
+        )
+        if (is_cond or neg_flags) and healthy_alt is not None:
+            alt_margin = round(s.points - healthy_alt.points, 2)
+            reasons: List[str] = []
+            if is_cond:
+                reasons.append(avail)
+            for fl in neg_flags:
+                reasons.append(f"{fl.code}: {fl.headline}")
+            risk_evidence.append(
+                f"{s.name} ({s.slot}, {s.points:g} pts; {', '.join(reasons)}) leads healthy "
+                f"{healthy_alt.name} ({healthy_alt.points:g} pts) by only {alt_margin:.2f} pts"
+            )
+        else:
+            watch_evidence.append(
+                f"{s.name} ({s.slot}, {s.points:g} pts) vs {best_alt.name} ({best_alt.points:g} pts): "
+                f"+{margin:.2f} pt margin"
+            )
+
+    if risk_evidence:
+        return ReviewFinding(
+            check_id="tossup_margins",
+            dimension="Razor-Thin Start/Sit Calls",
+            severity="RISK",
+            summary="Thin <= 2.0 pt starter margin involves Questionable/Doubtful tag or negative news over healthy bench.",
+            evidence=risk_evidence + watch_evidence,
+        )
+
+    if watch_evidence:
+        return ReviewFinding(
+            check_id="tossup_margins",
+            dimension="Razor-Thin Start/Sit Calls",
+            severity="WATCH",
+            summary="Optimal lineup includes razor-thin (<= 2.0 pt) start/sit calls.",
+            evidence=watch_evidence,
+        )
+
+    return ReviewFinding(
+        check_id="tossup_margins",
+        dimension="Razor-Thin Start/Sit Calls",
+        severity="CLEAR",
+        summary="Every optimal starter clears its best healthy eligible bench alternative by > 2.0 pts.",
+        evidence=[],
+    )
+
+
+def _check_lineup_kickoff_flex_trap(
+    *,
+    optimal: Optional[Lineup],
+    target_roster: Roster,
+    weekly: Optional[WeeklyContext],
+    meta: Dict[str, Any],
+    effective_unsupported: Sequence[str],
+    gaps: List[str],
+) -> ReviewFinding:
+    if weekly is None:
+        reason = "Weekly context unavailable (projection-only week); kickoff timestamps unverified"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="kickoff_flex_trap",
+            dimension="Flex-Lock Waste & Late-Kickoff Injury Traps",
+            severity="UNKNOWN",
+            summary="Kickoff timing and flex flexibility unjudged in projection-only mode.",
+            evidence=[reason],
+        )
+
+    if optimal is None:
+        reason = _optimal_unavailable_reason(weekly, effective_unsupported)
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="kickoff_flex_trap",
+            dimension="Flex-Lock Waste & Late-Kickoff Injury Traps",
+            severity="UNKNOWN",
+            summary="Kickoff timing and flex flexibility unjudged because optimal lineup is unavailable.",
+            evidence=[reason],
+        )
+
+    risk_evidence: List[str] = []
+    watch_evidence: List[str] = []
+    missing_kickoffs: List[str] = []
+
+    for s in optimal.slots:
+        if not s.player_id or s.locked:
+            continue
+        s_ko = _slot_kickoff(s, weekly)
+        if s_ko is None:
+            missing_kickoffs.append(f"{s.name} ({s.slot}): missing kickoff timestamp")
+
+        fact = weekly.players.get(s.player_id)
+        avail_low = _effective_availability(s.player_id, s, fact, meta).strip().lower()
+        if avail_low not in _WATCH_INJURY_STATUSES:
+            continue
+        if s_ko is None:
+            continue
+
+        healthy_backups = _eligible_bench_slots(
+            s, optimal, target_roster, weekly, meta, require_fully_healthy=True
+        )
+        if not healthy_backups:
+            risk_evidence.append(
+                f"{s.name} ({s.slot}, {avail_low}, kickoff {s_ko.isoformat()}): "
+                "zero healthy eligible bench pivots available"
+            )
+            continue
+
+        backup_kos = [(b, _slot_kickoff(b, weekly)) for b in healthy_backups]
+        later_or_same = [
+            (b, ko) for b, ko in backup_kos if ko is not None and _norm_ko(ko) >= _norm_ko(s_ko)
+        ]
+        missing_b = [b for b, ko in backup_kos if ko is None]
+        if later_or_same:
+            best_b, best_ko = later_or_same[0]
+            watch_evidence.append(
+                f"{s.name} ({s.slot}, {avail_low}) has healthy same/later pivot {best_b.name} "
+                f"({best_b.points:g} pts, kickoff {best_ko.isoformat()}) — monitor inactives"
+            )
+        elif missing_b:
+            missing_kickoffs.append(
+                f"Bench alternative(s) for {s.name} missing kickoff timestamp: "
+                f"{', '.join(b.name for b in missing_b)}"
+            )
+        else:
+            latest_b, latest_ko = max(
+                ((b, ko) for b, ko in backup_kos if ko is not None),
+                key=lambda item: _norm_ko(item[1]),
+            )
+            risk_evidence.append(
+                f"{s.name} ({s.slot}, {avail_low}, kickoff {s_ko.isoformat()}) kicks off strictly later "
+                f"than all {len(healthy_backups)} healthy eligible bench backup(s) "
+                f"(latest: {latest_b.name} at {latest_ko.isoformat()})"
+            )
+
+    for s_flex in optimal.slots:
+        if not s_flex.player_id or s_flex.locked or s_flex.slot not in ("FLEX", "SUPER_FLEX"):
+            continue
+        flex_ko = _slot_kickoff(s_flex, weekly)
+        if flex_ko is None:
+            continue
+        flex_elig = SLOT_ELIGIBILITY.get(s_flex.slot, set())
+        for s_ded in optimal.slots:
+            if not s_ded.player_id or s_ded.locked or s_ded is s_flex:
+                continue
+            ded_elig = SLOT_ELIGIBILITY.get(s_ded.slot, set())
+            if not (ded_elig < flex_elig):
+                continue
+            if s_flex.position not in ded_elig or s_ded.position not in flex_elig:
+                continue
+            ded_ko = _slot_kickoff(s_ded, weekly)
+            if ded_ko is None:
+                continue
+            if _norm_ko(ded_ko) > _norm_ko(flex_ko):
+                watch_evidence.append(
+                    f"Wasted {s_flex.slot} lock: early {s_flex.name} ({flex_ko.isoformat()}) occupies "
+                    f"{s_flex.slot} while later {s_ded.name} ({ded_ko.isoformat()}) sits in {s_ded.slot}"
+                )
+
+    dedup_missing = list(dict.fromkeys(missing_kickoffs))
+    if risk_evidence:
+        gaps.extend(dedup_missing)
+        return ReviewFinding(
+            check_id="kickoff_flex_trap",
+            dimension="Flex-Lock Waste & Late-Kickoff Injury Traps",
+            severity="RISK",
+            summary="Late-kickoff Questionable/Doubtful starter lacks a same/later healthy bench pivot.",
+            evidence=risk_evidence + watch_evidence,
+        )
+
+    if watch_evidence:
+        gaps.extend(dedup_missing)
+        return ReviewFinding(
+            check_id="kickoff_flex_trap",
+            dimension="Flex-Lock Waste & Late-Kickoff Injury Traps",
+            severity="WATCH",
+            summary="Flex kickoff ordering or conditional starter timing requires pre-kickoff monitoring.",
+            evidence=watch_evidence,
+        )
+
+    if dedup_missing:
+        gaps.extend(dedup_missing)
+        return ReviewFinding(
+            check_id="kickoff_flex_trap",
+            dimension="Flex-Lock Waste & Late-Kickoff Injury Traps",
+            severity="UNKNOWN",
+            summary="Kickoff timestamps missing for starter(s) or relevant bench alternatives.",
+            evidence=dedup_missing,
+        )
+
+    return ReviewFinding(
+        check_id="kickoff_flex_trap",
+        dimension="Flex-Lock Waste & Late-Kickoff Injury Traps",
+        severity="CLEAR",
+        summary="No wasted flex locks and no unhedged late-kickoff injury traps.",
+        evidence=[],
+    )
+
+
+def _check_lineup_waiver_upgrade(
+    *,
+    weekly: Optional[WeeklyContext],
+    optimal: Optional[Lineup],
+    weekly_waivers_result: Optional[WeeklyWaivers],
+    effective_unsupported: Sequence[str],
+    gaps: List[str],
+) -> ReviewFinding:
+    if weekly is None:
+        reason = "Weekly context unavailable (projection-only week); weekly waiver scan skipped"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="waiver_upgrade_check",
+            dimension="Immediate Free-Agent Upgrade",
+            severity="UNKNOWN",
+            summary="Immediate free-agent upgrades unjudged in projection-only mode.",
+            evidence=[reason],
+        )
+
+    if optimal is None or weekly_waivers_result is None:
+        reason = (
+            _optimal_unavailable_reason(weekly, effective_unsupported)
+            if optimal is None
+            else "Weekly waiver scan unavailable (weekly_waivers_result omitted)"
+        )
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="waiver_upgrade_check",
+            dimension="Immediate Free-Agent Upgrade",
+            severity="UNKNOWN",
+            summary="Immediate free-agent upgrades unjudged because optimal or waiver scan is unavailable.",
+            evidence=[reason],
+        )
+
+    upgrades = sorted(
+        (t for t in weekly_waivers_result.targets if t.lineup_gain >= 3.0),
+        key=lambda t: (-t.lineup_gain, -t.projected_points, t.name, t.player_id),
+    )
+    if not upgrades:
+        return ReviewFinding(
+            check_id="waiver_upgrade_check",
+            dimension="Immediate Free-Agent Upgrade",
+            severity="CLEAR",
+            summary="No unrostered free agent upgrades the optimal lineup by >= 3.0 pts.",
+            evidence=[],
+        )
+
+    evidence = [
+        f"{t.name} ({t.position}): +{t.lineup_gain:.2f} lineup pts (proj {t.projected_points:g} pts"
+        + (f", displaces {', '.join(t.displaced)}" if t.displaced else "")
+        + ")"
+        for t in upgrades[:3]
+    ]
+    top = upgrades[0]
+    if top.lineup_gain >= 5.0:
+        return ReviewFinding(
+            check_id="waiver_upgrade_check",
+            dimension="Immediate Free-Agent Upgrade",
+            severity="RISK",
+            summary=f"Unrostered {top.name} projects +{top.lineup_gain:.2f} pts (>= 5.0) over optimal lineup.",
+            evidence=evidence,
+        )
+
+    return ReviewFinding(
+        check_id="waiver_upgrade_check",
+        dimension="Immediate Free-Agent Upgrade",
+        severity="WATCH",
+        summary=f"Unrostered {top.name} projects +{top.lineup_gain:.2f} pts (3.0-4.99) over optimal lineup.",
+        evidence=evidence,
+    )
+
+
+def _check_lineup_news_and_window_context(
+    *,
+    optimal: Optional[Lineup],
+    target_roster: Roster,
+    eff_info: Dict[str, Dict[str, Any]],
+    slot_by_pid: Dict[str, LineupSlot],
+    meta: Dict[str, Any],
+    news_review: Optional[NewsReview],
+    my_window: Optional[TeamWindow],
+    effective_unsupported: Sequence[str],
+    gaps: List[str],
+) -> ReviewFinding:
+    starter_pids = (
+        [s.player_id for s in optimal.slots if s.player_id]
+        if optimal is not None
+        else [pid for pid in target_roster.starters if pid and pid != "0"]
+    )
+    degraded_msg = _news_degraded_message(news_review, gaps)
+    brief_by_id: Dict[str, PlayerNewsBrief] = (
+        {b.player_id: b for b in news_review.briefs} if news_review is not None else {}
+    )
+
+    risk_evidence: List[str] = []
+    watch_evidence: List[str] = []
+
+    for pid in starter_pids:
+        name = _lineup_player_name(pid, eff_info, slot_by_pid, meta)
+        brief = brief_by_id.get(pid)
+        flags: Sequence[NewsFlag] = brief.flags if brief is not None else ()
+        for fl in flags:
+            if fl.severity == "high" and fl.code in _HIGH_RISK_FLAG_CODES:
+                if fl.code == "ROLE_CHANGE" and not _is_negative_start_flag(fl):
+                    continue
+                risk_evidence.append(f"Starter {name}: {fl.code} ({fl.severity}) - {fl.headline}")
+            elif fl.severity == "medium":
+                watch_evidence.append(f"Starter {name}: {fl.code} ({fl.severity}) - {fl.headline}")
+
+    if effective_unsupported:
+        watch_evidence.append(
+            f"Unsupported starting slot(s) excluded from optimization: {', '.join(effective_unsupported)}"
+        )
+
+    window_note: Optional[str] = None
+    if my_window is not None:
+        if my_window.diagnosed == "CONTEND":
+            window_note = "Window context (CONTEND): weekly ceiling/floor loss directly impacts contender push"
+        elif my_window.diagnosed == "REBUILD":
+            window_note = "Window context (REBUILD): Max PF / draft-order implications if optimizing points"
+        else:
+            window_note = f"Window context ({my_window.diagnosed}): align start/sit risk with pivot plan"
+
+    if risk_evidence:
+        if window_note:
+            risk_evidence.append(window_note)
+        return ReviewFinding(
+            check_id="news_and_window_context",
+            dimension="Breaking News, Unsupported Slots & Feed Health",
+            severity="RISK",
+            summary="Optimal starter carries a high-severity injury, discipline, or negative role-change alert.",
+            evidence=risk_evidence + watch_evidence,
+        )
+
+    if watch_evidence:
+        if window_note:
+            watch_evidence.append(window_note)
+        summary = (
+            "League includes unsupported starting slots and/or medium starter news alert(s)."
+            if effective_unsupported
+            else "Optimal starter carries a medium-severity news alert."
+        )
+        return ReviewFinding(
+            check_id="news_and_window_context",
+            dimension="Breaking News, Unsupported Slots & Feed Health",
+            severity="WATCH",
+            summary=summary,
+            evidence=watch_evidence,
+        )
+
+    if degraded_msg is not None:
+        return ReviewFinding(
+            check_id="news_and_window_context",
+            dimension="Breaking News, Unsupported Slots & Feed Health",
+            severity="UNKNOWN",
+            summary="News feeds degraded or unavailable; starter breaking news unverified.",
+            evidence=[degraded_msg],
+        )
+
+    win_suffix = f" ({my_window.diagnosed})" if my_window is not None else ""
+    return ReviewFinding(
+        check_id="news_and_window_context",
+        dimension="Breaking News, Unsupported Slots & Feed Health",
+        severity="CLEAR",
+        summary=f"News feeds healthy, no starter alerts across {len(starter_pids)} starter(s), and all slots supported{win_suffix}.",
+        evidence=[],
+    )
+
+
+def review_lineup(
+    *,
+    target_roster: Roster,
+    optimal: Optional[Lineup],
+    current_info: Dict[str, Dict[str, Any]],
+    roster_positions: Sequence[str],
+    players_meta: Optional[Dict[str, Any]],
+    news_review: Optional[NewsReview],
+    weekly: Optional[WeeklyContext] = None,
+    weekly_waivers_result: Optional[WeeklyWaivers] = None,
+    my_window: Optional[TeamWindow] = None,
+    unsupported_slots: Sequence[str] = (),
+    subject: Optional[str] = None,
+) -> DecisionReview:
+    """Run all 6 deterministic red-team checks on a weekly starting lineup."""
+    meta = players_meta or {}
+    pos_list = list(roster_positions)
+    effective_unsupported = list(
+        dict.fromkeys(
+            list(unsupported_slots)
+            + (list(optimal.unsupported_slots) if optimal is not None else [])
+            + [s for s in pos_list if s not in SLOT_ELIGIBILITY and s not in BENCH_SLOTS]
+        )
+    )
+    unsupported_set = set(effective_unsupported)
+
+    eff_info: Dict[str, Dict[str, Any]] = {
+        pid: dict(row) for pid, row in current_info.items()
+    }
+    slot_by_pid: Dict[str, LineupSlot] = {}
+    if optimal is not None:
+        for slot_obj in optimal.slots + optimal.bench:
+            if not slot_obj.player_id:
+                continue
+            slot_by_pid[slot_obj.player_id] = slot_obj
+            entry = eff_info.setdefault(
+                slot_obj.player_id,
+                {
+                    "name": slot_obj.name,
+                    "position": slot_obj.position,
+                    "points": slot_obj.points,
+                },
+            )
+            entry["points"] = slot_obj.points
+            if not entry.get("name") and slot_obj.name and slot_obj.name != "(empty)":
+                entry["name"] = slot_obj.name
+            if not entry.get("position") and slot_obj.position:
+                entry["position"] = slot_obj.position
+
+    all_starting = [s for s in pos_list if s not in BENCH_SLOTS]
+    supported_pairs: List[Tuple[str, Optional[str]]] = []
+    for idx, slot_name in enumerate(all_starting):
+        if slot_name not in unsupported_set and slot_name in SLOT_ELIGIBILITY:
+            raw_pid = target_roster.starters[idx] if idx < len(target_roster.starters) else None
+            pid = raw_pid if raw_pid and raw_pid != "0" else None
+            supported_pairs.append((slot_name, pid))
+
+    gaps: List[str] = []
+    findings = [
+        _check_lineup_starter_legality(
+            target_roster=target_roster,
+            eff_info=eff_info,
+            slot_by_pid=slot_by_pid,
+            supported_pairs=supported_pairs,
+            meta=meta,
+            weekly=weekly,
+            gaps=gaps,
+        ),
+        _check_lineup_points_left_on_bench(
+            optimal=optimal,
+            eff_info=eff_info,
+            slot_by_pid=slot_by_pid,
+            supported_pairs=supported_pairs,
+            unsupported_set=unsupported_set,
+            meta=meta,
+            weekly=weekly,
+            effective_unsupported=effective_unsupported,
+            gaps=gaps,
+        ),
+        _check_lineup_tossup_margins(
+            optimal=optimal,
+            target_roster=target_roster,
+            weekly=weekly,
+            meta=meta,
+            news_review=news_review,
+            effective_unsupported=effective_unsupported,
+            gaps=gaps,
+        ),
+        _check_lineup_kickoff_flex_trap(
+            optimal=optimal,
+            target_roster=target_roster,
+            weekly=weekly,
+            meta=meta,
+            effective_unsupported=effective_unsupported,
+            gaps=gaps,
+        ),
+        _check_lineup_waiver_upgrade(
+            weekly=weekly,
+            optimal=optimal,
+            weekly_waivers_result=weekly_waivers_result,
+            effective_unsupported=effective_unsupported,
+            gaps=gaps,
+        ),
+        _check_lineup_news_and_window_context(
+            optimal=optimal,
+            target_roster=target_roster,
+            eff_info=eff_info,
+            slot_by_pid=slot_by_pid,
+            meta=meta,
+            news_review=news_review,
+            my_window=my_window,
+            effective_unsupported=effective_unsupported,
+            gaps=gaps,
+        ),
+    ]
+    deduped_gaps = list(dict.fromkeys(g for g in gaps if g))
+    return DecisionReview(
+        action="lineup",
+        subject=_lineup_subject(target_roster, optimal, subject),
         posture=compute_posture(findings),
         findings=findings,
         data_gaps=deduped_gaps,

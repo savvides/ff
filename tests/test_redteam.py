@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
+from ff.analysis.lineup import optimal_lineup, projected_points
 from ff.analysis.redteam import (
     EXPECTED_CHECK_IDS,
     LINEUP_CHECK_IDS,
     TRADE_CHECK_IDS,
     WAIVER_CHECK_IDS,
     compute_posture,
+    review_lineup,
     review_trade,
     review_waiver,
 )
@@ -21,6 +23,8 @@ from ff.contracts import (
     FabClaim,
     FeedStatus,
     Format,
+    Lineup,
+    LineupSlot,
     NewsFlag,
     NewsItem,
     NewsReview,
@@ -33,6 +37,7 @@ from ff.contracts import (
     StandingProjection,
     TeamWindow,
 )
+from ff.contracts.models import WeeklyContext, WeeklyPlayer, WeeklyWaivers, WeeklyWaiverTarget
 from ff.qa import run_qa
 from ff.values import ValueBook
 
@@ -2336,6 +2341,885 @@ def test_review_waiver_news_and_determinism() -> None:
         roster_positions=slots_8,
         my_window=_win(),
         news_review=_clean_news(["354", "109"]),
+    )
+    assert rev_a.model_dump_json() == rev_b.model_dump_json()
+
+
+_LINEUP_SCORING: Dict[str, float] = {
+    "pass_yd": 0.04,
+    "pass_td": 4.0,
+    "rush_yd": 0.1,
+    "rush_td": 6.0,
+    "rec": 1.0,
+    "rec_yd": 0.1,
+    "rec_td": 6.0,
+}
+
+
+def _lineup_meta() -> Dict[str, Dict[str, Any]]:
+    return {
+        "qb1": {"full_name": "Starter QB", "position": "QB", "status": "Active"},
+        "rb1": {"full_name": "Starter RB", "position": "RB", "status": "Active"},
+        "wr1": {"full_name": "Starter WR1", "position": "WR", "status": "Active"},
+        "wr2": {"full_name": "Starter WR2", "position": "WR", "status": "Active"},
+        "te1": {"full_name": "Starter TE", "position": "TE", "status": "Active"},
+        "bn_wr": {"full_name": "Bench WR", "position": "WR", "status": "Active"},
+        "bn_rb": {"full_name": "Bench RB", "position": "RB", "status": "Active"},
+        "bn_qb": {"full_name": "Bench QB", "position": "QB", "status": "Active"},
+    }
+
+
+def _lineup_weekly(
+    pids: Sequence[str],
+    *,
+    overrides: Optional[Dict[str, WeeklyPlayer]] = None,
+    blocked_reason: Optional[str] = None,
+) -> WeeklyContext:
+    players: Dict[str, WeeklyPlayer] = {
+        pid: WeeklyPlayer(
+            kickoff=_AS_OF + timedelta(hours=2),
+            game_status="scheduled",
+            source="https://api.sleeper.com/players/nfl/" + pid,
+        )
+        for pid in pids
+    }
+    if overrides:
+        players.update(overrides)
+    return WeeklyContext(as_of=_AS_OF, players=players, blocked_reason=blocked_reason)
+
+
+def _run_lineup_review(
+    *,
+    target_roster: Roster,
+    roster_positions: Sequence[str],
+    players_meta: Dict[str, Any],
+    projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    weekly: Optional[WeeklyContext] = None,
+    optimal: Optional[Lineup] = None,
+    auto_optimal: bool = True,
+    current_info: Optional[Dict[str, Dict[str, Any]]] = None,
+    news_review: Optional[NewsReview] = None,
+    weekly_waivers_result: Optional[WeeklyWaivers] = None,
+    my_window: Optional[TeamWindow] = None,
+    unsupported_slots: Sequence[str] = (),
+    subject: Optional[str] = None,
+) -> DecisionReview:
+    proj = projections or {}
+    info = current_info if current_info is not None else projected_points(
+        target_roster, proj, _LINEUP_SCORING, players_meta
+    )
+    opt = optimal
+    if opt is None and auto_optimal:
+        try:
+            opt = optimal_lineup(
+                target_roster,
+                proj,
+                _LINEUP_SCORING,
+                list(roster_positions),
+                players_meta,
+                season="2026",
+                week=7,
+                weekly=weekly,
+                contingencies=False,
+            )
+            for s in opt.slots + opt.bench:
+                if s.player_id in info:
+                    info[s.player_id]["points"] = s.points
+        except ValueError:
+            opt = None
+
+    waivers_res = weekly_waivers_result
+    if waivers_res is None and weekly is not None and opt is not None:
+        waivers_res = WeeklyWaivers(
+            baseline=opt,
+            targets=[],
+            candidates_evaluated=0,
+        )
+
+    starter_pids = [s.player_id for s in opt.slots if s.player_id] if opt is not None else [
+        p for p in target_roster.starters if p and p != "0"
+    ]
+    news = news_review if news_review is not None else _clean_news(starter_pids)
+    rev = review_lineup(
+        target_roster=target_roster,
+        optimal=opt,
+        current_info=info,
+        roster_positions=roster_positions,
+        players_meta=players_meta,
+        news_review=news,
+        weekly=weekly,
+        weekly_waivers_result=waivers_res,
+        my_window=my_window,
+        unsupported_slots=unsupported_slots,
+        subject=subject,
+    )
+    assert rev.action == "lineup"
+    assert [f.check_id for f in rev.findings] == list(LINEUP_CHECK_IDS)
+    assert run_qa("review", review=rev).passed
+    return rev
+
+
+def test_analysis_package_reexports_redteam_entrypoints() -> None:
+    import ff.analysis as analysis_pkg
+
+    assert analysis_pkg.compute_posture is compute_posture
+    assert analysis_pkg.review_trade is review_trade
+    assert analysis_pkg.review_waiver is review_waiver
+    assert analysis_pkg.review_lineup is review_lineup
+
+
+def test_review_lineup_starter_legality() -> None:
+    meta = _lineup_meta()
+    slots = ["QB", "RB", "WR", "FLEX", "BN", "BN"]
+    proj = {
+        "qb1": {"pass_yd": 250.0, "pass_td": 2.0},  # 18.0
+        "rb1": {"rush_yd": 120.0},  # 12.0
+        "wr1": {"rec": 6.0, "rec_yd": 90.0},  # 15.0
+        "wr2": {"rec": 5.0, "rec_yd": 70.0},  # 12.0
+        "bn_wr": {"rec": 3.0, "rec_yd": 30.0},  # 6.0
+        "bn_rb": {"rush_yd": 40.0},  # 4.0
+    }
+    base_roster = Roster(
+        roster_id=1,
+        team_name="Alpha Squad",
+        player_ids=["qb1", "rb1", "wr1", "wr2", "bn_wr", "bn_rb"],
+        starters=["qb1", "rb1", "wr1", "wr2"],
+    )
+
+    # 1) weekly.blocked_reason -> starter_legality == BLOCKER and optimal-dependent checks UNKNOWN
+    blocked_weekly = _lineup_weekly(
+        base_roster.player_ids,
+        blocked_reason="Best-ball leagues do not use manual start/sit",
+    )
+    rev_blocked = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=blocked_weekly,
+    )
+    assert _finding(rev_blocked, "starter_legality").severity == "BLOCKER"
+    assert rev_blocked.posture == "BLOCKED"
+    for dep_id in ("points_left_on_bench", "tossup_margins", "kickoff_flex_trap", "waiver_upgrade_check"):
+        assert _finding(rev_blocked, dep_id).severity == "UNKNOWN"
+    assert rev_blocked.data_gaps
+
+    # 2) Starter on Out / IR / bye -> BLOCKER
+    for label, override in (
+        ("Out", WeeklyPlayer(kickoff=_AS_OF + timedelta(hours=2), game_status="scheduled", injury_status="Out")),
+        ("IR", WeeklyPlayer(kickoff=_AS_OF + timedelta(hours=2), game_status="scheduled", injury_status="IR")),
+        ("bye", WeeklyPlayer(game_status="bye")),
+    ):
+        wk = _lineup_weekly(base_roster.player_ids, overrides={"wr2": override})
+        rev_bad = _run_lineup_review(
+            target_roster=base_roster,
+            roster_positions=slots,
+            players_meta=meta,
+            projections=proj,
+            weekly=wk,
+        )
+        leg = _finding(rev_bad, "starter_legality")
+        assert leg.severity == "BLOCKER", f"Expected BLOCKER for starter status {label}"
+        assert rev_bad.posture == "BLOCKED"
+
+    # 3) Empty supported slot with healthy eligible bench player -> BLOCKER
+    empty_roster = base_roster.model_copy(update={"starters": ["qb1", "rb1", "wr1", "0"]})
+    rev_empty = _run_lineup_review(
+        target_roster=empty_roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=_lineup_weekly(empty_roster.player_ids),
+    )
+    assert _finding(rev_empty, "starter_legality").severity == "BLOCKER"
+    assert rev_empty.posture == "BLOCKED"
+
+    # 4) weekly=None (projection-only) -> UNKNOWN + data_gaps
+    rev_proj_only = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=None,
+    )
+    assert _finding(rev_proj_only, "starter_legality").severity == "UNKNOWN"
+    assert _finding(rev_proj_only, "kickoff_flex_trap").severity == "UNKNOWN"
+    assert _finding(rev_proj_only, "waiver_upgrade_check").severity == "UNKNOWN"
+    assert rev_proj_only.data_gaps
+
+    # 5) availability == "unverified" on a starter -> UNKNOWN + data_gaps
+    wk_unver = _lineup_weekly(base_roster.player_ids, overrides={"wr2": WeeklyPlayer(game_status="unknown")})
+    rev_unver = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk_unver,
+    )
+    assert _finding(rev_unver, "starter_legality").severity == "UNKNOWN"
+    assert rev_unver.data_gaps
+
+    # 6) Verified healthy starters matching optimal -> CLEAR (posture GO)
+    rev_clear = _run_lineup_review(
+        target_roster=base_roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=_lineup_weekly(base_roster.player_ids),
+    )
+    assert _finding(rev_clear, "starter_legality").severity == "CLEAR"
+    assert rev_clear.posture == "GO"
+
+
+def test_review_lineup_points_left_on_bench() -> None:
+    meta = _lineup_meta()
+    slots = ["QB", "RB", "WR", "FLEX", "BN"]
+    pids = ["qb1", "rb1", "wr1", "wr2", "bn_wr"]
+    roster = Roster(
+        roster_id=1,
+        team_name="Optimizer",
+        player_ids=pids,
+        starters=["qb1", "rb1", "wr1", "wr2"],
+    )
+
+    # 1) >= 3.0 pts optimal gain -> RISK (lists START / SIT)
+    proj_risk = {
+        "qb1": {"pass_yd": 250.0},  # 10.0
+        "rb1": {"rush_yd": 100.0},  # 10.0
+        "wr1": {"rec": 5.0, "rec_yd": 80.0},  # 13.0
+        "wr2": {"rec": 2.0, "rec_yd": 20.0},  # 4.0 (currently started)
+        "bn_wr": {"rec": 4.0, "rec_yd": 40.0},  # 8.0 (+4.0 gain on bench)
+    }
+    rev_risk = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_risk,
+        weekly=_lineup_weekly(pids),
+    )
+    plb_risk = _finding(rev_risk, "points_left_on_bench")
+    assert plb_risk.severity == "RISK"
+    joined_risk = " ".join(plb_risk.evidence)
+    assert "START" in joined_risk and "SIT" in joined_risk
+
+    # 2) 0.1 - 2.99 pts optimal gain -> WATCH
+    proj_watch = {
+        "qb1": {"pass_yd": 250.0},  # 10.0
+        "rb1": {"rush_yd": 100.0},  # 10.0
+        "wr1": {"rec": 5.0, "rec_yd": 80.0},  # 13.0
+        "wr2": {"rec": 2.0, "rec_yd": 25.0},  # 4.5
+        "bn_wr": {"rec": 3.0, "rec_yd": 30.0},  # 6.0 (+1.5 gain)
+    }
+    rev_watch = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_watch,
+        weekly=_lineup_weekly(pids),
+    )
+    assert _finding(rev_watch, "points_left_on_bench").severity == "WATCH"
+
+    # 3) Slot-order-only flex swap (same starters, wr2 5h in WR and wr1 1h in FLEX) -> WATCH
+    proj_even = {
+        "qb1": {"pass_yd": 250.0},  # 10.0
+        "rb1": {"rush_yd": 100.0},  # 10.0
+        "wr1": {"rec": 5.0, "rec_yd": 80.0},  # 13.0
+        "wr2": {"rec": 4.0, "rec_yd": 60.0},  # 10.0
+        "bn_wr": {"rec": 1.0, "rec_yd": 10.0},  # 2.0
+    }
+    swap_roster = roster.model_copy(update={"starters": ["qb1", "rb1", "wr2", "wr1"]})
+    wk_swap = _lineup_weekly(
+        pids,
+        overrides={
+            "wr1": WeeklyPlayer(kickoff=_AS_OF + timedelta(hours=1), game_status="scheduled", source="s"),
+            "wr2": WeeklyPlayer(kickoff=_AS_OF + timedelta(hours=5), game_status="scheduled", source="s"),
+        },
+    )
+    rev_slot_swap = _run_lineup_review(
+        target_roster=swap_roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_even,
+        weekly=wk_swap,
+    )
+    assert _finding(rev_slot_swap, "points_left_on_bench").severity == "WATCH"
+
+    # 4) < 0.1 pts and matching slots -> CLEAR
+    proj_tiny = {
+        "qb1": {"pass_yd": 250.0},
+        "rb1": {"rush_yd": 100.0},
+        "wr1": {"rec": 5.0, "rec_yd": 80.0},
+        "wr2": {"rec": 4.0, "rec_yd": 60.0},
+        "bn_wr": {"rec": 3.0, "rec_yd": 20.0},  # 5.0 -> current matches optimal
+    }
+    wk_matched = _lineup_weekly(pids)
+    rev_clear = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_tiny,
+        weekly=wk_matched,
+    )
+    assert _finding(rev_clear, "points_left_on_bench").severity == "CLEAR"
+
+    # Also test exact < 0.1 delta when mocked Lineup differs by 0.05 pts on same slots -> CLEAR
+    opt_tiny = optimal_lineup(
+        roster, proj_tiny, _LINEUP_SCORING, slots, meta, season="2026", week=7, weekly=wk_matched, contingencies=False
+    )
+    opt_tiny.slots[-1].points = round(opt_tiny.slots[-1].points + 0.05, 2)
+    rev_tiny_delta = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_tiny,
+        weekly=wk_matched,
+        optimal=opt_tiny,
+        current_info=projected_points(roster, proj_tiny, _LINEUP_SCORING, meta),
+    )
+    assert _finding(rev_tiny_delta, "points_left_on_bench").severity == "CLEAR"
+
+    # 5) Unsupported slot in roster_positions is excluded from current vs optimal comparison
+    slots_unsup = ["QB", "RB", "WR", "FLEX", "WRRB_FLEX", "BN"]
+    roster_unsup = Roster(
+        roster_id=1,
+        team_name="Unsup",
+        player_ids=["qb1", "rb1", "wr1", "wr2", "bn_rb", "bn_wr"],
+        starters=["qb1", "rb1", "wr1", "wr2", "bn_rb"],
+    )
+    info_unsup = projected_points(roster_unsup, proj_even | {"bn_rb": {"rush_yd": 90.0}}, _LINEUP_SCORING, meta)
+    opt_supported_only = optimal_lineup(
+        Roster(
+            roster_id=1,
+            team_name="Unsup",
+            player_ids=["qb1", "rb1", "wr1", "wr2", "bn_wr"],
+            starters=["qb1", "rb1", "wr1", "wr2"],
+        ),
+        proj_even,
+        _LINEUP_SCORING,
+        ["QB", "RB", "WR", "FLEX", "BN"],
+        meta,
+        season="2026",
+        week=7,
+        weekly=wk_matched,
+        contingencies=False,
+    )
+    rev_unsup = _run_lineup_review(
+        target_roster=roster_unsup,
+        roster_positions=slots_unsup,
+        players_meta=meta,
+        current_info=info_unsup,
+        optimal=opt_supported_only,
+        weekly=_lineup_weekly(roster_unsup.player_ids),
+        unsupported_slots=["WRRB_FLEX"],
+    )
+    assert _finding(rev_unsup, "points_left_on_bench").severity == "CLEAR"
+
+
+def test_review_lineup_tossup_margins() -> None:
+    meta = _lineup_meta()
+    slots = ["QB", "RB", "WR", "FLEX", "BN", "BN"]
+    pids = ["qb1", "rb1", "wr1", "wr2", "bn_wr", "bn_rb"]
+    roster = Roster(
+        roster_id=1,
+        team_name="Tossup Team",
+        player_ids=pids,
+        starters=["qb1", "rb1", "wr1", "wr2"],
+    )
+
+    # 1) Healthy starter beating healthy eligible bench player by <= 2.0 pts -> WATCH
+    proj_close = {
+        "qb1": {"pass_yd": 300.0},  # 12.0
+        "rb1": {"rush_yd": 120.0},  # 12.0
+        "wr1": {"rec": 6.0, "rec_yd": 100.0},  # 16.0
+        "wr2": {"rec": 4.0, "rec_yd": 60.0},  # 10.0
+        "bn_wr": {"rec": 3.0, "rec_yd": 55.0},  # 8.5 (margin 1.5 <= 2.0)
+        "bn_rb": {"rush_yd": 20.0},  # 2.0
+    }
+    rev_watch = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_close,
+        weekly=_lineup_weekly(pids),
+    )
+    tm_watch = _finding(rev_watch, "tossup_margins")
+    assert tm_watch.severity == "WATCH"
+    assert any("Starter WR2" in ev and "Bench WR" in ev for ev in tm_watch.evidence)
+
+    # 2) Questionable starter with <= 2.0 margin over healthy bench -> RISK
+    wk_q = _lineup_weekly(
+        pids,
+        overrides={
+            "wr2": WeeklyPlayer(
+                kickoff=_AS_OF + timedelta(hours=2),
+                game_status="scheduled",
+                injury_status="Questionable",
+                source="s",
+            )
+        },
+    )
+    rev_q_risk = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_close,
+        weekly=wk_q,
+    )
+    assert _finding(rev_q_risk, "tossup_margins").severity == "RISK"
+
+    # 3) Negative-news starter with <= 2.0 margin over healthy bench -> RISK
+    neg_flag = NewsFlag(
+        code="ROLE_CHANGE",
+        severity="high",
+        label="Role Change",
+        reason="Matched keyword(s): demoted",
+        headline="Starter WR2 demoted in three-WR sets",
+        published_date="2026-10-15",
+        keywords=["demoted"],
+    )
+    news_neg = NewsReview(
+        decision="start",
+        as_of=_AS_OF,
+        briefs=[
+            PlayerNewsBrief(
+                player_id="wr2",
+                player_name="Starter WR2",
+                flags=[neg_flag],
+                feeds=[FeedStatus(provider="sleeper", ok=True, item_count=1)],
+            )
+        ],
+    )
+    rev_news_risk = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_close,
+        weekly=_lineup_weekly(pids),
+        news_review=news_neg,
+    )
+    assert _finding(rev_news_risk, "tossup_margins").severity == "RISK"
+
+    # 4) > 2.0 margin (or bench alt is Out/bye and filtered out) -> CLEAR
+    proj_wide = dict(proj_close)
+    proj_wide["bn_wr"] = {"rec": 2.0, "rec_yd": 40.0}  # 6.0 (margin 4.0 > 2.0)
+    rev_clear = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_wide,
+        weekly=_lineup_weekly(pids),
+    )
+    assert _finding(rev_clear, "tossup_margins").severity == "CLEAR"
+
+    wk_bench_out = _lineup_weekly(
+        pids,
+        overrides={
+            "bn_wr": WeeklyPlayer(
+                kickoff=_AS_OF + timedelta(hours=2),
+                game_status="scheduled",
+                injury_status="Out",
+                source="s",
+            )
+        },
+    )
+    rev_filtered_out = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj_close,
+        weekly=wk_bench_out,
+    )
+    assert _finding(rev_filtered_out, "tossup_margins").severity == "CLEAR"
+
+
+def test_review_lineup_kickoff_flex_trap() -> None:
+    meta = _lineup_meta()
+    slots = ["QB", "RB", "WR", "FLEX", "BN"]
+    pids = ["qb1", "rb1", "wr1", "wr2", "bn_wr"]
+    roster = Roster(
+        roster_id=1,
+        team_name="Clock Watchers",
+        player_ids=pids,
+        starters=["qb1", "rb1", "wr1", "wr2"],
+    )
+    proj = {
+        "qb1": {"pass_yd": 250.0},  # 10.0
+        "rb1": {"rush_yd": 120.0},  # 12.0
+        "wr1": {"rec": 6.0, "rec_yd": 100.0},  # 16.0
+        "wr2": {"rec": 5.0, "rec_yd": 80.0},  # 13.0
+        "bn_wr": {"rec": 2.0, "rec_yd": 20.0},  # 4.0
+    }
+    early = _AS_OF + timedelta(hours=1)
+    late = _AS_OF + timedelta(hours=5)
+
+    # 1) Questionable/Doubtful starter kicking off strictly later than all healthy eligible bench backups -> RISK
+    for status in ("Questionable", "Doubtful"):
+        wk_trap = _lineup_weekly(
+            pids,
+            overrides={
+                "qb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+                "rb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+                "wr1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+                "wr2": WeeklyPlayer(kickoff=late, game_status="scheduled", injury_status=status, source="s"),
+                "bn_wr": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            },
+        )
+        rev_trap = _run_lineup_review(
+            target_roster=roster,
+            roster_positions=slots,
+            players_meta=meta,
+            projections=proj,
+            weekly=wk_trap,
+        )
+        assert _finding(rev_trap, "kickoff_flex_trap").severity == "RISK", f"Expected RISK for {status}"
+
+    # 2) Questionable starter with same/later healthy backup -> WATCH
+    wk_hedged = _lineup_weekly(
+        pids,
+        overrides={
+            "qb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "rb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "wr1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "wr2": WeeklyPlayer(kickoff=early, game_status="scheduled", injury_status="Questionable", source="s"),
+            "bn_wr": WeeklyPlayer(kickoff=late, game_status="scheduled", source="s"),
+        },
+    )
+    rev_hedged = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk_hedged,
+    )
+    assert _finding(rev_hedged, "kickoff_flex_trap").severity == "WATCH"
+
+    # 3) Early-kickoff starter in FLEX with strictly later flex-eligible starter in dedicated WR slot -> WATCH
+    wk_flex_waste = _lineup_weekly(
+        pids,
+        overrides={
+            "qb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "rb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "wr1": WeeklyPlayer(kickoff=late, game_status="scheduled", source="s"),
+            "wr2": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "bn_wr": WeeklyPlayer(kickoff=late, game_status="scheduled", source="s"),
+        },
+    )
+    mock_wasted_opt = Lineup(
+        slots=[
+            LineupSlot(slot="QB", player_id="qb1", name="Starter QB", position="QB", points=10.0, availability="no injury designation", kickoff=early),
+            LineupSlot(slot="RB", player_id="rb1", name="Starter RB", position="RB", points=12.0, availability="no injury designation", kickoff=early),
+            LineupSlot(slot="WR", player_id="wr1", name="Starter WR1", position="WR", points=16.0, availability="no injury designation", kickoff=late),
+            LineupSlot(slot="FLEX", player_id="wr2", name="Starter WR2", position="WR", points=13.0, availability="no injury designation", kickoff=early),
+        ],
+        bench=[
+            LineupSlot(slot="BN", player_id="bn_wr", name="Bench WR", position="WR", points=4.0, availability="no injury designation", kickoff=late),
+        ],
+        season="2026",
+        week=7,
+    )
+    rev_waste = _run_lineup_review(
+        target_roster=roster.model_copy(update={"starters": ["qb1", "rb1", "wr1", "wr2"]}),
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk_flex_waste,
+        optimal=mock_wasted_opt,
+        current_info=projected_points(roster, proj, _LINEUP_SCORING, meta),
+    )
+    assert _finding(rev_waste, "kickoff_flex_trap").severity == "WATCH"
+
+    # Also test SUPER_FLEX wasted flex lock (early QB in SUPER_FLEX, late QB in QB) -> WATCH
+    sf_slots = ["QB", "RB", "WR", "SUPER_FLEX", "BN"]
+    sf_pids = ["qb1", "rb1", "wr1", "bn_qb", "bn_wr"]
+    sf_roster = Roster(
+        roster_id=1,
+        team_name="SF Watchers",
+        player_ids=sf_pids,
+        starters=["bn_qb", "rb1", "wr1", "qb1"],
+    )
+    wk_sf_waste = _lineup_weekly(
+        sf_pids,
+        overrides={
+            "qb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "bn_qb": WeeklyPlayer(kickoff=late, game_status="scheduled", source="s"),
+            "rb1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "wr1": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+            "bn_wr": WeeklyPlayer(kickoff=early, game_status="scheduled", source="s"),
+        },
+    )
+    mock_sf_opt = Lineup(
+        slots=[
+            LineupSlot(slot="QB", player_id="bn_qb", name="Bench QB", position="QB", points=14.0, availability="no injury designation", kickoff=late),
+            LineupSlot(slot="RB", player_id="rb1", name="Starter RB", position="RB", points=12.0, availability="no injury designation", kickoff=early),
+            LineupSlot(slot="WR", player_id="wr1", name="Starter WR1", position="WR", points=16.0, availability="no injury designation", kickoff=early),
+            LineupSlot(slot="SUPER_FLEX", player_id="qb1", name="Starter QB", position="QB", points=10.0, availability="no injury designation", kickoff=early),
+        ],
+        bench=[
+            LineupSlot(slot="BN", player_id="bn_wr", name="Bench WR", position="WR", points=4.0, availability="no injury designation", kickoff=early),
+        ],
+        season="2026",
+        week=7,
+    )
+    rev_sf_waste = _run_lineup_review(
+        target_roster=sf_roster,
+        roster_positions=sf_slots,
+        players_meta=meta,
+        current_info={
+            "qb1": {"name": "Starter QB", "position": "QB", "points": 10.0},
+            "bn_qb": {"name": "Bench QB", "position": "QB", "points": 14.0},
+            "rb1": {"name": "Starter RB", "position": "RB", "points": 12.0},
+            "wr1": {"name": "Starter WR1", "position": "WR", "points": 16.0},
+            "bn_wr": {"name": "Bench WR", "position": "WR", "points": 4.0},
+        },
+        weekly=wk_sf_waste,
+        optimal=mock_sf_opt,
+    )
+    assert _finding(rev_sf_waste, "kickoff_flex_trap").severity == "WATCH"
+
+    # 4) Missing / None kickoffs -> UNKNOWN + data_gaps without TypeError
+    wk_none_ko = _lineup_weekly(
+        pids,
+        overrides={
+            "wr2": WeeklyPlayer(kickoff=None, game_status="scheduled", source="s"),
+            "bn_wr": WeeklyPlayer(kickoff=None, game_status="scheduled", source="s"),
+        },
+    )
+    mock_none_ko = mock_wasted_opt.model_copy(
+        update={
+            "slots": [
+                s.model_copy(update={"kickoff": None}) if s.player_id == "wr2" else s
+                for s in mock_wasted_opt.slots
+            ],
+            "bench": [
+                b.model_copy(update={"kickoff": None}) for b in mock_wasted_opt.bench
+            ],
+        }
+    )
+    rev_none_ko = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk_none_ko,
+        optimal=mock_none_ko,
+        current_info=projected_points(roster, proj, _LINEUP_SCORING, meta),
+    )
+    assert _finding(rev_none_ko, "kickoff_flex_trap").severity == "UNKNOWN"
+    assert rev_none_ko.data_gaps
+
+
+def test_review_lineup_waiver_upgrade_and_news() -> None:
+    meta = _lineup_meta()
+    slots = ["QB", "RB", "WR", "FLEX", "BN"]
+    pids = ["qb1", "rb1", "wr1", "wr2", "bn_wr"]
+    roster = Roster(
+        roster_id=1,
+        team_name="Sunday Ready",
+        player_ids=pids,
+        starters=["qb1", "rb1", "wr1", "wr2"],
+    )
+    proj = {
+        "qb1": {"pass_yd": 250.0},  # 10.0
+        "rb1": {"rush_yd": 120.0},  # 12.0
+        "wr1": {"rec": 6.0, "rec_yd": 100.0},  # 16.0
+        "wr2": {"rec": 5.0, "rec_yd": 70.0},  # 12.0
+        "bn_wr": {"rec": 2.0, "rec_yd": 20.0},  # 4.0
+    }
+    wk = _lineup_weekly(pids)
+    opt = optimal_lineup(
+        roster, proj, _LINEUP_SCORING, slots, meta, season="2026", week=7, weekly=wk, contingencies=False
+    )
+
+    def _waiver_res(gain: float) -> WeeklyWaivers:
+        return WeeklyWaivers(
+            baseline=opt,
+            targets=[
+                WeeklyWaiverTarget(
+                    player_id="fa_wr",
+                    name="Free Agent WR",
+                    position="WR",
+                    projected_points=12.0 + gain,
+                    lineup_gain=gain,
+                    displaced=["Starter WR2"],
+                    availability="no injury designation",
+                    kickoff=_AS_OF + timedelta(hours=2),
+                )
+            ],
+            candidates_evaluated=1,
+        )
+
+    # 1) waiver lineup_gain >= 5.0 -> RISK; 3.0-4.99 -> WATCH; < 3.0 -> CLEAR; weekly=None -> UNKNOWN
+    rev_w_risk = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        weekly_waivers_result=_waiver_res(5.5),
+    )
+    assert _finding(rev_w_risk, "waiver_upgrade_check").severity == "RISK"
+
+    rev_w_watch = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        weekly_waivers_result=_waiver_res(3.5),
+    )
+    assert _finding(rev_w_watch, "waiver_upgrade_check").severity == "WATCH"
+
+    rev_w_clear = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        weekly_waivers_result=_waiver_res(1.2),
+    )
+    assert _finding(rev_w_clear, "waiver_upgrade_check").severity == "CLEAR"
+
+    rev_w_none = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=None,
+        weekly_waivers_result=None,
+    )
+    assert _finding(rev_w_none, "waiver_upgrade_check").severity == "UNKNOWN"
+    assert rev_w_none.data_gaps
+
+    # 2) News & unsupported_slots checks
+    healthy_feeds = [
+        FeedStatus(provider="sleeper", ok=True, item_count=1),
+        FeedStatus(provider="espn", ok=True, item_count=1),
+    ]
+    degraded_feeds = [
+        FeedStatus(provider="sleeper", ok=True, item_count=1),
+        FeedStatus(provider="espn", ok=False, error="timeout"),
+    ]
+    high_flag = NewsFlag(
+        code="INJURY",
+        severity="high",
+        label="Injury (High)",
+        reason="Matched keyword(s): dnp",
+        headline="Starter WR2 did not practice Friday",
+        published_date="2026-10-15",
+        keywords=["dnp"],
+    )
+    med_flag = NewsFlag(
+        code="INJURY",
+        severity="medium",
+        label="Injury (Monitor)",
+        reason="Matched keyword(s): limited",
+        headline="Starter WR2 limited in practice",
+        published_date="2026-10-15",
+        keywords=["limited"],
+    )
+
+    rev_news_risk = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        my_window=_win(1, diagnosed="CONTEND", effective_target="contend"),
+        news_review=NewsReview(
+            decision="start",
+            as_of=_AS_OF,
+            briefs=[PlayerNewsBrief(player_id="wr2", player_name="Starter WR2", flags=[high_flag], feeds=healthy_feeds)],
+        ),
+    )
+    assert _finding(rev_news_risk, "news_and_window_context").severity == "RISK"
+
+    rev_news_med = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        news_review=NewsReview(
+            decision="start",
+            as_of=_AS_OF,
+            briefs=[PlayerNewsBrief(player_id="wr2", player_name="Starter WR2", flags=[med_flag], feeds=healthy_feeds)],
+        ),
+    )
+    assert _finding(rev_news_med, "news_and_window_context").severity == "WATCH"
+
+    rev_unsup_watch = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        unsupported_slots=["WRRB_FLEX"],
+    )
+    assert _finding(rev_unsup_watch, "news_and_window_context").severity == "WATCH"
+
+    # optimal=None due to unsupported slot in roster_positions -> WATCH on news_and_window_context + UNKNOWN on optimal-dependent checks
+    rev_unsup_blocked = _run_lineup_review(
+        target_roster=roster.model_copy(update={"starters": ["qb1", "rb1", "wr1", "wr2", "bn_wr"]}),
+        roster_positions=["QB", "RB", "WR", "FLEX", "WRRB_FLEX", "BN"],
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+    )
+    assert _finding(rev_unsup_blocked, "starter_legality").severity == "CLEAR"
+    assert _finding(rev_unsup_blocked, "news_and_window_context").severity == "WATCH"
+    for dep_id in ("points_left_on_bench", "tossup_margins", "kickoff_flex_trap", "waiver_upgrade_check"):
+        assert _finding(rev_unsup_blocked, dep_id).severity == "UNKNOWN"
+    assert rev_unsup_blocked.data_gaps
+
+    rev_news_none = review_lineup(
+        target_roster=roster,
+        optimal=opt,
+        current_info=projected_points(roster, proj, _LINEUP_SCORING, meta),
+        roster_positions=slots,
+        players_meta=meta,
+        news_review=None,
+        weekly=wk,
+        weekly_waivers_result=_waiver_res(0.5),
+    )
+    assert run_qa("review", review=rev_news_none).passed
+    assert _finding(rev_news_none, "news_and_window_context").severity == "UNKNOWN"
+    assert rev_news_none.data_gaps
+
+    rev_news_deg = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        news_review=NewsReview(
+            decision="start",
+            as_of=_AS_OF,
+            briefs=[PlayerNewsBrief(player_id="wr2", player_name="Starter WR2", feeds=degraded_feeds)],
+            degraded_feeds=["espn"],
+            warnings=["News feed(s) degraded or unreachable: espn."],
+        ),
+    )
+    assert _finding(rev_news_deg, "news_and_window_context").severity == "UNKNOWN"
+    assert rev_news_deg.data_gaps
+
+    # 3) Byte-for-byte determinism across repeated calls
+    rev_a = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        weekly_waivers_result=_waiver_res(1.0),
+        my_window=_win(),
+    )
+    rev_b = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+        weekly_waivers_result=_waiver_res(1.0),
+        my_window=_win(),
     )
     assert rev_a.model_dump_json() == rev_b.model_dump_json()
 

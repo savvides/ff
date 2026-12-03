@@ -24,6 +24,7 @@ from ff.analysis.lineup import (
 )
 from ff.analysis.movers import find_arbitrage_movers, top_movers, value_redraft_gap
 from ff.analysis.picks import pick_ledger, pick_tier, price_pick, resolve_pick_query
+from ff.analysis.redteam import compute_posture, review_lineup, review_trade, review_waiver
 from ff.analysis.standings import simulate_season
 from ff.analysis.roster import value_all_rosters, value_roster
 from ff.analysis.trade import (
@@ -87,5 +88,9 @@ __all__ = [
     "detect_season_phase",
     "analyze_league_windows",
     "evaluate_trade_filters",
+    "compute_posture",
+    "review_trade",
+    "review_waiver",
+    "review_lineup",
 ]
 
