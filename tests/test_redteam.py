@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ff.analysis.redteam import (
     EXPECTED_CHECK_IDS,
@@ -12,11 +12,13 @@ from ff.analysis.redteam import (
     WAIVER_CHECK_IDS,
     compute_posture,
     review_trade,
+    review_waiver,
 )
 from ff.analysis.trade import analyze_trade, offer_verdict
 from ff.contracts import (
     Asset,
     DecisionReview,
+    FabClaim,
     FeedStatus,
     Format,
     NewsFlag,
@@ -1159,5 +1161,1183 @@ def test_review_trade_news_injury_and_degraded_feed_precedence() -> None:
         players_meta=meta,
     )
     assert rev_a.model_dump_json() == rev_b.model_dump_json()
+
+
+def _waiver_claims() -> List[FabClaim]:
+    return [
+        FabClaim(player_id="901", roster_id=2, week=1, bid=10, runner_up=6, bidders=2),
+        FabClaim(player_id="902", roster_id=3, week=2, bid=15, runner_up=12, bidders=3),
+        FabClaim(player_id="903", roster_id=4, week=3, bid=20, runner_up=18, bidders=2),
+        FabClaim(player_id="904", roster_id=5, week=4, bid=2, runner_up=None, bidders=1),
+    ]
+
+
+def _run_waiver_review(
+    *,
+    add_token: str,
+    drop_token: Optional[str] = None,
+    bid: Optional[int] = 10,
+    target_roster: Optional[Roster] = None,
+    rosters: Optional[Sequence[Roster]] = None,
+    book: Optional[ValueBook] = None,
+    players_meta: Optional[Dict[str, Any]] = None,
+    roster_positions: Sequence[str] = _SF_SLOTS,
+    league_settings: Optional[Dict[str, Any]] = None,
+    my_window: Optional[TeamWindow] = None,
+    news_review: Optional[NewsReview] = None,
+    fab_claims: Optional[Sequence[FabClaim]] = None,
+    trending_ids: Optional[Set[str]] = None,
+    projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    scoring: Optional[Dict[str, Any]] = None,
+) -> DecisionReview:
+    bk = book or _base_book()
+    mine = target_roster or _base_roster()
+    all_rosters = list(rosters) if rosters is not None else [mine]
+    settings = {"waiver_type": 2, "waiver_budget": 100} if league_settings is None else league_settings
+    claims = list(_waiver_claims()) if fab_claims is None else list(fab_claims)
+    news = news_review if news_review is not None else _clean_news([])
+    rev = review_waiver(
+        add_token=add_token,
+        drop_token=drop_token,
+        bid=bid,
+        target_roster=mine,
+        rosters=all_rosters,
+        book=bk,
+        players_meta=players_meta,
+        roster_positions=roster_positions,
+        league_settings=settings,
+        my_window=my_window,
+        news_review=news,
+        fab_claims=claims,
+        trending_ids=trending_ids,
+        projections=projections,
+        scoring=scoring,
+    )
+    assert rev.action == "waiver"
+    assert [f.check_id for f in rev.findings] == list(WAIVER_CHECK_IDS)
+    assert run_qa("review", review=rev).passed
+    return rev
+
+
+def test_review_waiver_eligibility_blockers() -> None:
+    extra = [
+        _player("301", "Free Agent WR", "WR", 600, secondary=600, redraft=600),
+        _player("302", "Other Team RB", "RB", 600, secondary=600, redraft=600),
+        _player("303", "Taxi Rookie", "WR", 300, secondary=300, redraft=100, age=21.0),
+        _player("304", "IR Vet", "RB", 500, secondary=500, redraft=0, injury_status="IR", status="Injured Reserve"),
+    ]
+    book = _base_book(extra)
+    meta = {
+        a.id: {
+            "full_name": a.name,
+            "position": a.position,
+            "status": a.status or "Active",
+            "injury_status": a.injury_status,
+            "age": a.age,
+            "years_exp": 0 if a.id == "303" else 3,
+        }
+        for a in book.assets
+        if not a.is_pick
+    }
+    meta["999"] = {
+        "full_name": "Unvalued Sleeper",
+        "position": "WR",
+        "status": "Active",
+        "age": 22.0,
+        "years_exp": 0,
+        "team": "KC",
+    }
+    slots_8 = ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"]
+    full_roster = Roster(
+        roster_id=1,
+        team_name="My Team",
+        player_ids=["101", "102", "103", "105", "106", "107", "108", "109", "303", "304"],
+        starters=["101", "102", "103", "105", "106", "107"],
+        taxi=["303"],
+        reserve=["304"],
+    )
+    other_roster = Roster(
+        roster_id=2,
+        team_name="Rival Team",
+        player_ids=["302"],
+        starters=["302"],
+    )
+    rosters = [full_roster, other_roster]
+    settings = {"waiver_type": 2, "waiver_budget": 100, "taxi_slots": 1, "reserve_slots": 1}
+
+    # 1) Unresolved --add
+    rev_unres_add = _run_waiver_review(
+        add_token="Nonexistent Player",
+        drop_token="Deep Stash",
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_unres_add, "eligibility").severity == "BLOCKER"
+    assert rev_unres_add.posture == "BLOCKED"
+
+    # 2) Already rostered --add
+    rev_rostered_add = _run_waiver_review(
+        add_token="Other Team RB",
+        drop_token="Deep Stash",
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_rostered_add, "eligibility").severity == "BLOCKER"
+    assert rev_rostered_add.posture == "BLOCKED"
+
+    # 3) Non-owned --drop
+    rev_non_owned_drop = _run_waiver_review(
+        add_token="Free Agent WR",
+        drop_token="Other Team RB",
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_non_owned_drop, "eligibility").severity == "BLOCKER"
+    assert rev_non_owned_drop.posture == "BLOCKED"
+
+    # 4) Dropping taxi player when active_open <= 0
+    rev_taxi_drop = _run_waiver_review(
+        add_token="Free Agent WR",
+        drop_token="Taxi Rookie",
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_taxi_drop, "eligibility").severity == "BLOCKER"
+    assert rev_taxi_drop.posture == "BLOCKED"
+
+    # 5) Dropping reserve/IR player when active_open <= 0
+    rev_ir_drop = _run_waiver_review(
+        add_token="Free Agent WR",
+        drop_token="IR Vet",
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_ir_drop, "eligibility").severity == "BLOCKER"
+    assert rev_ir_drop.posture == "BLOCKED"
+
+    # 6) Full roster with omitted --drop and zero IR/taxi moves
+    rev_no_drop = _run_waiver_review(
+        add_token="Free Agent WR",
+        drop_token=None,
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_no_drop, "eligibility").severity == "BLOCKER"
+    assert rev_no_drop.posture == "BLOCKED"
+
+    # 7) Unvalued Sleeper player in meta resolves cleanly -> eligibility CLEAR
+    rev_unvalued = _run_waiver_review(
+        add_token="Unvalued Sleeper",
+        drop_token="Deep Stash",
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_unvalued, "eligibility").severity == "CLEAR"
+
+    # 8) Draft pick token cannot be added on waivers -> BLOCKER
+    rev_pick = _run_waiver_review(
+        add_token="2027 1st",
+        drop_token="Deep Stash",
+        target_roster=full_roster,
+        rosters=rosters,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings=settings,
+        my_window=_win(),
+    )
+    assert _finding(rev_pick, "eligibility").severity == "BLOCKER"
+    assert rev_pick.posture == "BLOCKED"
+
+
+def test_review_waiver_free_slot_check() -> None:
+    extra = [
+        _player("311", "FA Target", "WR", 600, secondary=600, redraft=600),
+        _player("312", "Cut 400", "WR", 400, secondary=400, redraft=400),
+        _player("313", "Cut 100", "WR", 100, secondary=100, redraft=100),
+        _player("314", "IR Stash", "RB", 800, secondary=800, redraft=0, injury_status="IR", status="Injured Reserve"),
+        _player("315", "Taxi Stash", "WR", 500, secondary=500, redraft=200, age=21.0),
+    ]
+    book = _base_book(extra)
+    meta = {
+        a.id: {
+            "full_name": a.name,
+            "position": a.position,
+            "status": a.status or "Active",
+            "injury_status": a.injury_status,
+            "age": a.age,
+            "years_exp": 0 if a.id == "315" else 3,
+        }
+        for a in book.assets
+        if not a.is_pick
+    }
+    slots_8 = ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"]
+
+    # 1) Open active slot + dropping 400 FC -> RISK
+    open_roster = Roster(
+        roster_id=1,
+        team_name="Open Slot",
+        player_ids=["101", "102", "103", "105", "106", "312", "313"],
+        starters=["101", "102", "103", "105", "106"],
+    )
+    rev_open_400 = _run_waiver_review(
+        add_token="FA Target",
+        drop_token="Cut 400",
+        target_roster=open_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_open_400, "free_slot_check").severity == "RISK"
+
+    # 2) Full active roster with open IR move + dropping 400 FC -> RISK
+    full_with_ir = Roster(
+        roster_id=1,
+        team_name="IR Open",
+        player_ids=["101", "102", "103", "105", "106", "107", "312", "314"],
+        starters=["101", "102", "103", "105", "106", "107"],
+    )
+    rev_ir_400 = _run_waiver_review(
+        add_token="FA Target",
+        drop_token="Cut 400",
+        target_roster=full_with_ir,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings={"waiver_type": 2, "waiver_budget": 100, "reserve_slots": 1},
+        my_window=_win(),
+    )
+    assert _finding(rev_ir_400, "free_slot_check").severity == "RISK"
+
+    # 3) Full active roster with open Taxi move + dropping 400 FC -> RISK
+    full_with_taxi = Roster(
+        roster_id=1,
+        team_name="Taxi Open",
+        player_ids=["101", "102", "103", "105", "106", "107", "312", "315"],
+        starters=["101", "102", "103", "105", "106", "107"],
+    )
+    rev_taxi_400 = _run_waiver_review(
+        add_token="FA Target",
+        drop_token="Cut 400",
+        target_roster=full_with_taxi,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings={"waiver_type": 2, "waiver_budget": 100, "taxi_slots": 1},
+        my_window=_win(),
+    )
+    assert _finding(rev_taxi_400, "free_slot_check").severity == "RISK"
+
+    # 4) Open active slot + dropping 100 FC bench player -> WATCH
+    rev_open_100 = _run_waiver_review(
+        add_token="FA Target",
+        drop_token="Cut 100",
+        target_roster=open_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_open_100, "free_slot_check").severity == "WATCH"
+
+    # 5) Omitting --drop when IR or open slot exists -> CLEAR
+    rev_omit_open = _run_waiver_review(
+        add_token="FA Target",
+        drop_token=None,
+        target_roster=open_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_omit_open, "free_slot_check").severity == "CLEAR"
+
+    rev_omit_ir = _run_waiver_review(
+        add_token="FA Target",
+        drop_token=None,
+        target_roster=full_with_ir,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings={"waiver_type": 2, "waiver_budget": 100, "reserve_slots": 1},
+        my_window=_win(),
+    )
+    assert _finding(rev_omit_ir, "eligibility").severity == "CLEAR"
+    assert _finding(rev_omit_ir, "free_slot_check").severity == "CLEAR"
+
+    # 6) Dropping an active weekly starter (< 300 FC) when open slot exists -> RISK
+    starter_low = Roster(
+        roster_id=1,
+        team_name="Low Starter",
+        player_ids=["101", "102", "103", "105", "106", "313", "312"],
+        starters=["101", "102", "103", "105", "106", "313"],
+    )
+    rev_low_starter = _run_waiver_review(
+        add_token="FA Target",
+        drop_token="Cut 100",
+        target_roster=starter_low,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_low_starter, "free_slot_check").severity == "RISK"
+
+    # 7) Full active roster with zero IR/taxi moves and dropping 400 FC -> CLEAR
+    full_no_free = Roster(
+        roster_id=1,
+        team_name="Full No Free",
+        player_ids=["101", "102", "103", "105", "106", "104", "107", "312"],
+        starters=["101", "102", "103", "105", "106", "104"],
+    )
+    rev_no_free = _run_waiver_review(
+        add_token="FA Target",
+        drop_token="Cut 400",
+        target_roster=full_no_free,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_no_free, "free_slot_check").severity == "CLEAR"
+
+
+def test_review_waiver_drop_opportunity_cost() -> None:
+    extra = [
+        _player("321", "High Cut", "WR", 900, secondary=900, redraft=900),
+        _player("322", "Mid Cut", "WR", 450, secondary=450, redraft=450),
+        _player("323", "Low Add", "WR", 200, secondary=200, redraft=200),
+        _player("324", "WinNow Add", "WR", 200, secondary=200, redraft=800),
+        _player("325", "Good Add", "WR", 1200, secondary=1200, redraft=1200),
+        _player("326", "Thin QB2", "QB", 400, secondary=400, redraft=400),
+        _player("327", "Zero Stash", "WR", 0, secondary=0, redraft=0),
+        _player("328", "Zero Cut", "WR", 0, secondary=0, redraft=0),
+    ]
+    book = _base_book(extra)
+    meta = {
+        a.id: {"full_name": a.name, "position": a.position, "status": "Active", "age": a.age}
+        for a in book.assets
+        if not a.is_pick
+    }
+    slots_8 = ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"]
+    full_roster = Roster(
+        roster_id=1,
+        team_name="Full",
+        player_ids=["101", "102", "103", "105", "106", "104", "321", "322"],
+        starters=["101", "102", "103", "105", "106", "104"],
+    )
+
+    # 1) Net dynasty loss > 500 FC without weekly starter upgrade -> RISK
+    rev_loss_500 = _run_waiver_review(
+        add_token="Low Add",
+        drop_token="High Cut",
+        target_roster=full_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_loss_500, "drop_opportunity_cost").severity == "RISK"
+
+    # 2) Net dynasty loss > 500 FC WITH weekly starter upgrade -> CLEAR
+    scoring = {"rec": 1.0, "rec_yd": 0.1, "rush_yd": 0.1, "pass_yd": 0.04}
+    projections = {
+        "101": {"pass_yd": 250.0},
+        "102": {"pass_yd": 220.0},
+        "103": {"rec": 6.0, "rec_yd": 90.0},
+        "104": {"rec": 5.0, "rec_yd": 70.0},
+        "105": {"rush_yd": 80.0},
+        "106": {"rec": 4.0, "rec_yd": 50.0},
+        "321": {"rec": 2.0, "rec_yd": 20.0},
+        "322": {"rec": 1.0, "rec_yd": 10.0},
+        "324": {"rec": 7.0, "rec_yd": 95.0},
+    }
+    rev_starter_gain = _run_waiver_review(
+        add_token="WinNow Add",
+        drop_token="High Cut",
+        target_roster=full_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        projections=projections,
+        scoring=scoring,
+    )
+    assert _finding(rev_starter_gain, "drop_opportunity_cost").severity == "CLEAR"
+
+    # 3) Dropping an optimal starter -> RISK (even if add is worth more)
+    rev_drop_starter = _run_waiver_review(
+        add_token="Good Add",
+        drop_token="Beta WR",
+        target_roster=full_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        projections=projections,
+        scoring=scoring,
+    )
+    assert _finding(rev_drop_starter, "drop_opportunity_cost").severity == "RISK"
+
+    # 4) Dropping dedicated position below starting slots (QB in SF -> 1 QB left when 2 needed) -> RISK
+    qb_thin_roster = Roster(
+        roster_id=1,
+        team_name="Two QBs",
+        player_ids=["101", "326", "103", "105", "106", "104", "322", "328"],
+        starters=["101", "103", "105", "106", "104", "326"],
+    )
+    rev_pos_hole = _run_waiver_review(
+        add_token="Good Add",
+        drop_token="Thin QB2",
+        target_roster=qb_thin_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_pos_hole, "drop_opportunity_cost").severity == "RISK"
+
+    # 5) Net dynasty loss 100-500 FC (450 - 200 = 250 loss) -> WATCH
+    rev_mid_loss = _run_waiver_review(
+        add_token="Low Add",
+        drop_token="Mid Cut",
+        target_roster=full_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_mid_loss, "drop_opportunity_cost").severity == "WATCH"
+
+    # 6) 0 FC speculative add -> WATCH
+    zero_roster = Roster(
+        roster_id=1,
+        team_name="Zero",
+        player_ids=["101", "102", "103", "105", "106", "104", "322", "328"],
+        starters=["101", "102", "103", "105", "106", "104"],
+    )
+    rev_zero_add = _run_waiver_review(
+        add_token="Zero Stash",
+        drop_token="Zero Cut",
+        target_roster=zero_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_zero_add, "drop_opportunity_cost").severity == "WATCH"
+
+    # 7) Net upgrade (+750 FC) -> CLEAR
+    rev_net_upgrade = _run_waiver_review(
+        add_token="Good Add",
+        drop_token="Mid Cut",
+        target_roster=full_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_net_upgrade, "drop_opportunity_cost").severity == "CLEAR"
+
+    # 8) Minimal cut cost (<= 100 FC loss: 200 vs 300 = 100 loss) -> CLEAR
+    small_extra = extra + [_player("329", "Cut 300", "WR", 300, secondary=300, redraft=300)]
+    small_book = _base_book(small_extra)
+    small_meta = meta | {"329": {"full_name": "Cut 300", "position": "WR", "status": "Active", "age": 24.0}}
+    small_roster = Roster(
+        roster_id=1,
+        team_name="Small Loss",
+        player_ids=["101", "102", "103", "105", "106", "104", "321", "329"],
+        starters=["101", "102", "103", "105", "106", "104"],
+    )
+    rev_small_loss = _run_waiver_review(
+        add_token="Low Add",
+        drop_token="Cut 300",
+        target_roster=small_roster,
+        book=small_book,
+        players_meta=small_meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_small_loss, "drop_opportunity_cost").severity == "CLEAR"
+
+    # 9) Full roster with drop_token=None uses implied worst active bench cut (Mid Cut 450 vs Low Add 200 -> WATCH)
+    rev_implied = _run_waiver_review(
+        add_token="Low Add",
+        drop_token=None,
+        target_roster=full_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+    )
+    assert _finding(rev_implied, "eligibility").severity == "BLOCKER"
+    assert _finding(rev_implied, "drop_opportunity_cost").severity == "WATCH"
+
+
+def test_review_waiver_window_fit() -> None:
+    extra = [
+        _player("331", "Young Stash", "WR", 250, secondary=250, redraft=250, age=22.0),
+        _player("332", "Old Rental WR", "WR", 700, secondary=700, redraft=1200, age=29.0),
+        _player("333", "Old Rental QB", "QB", 900, secondary=900, redraft=1100, age=31.0),
+        _player("334", "Zero Stash", "WR", 150, secondary=150, redraft=0, age=22.0, depth_chart_order=4),
+        _player("335", "Usable RB", "RB", 900, secondary=900, redraft=1300, age=26.0, depth_chart_order=2),
+        _player("336", "Deep Scrub", "WR", 50, secondary=50, redraft=0, age=28.0, depth_chart_order=5),
+    ]
+    book = _base_book(extra)
+    meta = {
+        a.id: {
+            "full_name": a.name,
+            "position": a.position,
+            "status": "Active",
+            "age": a.age,
+            "depth_chart_order": a.depth_chart_order,
+            "team": "KC",
+        }
+        for a in book.assets
+        if not a.is_pick
+    }
+    slots_8 = ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"]
+    roster = Roster(
+        roster_id=1,
+        team_name="Window Team",
+        player_ids=["101", "102", "103", "105", "106", "104", "331", "335"],
+        starters=["101", "102", "103", "105", "106", "104"],
+    )
+    scoring = {"rec": 1.0, "rec_yd": 0.1, "rush_yd": 0.1}
+    projections = {
+        "101": {"rec": 1.0},
+        "102": {"rec": 1.0},
+        "103": {"rec": 6.0, "rec_yd": 80.0},
+        "104": {"rec": 5.0, "rec_yd": 60.0},
+        "105": {"rush_yd": 90.0},
+        "106": {"rec": 4.0, "rec_yd": 40.0},
+        "331": {"rec": 1.0, "rec_yd": 10.0},
+        "335": {"rush_yd": 65.0},
+        "334": {},
+    }
+
+    # 1) REBUILD cutting age <= 24 -> RISK
+    rev_reb_cut_young = _run_waiver_review(
+        add_token="Old Rental QB",
+        drop_token="Young Stash",
+        bid=0,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(1, diagnosed="REBUILD", effective_target="rebuild"),
+    )
+    assert _finding(rev_reb_cut_young, "window_fit").severity == "RISK"
+
+    # 2) REBUILD bidding FAAB on age >= 28 non-QB (< 1,500 FC) -> RISK
+    rev_reb_rental = _run_waiver_review(
+        add_token="Old Rental WR",
+        drop_token="Usable RB",
+        bid=12,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(1, diagnosed="REBUILD", effective_target="rebuild"),
+    )
+    assert _finding(rev_reb_rental, "window_fit").severity == "RISK"
+
+    # 3) CONTEND cutting usable depth for zero-point stash -> RISK
+    rev_contend_stash = _run_waiver_review(
+        add_token="Zero Stash",
+        drop_token="Usable RB",
+        bid=5,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(1, diagnosed="CONTEND", effective_target="contend"),
+        projections=projections,
+        scoring=scoring,
+    )
+    assert _finding(rev_contend_stash, "window_fit").severity == "RISK"
+
+    # 4) MIDDLE_TRAP conflict with pivot_lean -> WATCH
+    rev_mid_reb = _run_waiver_review(
+        add_token="Old Rental WR",
+        drop_token="Usable RB",
+        bid=10,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(
+            1,
+            diagnosed="MIDDLE_TRAP",
+            effective_target="middle_trap",
+            pivot_lean="PIVOT_REBUILD",
+        ),
+    )
+    assert _finding(rev_mid_reb, "window_fit").severity == "WATCH"
+
+    rev_mid_con = _run_waiver_review(
+        add_token="Zero Stash",
+        drop_token="Usable RB",
+        bid=5,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(
+            1,
+            diagnosed="MIDDLE_TRAP",
+            effective_target="middle_trap",
+            pivot_lean="PIVOT_CONTEND",
+        ),
+        projections=projections,
+        scoring=scoring,
+    )
+    assert _finding(rev_mid_con, "window_fit").severity == "WATCH"
+
+    # 5) my_window=None -> UNKNOWN + data_gaps
+    rev_no_win = _run_waiver_review(
+        add_token="Old Rental QB",
+        drop_token="Young Stash",
+        bid=5,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=None,
+    )
+    assert _finding(rev_no_win, "window_fit").severity == "UNKNOWN"
+    assert rev_no_win.data_gaps
+
+    # 6) Aligned REBUILD (adds age-22 stash, cuts age-28 scrub) -> CLEAR
+    scrub_roster = Roster(
+        roster_id=1,
+        team_name="Rebuild",
+        player_ids=["101", "102", "103", "105", "106", "104", "335", "336"],
+        starters=["101", "102", "103", "105", "106", "104"],
+    )
+    rev_aligned = _run_waiver_review(
+        add_token="Zero Stash",
+        drop_token="Deep Scrub",
+        bid=5,
+        target_roster=scrub_roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(1, diagnosed="REBUILD", effective_target="rebuild"),
+    )
+    assert _finding(rev_aligned, "window_fit").severity == "CLEAR"
+
+
+def test_review_waiver_fab_calibration() -> None:
+    extra = [
+        _player("341", "High Demand WR", "WR", 1700, secondary=1700, redraft=1700),
+        _player("342", "Low Value WR", "WR", 800, secondary=800, redraft=800),
+        _player("343", "Trending Sleeper", "RB", 400, secondary=400, redraft=400),
+    ]
+    book = _base_book(extra)
+    meta = {
+        a.id: {"full_name": a.name, "position": a.position, "status": "Active", "age": a.age}
+        for a in book.assets
+        if not a.is_pick
+    }
+    slots_8 = ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"]
+    roster = Roster(
+        roster_id=1,
+        team_name="FAAB Team",
+        player_ids=["101", "102", "103", "105", "106", "104", "108", "109"],
+        starters=["101", "102", "103", "105", "106", "104"],
+        fab_used=50,
+    )
+    # Contested claims: [10, 15, 20] -> median=15, p75=18 or 20 (with n=3, round(0.75*2)=round(1.5)=2 -> p75=20)
+    claims = _waiver_claims()
+
+    # 1) Non-FAAB league -> CLEAR ("Non-FAAB league")
+    rev_non_faab = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=10,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings={"waiver_type": 0, "waiver_budget": 0},
+        my_window=_win(),
+        fab_claims=claims,
+    )
+    fab_non = _finding(rev_non_faab, "fab_calibration")
+    assert fab_non.severity == "CLEAR"
+    assert "Non-FAAB league" in fab_non.summary
+
+    # 2) bid > remaining_fab (50 left, bid 60) -> BLOCKER
+    rev_over_budget = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=60,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=claims,
+    )
+    assert _finding(rev_over_budget, "fab_calibration").severity == "BLOCKER"
+    assert rev_over_budget.posture == "BLOCKED"
+
+    # 3) bid > 2 * contested_p75 (contested p75 = 20, bid = 45 <= 50 remaining) -> RISK
+    rev_over_2x = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=45,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=claims,
+    )
+    assert _finding(rev_over_2x, "fab_calibration").severity == "RISK"
+
+    # 4) bid > 40% remaining on low-FC non-starter (remaining=50, bid=25, p75=20/high p75=30) -> RISK
+    high_p75_claims = [
+        FabClaim(player_id="901", roster_id=2, week=1, bid=25, runner_up=20, bidders=2),
+        FabClaim(player_id="902", roster_id=3, week=2, bid=30, runner_up=25, bidders=3),
+    ]
+    rev_low_fc_heavy = _run_waiver_review(
+        add_token="Low Value WR",
+        drop_token="Deep Stash",
+        bid=25,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=high_p75_claims,
+    )
+    assert _finding(rev_low_fc_heavy, "fab_calibration").severity == "RISK"
+
+    # 5) bid == 0 on >= 1,500 FC target when contested_median > 0 -> RISK
+    rev_zero_high_fc = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=0,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=claims,
+    )
+    assert _finding(rev_zero_high_fc, "fab_calibration").severity == "RISK"
+
+    # 6) bid == 0 on trending target (< 1,500 FC) when contested_median > 0 -> RISK
+    rev_zero_trending = _run_waiver_review(
+        add_token="Trending Sleeper",
+        drop_token="Deep Stash",
+        bid=0,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=claims,
+        trending_ids={"343"},
+    )
+    assert _finding(rev_zero_trending, "fab_calibration").severity == "RISK"
+
+    # 7) bid is None -> WATCH (surfaces remaining budget & league stats)
+    rev_none_bid = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=None,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=claims,
+    )
+    fab_none = _finding(rev_none_bid, "fab_calibration")
+    assert fab_none.severity == "WATCH"
+    assert any("50" in ev for ev in fab_none.evidence)
+
+    # 8) Empty claim history -> WATCH
+    rev_no_history = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=10,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=[],
+    )
+    assert _finding(rev_no_history, "fab_calibration").severity == "WATCH"
+
+    # 9) bid > contested_p75 (bid=25 vs p75=20 on >= 1,500 FC target, <= 2*p75) -> WATCH
+    rev_above_p75 = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=25,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=claims,
+    )
+    assert _finding(rev_above_p75, "fab_calibration").severity == "WATCH"
+
+    # 10) Calibrated bid (bid=15 <= p75=20, <= 40% of 50 = 20) -> CLEAR
+    rev_calibrated = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=15,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=claims,
+    )
+    assert _finding(rev_calibrated, "fab_calibration").severity == "CLEAR"
+
+    # 11) >40% remaining on <1,500 FC target WITH weekly starter upgrade and <= p75 -> CLEAR
+    scoring = {"rec": 1.0, "rec_yd": 0.1, "rush_yd": 0.1, "pass_yd": 0.04}
+    projections = {
+        "101": {"pass_yd": 250.0},
+        "102": {"pass_yd": 220.0},
+        "103": {"rec": 6.0, "rec_yd": 80.0},
+        "104": {"rec": 2.0, "rec_yd": 20.0},
+        "105": {"rush_yd": 80.0},
+        "106": {"rec": 4.0, "rec_yd": 40.0},
+        "108": {"rec": 1.0, "rec_yd": 10.0},
+        "109": {"rec": 0.0, "rec_yd": 0.0},
+        "342": {"rec": 7.0, "rec_yd": 100.0},
+    }
+    rev_upgrade_heavy = _run_waiver_review(
+        add_token="Low Value WR",
+        drop_token="Deep Stash",
+        bid=25,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        fab_claims=high_p75_claims,
+        projections=projections,
+        scoring=scoring,
+    )
+    assert _finding(rev_upgrade_heavy, "fab_calibration").severity == "CLEAR"
+
+
+def test_review_waiver_news_and_determinism() -> None:
+    extra = [
+        _player("351", "Suspended WR", "WR", 1600, secondary=1600, redraft=1600),
+        _player("352", "Role Drop RB", "RB", 400, secondary=400, redraft=400),
+        _player("353", "Q Add WR", "WR", 1500, secondary=1500, redraft=1500, injury_status="Questionable"),
+        _player("354", "Healthy Add WR", "WR", 1500, secondary=1500, redraft=1500),
+    ]
+    book = _base_book(extra)
+    meta = {
+        a.id: {
+            "full_name": a.name,
+            "position": a.position,
+            "status": a.status or "Active",
+            "injury_status": a.injury_status,
+            "age": a.age,
+        }
+        for a in book.assets
+        if not a.is_pick
+    }
+    slots_8 = ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"]
+    roster = Roster(
+        roster_id=1,
+        team_name="News Team",
+        player_ids=["101", "102", "103", "105", "106", "104", "352", "109"],
+        starters=["101", "102", "103", "105", "106", "104"],
+    )
+    healthy_feeds = [
+        FeedStatus(provider="sleeper", ok=True, item_count=1),
+        FeedStatus(provider="espn", ok=True, item_count=1),
+    ]
+    degraded_feeds = [
+        FeedStatus(provider="sleeper", ok=True, item_count=1),
+        FeedStatus(provider="espn", ok=False, error="timeout"),
+    ]
+
+    # 1) Add has high DISCIPLINE / INJURY flag -> RISK
+    disc_flag = NewsFlag(
+        code="DISCIPLINE",
+        severity="high",
+        label="Discipline",
+        reason="Matched keyword(s): suspended",
+        headline="Suspended WR suspended 4 games",
+        published_date="2026-10-15",
+        keywords=["suspended"],
+    )
+    news_add_risk = NewsReview(
+        decision="waiver",
+        as_of=_AS_OF,
+        briefs=[
+            PlayerNewsBrief(
+                player_id="351",
+                player_name="Suspended WR",
+                flags=[disc_flag],
+                feeds=healthy_feeds,
+            ),
+            PlayerNewsBrief(player_id="109", player_name="Deep Stash", feeds=healthy_feeds),
+        ],
+    )
+    rev_add_risk = _run_waiver_review(
+        add_token="Suspended WR",
+        drop_token="Deep Stash",
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=news_add_risk,
+    )
+    assert _finding(rev_add_risk, "news_injury").severity == "RISK"
+
+    # 2) Drop has recent ROLE_CHANGE flag -> RISK
+    role_flag = NewsFlag(
+        code="ROLE_CHANGE",
+        severity="medium",
+        label="Role Watch",
+        reason="Matched keyword(s): elevated, lead back",
+        headline="Role Drop RB elevated to lead back",
+        published_date="2026-10-15",
+        keywords=["elevated", "lead back"],
+    )
+    news_drop_role = NewsReview(
+        decision="waiver",
+        as_of=_AS_OF,
+        briefs=[
+            PlayerNewsBrief(player_id="354", player_name="Healthy Add WR", feeds=healthy_feeds),
+            PlayerNewsBrief(
+                player_id="352",
+                player_name="Role Drop RB",
+                flags=[role_flag],
+                feeds=healthy_feeds,
+            ),
+        ],
+    )
+    rev_drop_role = _run_waiver_review(
+        add_token="Healthy Add WR",
+        drop_token="Role Drop RB",
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=news_drop_role,
+    )
+    assert _finding(rev_drop_role, "news_injury").severity == "RISK"
+
+    # 3) Medium flag / Questionable -> WATCH
+    med_flag = NewsFlag(
+        code="INJURY",
+        severity="medium",
+        label="Injury (Monitor)",
+        reason="Matched keyword(s): questionable",
+        headline="Q Add WR questionable with ankle",
+        published_date="2026-10-15",
+        keywords=["questionable"],
+    )
+    news_watch = NewsReview(
+        decision="waiver",
+        as_of=_AS_OF,
+        briefs=[
+            PlayerNewsBrief(
+                player_id="353",
+                player_name="Q Add WR",
+                injury_status="Questionable",
+                flags=[med_flag],
+                feeds=healthy_feeds,
+            ),
+            PlayerNewsBrief(player_id="109", player_name="Deep Stash", feeds=healthy_feeds),
+        ],
+    )
+    rev_watch = _run_waiver_review(
+        add_token="Q Add WR",
+        drop_token="Deep Stash",
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=news_watch,
+    )
+    assert _finding(rev_watch, "news_injury").severity == "WATCH"
+
+    # 4) Degraded feed alone (and news_review=None) -> UNKNOWN + data_gaps
+    news_degraded = NewsReview(
+        decision="waiver",
+        as_of=_AS_OF,
+        briefs=[
+            PlayerNewsBrief(player_id="354", player_name="Healthy Add WR", feeds=degraded_feeds),
+            PlayerNewsBrief(player_id="109", player_name="Deep Stash", feeds=degraded_feeds),
+        ],
+        degraded_feeds=["espn"],
+        warnings=["News feed(s) degraded or unreachable: espn."],
+    )
+    rev_degraded = _run_waiver_review(
+        add_token="Healthy Add WR",
+        drop_token="Deep Stash",
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=news_degraded,
+    )
+    assert _finding(rev_degraded, "news_injury").severity == "UNKNOWN"
+    assert rev_degraded.data_gaps
+
+    rev_no_news = review_waiver(
+        add_token="Healthy Add WR",
+        drop_token="Deep Stash",
+        bid=10,
+        target_roster=roster,
+        rosters=[roster],
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        league_settings={"waiver_type": 2, "waiver_budget": 100},
+        my_window=_win(),
+        news_review=None,
+        fab_claims=_waiver_claims(),
+    )
+    assert run_qa("review", review=rev_no_news).passed
+    assert _finding(rev_no_news, "news_injury").severity == "UNKNOWN"
+    assert rev_no_news.data_gaps
+
+    # 5) Add ROLE_CHANGE ("named starter") is positive on waivers -> CLEAR
+    add_promo_flag = NewsFlag(
+        code="ROLE_CHANGE",
+        severity="high",
+        label="Role Change",
+        reason="Matched keyword(s): named starter",
+        headline="Healthy Add WR named starter for Week 7",
+        published_date="2026-10-15",
+        keywords=["named starter"],
+    )
+    news_add_promo = NewsReview(
+        decision="waiver",
+        as_of=_AS_OF,
+        briefs=[
+            PlayerNewsBrief(
+                player_id="354",
+                player_name="Healthy Add WR",
+                flags=[add_promo_flag],
+                feeds=healthy_feeds,
+            ),
+            PlayerNewsBrief(player_id="109", player_name="Deep Stash", feeds=healthy_feeds),
+        ],
+    )
+    rev_add_promo = _run_waiver_review(
+        add_token="Healthy Add WR",
+        drop_token="Deep Stash",
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=news_add_promo,
+    )
+    assert _finding(rev_add_promo, "news_injury").severity == "CLEAR"
+
+    # 6) High RISK + degraded feed -> RISK with data_gaps populated
+    news_risk_degraded = NewsReview(
+        decision="waiver",
+        as_of=_AS_OF,
+        briefs=[
+            PlayerNewsBrief(
+                player_id="351",
+                player_name="Suspended WR",
+                flags=[disc_flag],
+                feeds=degraded_feeds,
+            ),
+            PlayerNewsBrief(player_id="109", player_name="Deep Stash", feeds=degraded_feeds),
+        ],
+        degraded_feeds=["espn"],
+        warnings=["News feed(s) degraded or unreachable: espn."],
+    )
+    rev_risk_deg = _run_waiver_review(
+        add_token="Suspended WR",
+        drop_token="Deep Stash",
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=news_risk_degraded,
+    )
+    assert _finding(rev_risk_deg, "news_injury").severity == "RISK"
+    assert rev_risk_deg.data_gaps
+
+    # 7) Byte-for-byte determinism across repeated calls
+    rev_a = _run_waiver_review(
+        add_token="Healthy Add WR",
+        drop_token="Deep Stash",
+        bid=15,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=_clean_news(["354", "109"]),
+    )
+    rev_b = _run_waiver_review(
+        add_token="Healthy Add WR",
+        drop_token="Deep Stash",
+        bid=15,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=slots_8,
+        my_window=_win(),
+        news_review=_clean_news(["354", "109"]),
+    )
+    assert rev_a.model_dump_json() == rev_b.model_dump_json()
+
 
 

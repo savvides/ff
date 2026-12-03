@@ -6,11 +6,18 @@ import re
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from ff.analysis.cleanup import audit_roster, designation, ir_eligible_statuses
+from ff.analysis.compare import resolve_player
+from ff.analysis.depth import depth_chart_multiplier
+from ff.analysis.fab import bid_summary
+from ff.analysis.lineup import optimal_lineup, project_points
+from ff.analysis.news import _NEGATIVE_ROLE_KWS, _POSITIVE_TX_KWS, _flag_keywords
 from ff.analysis.trade import analyze_trade, apply_site_adjustments
 from ff.analysis.window import evaluate_trade_filters
 from ff.contracts import (
     Asset,
     DecisionReview,
+    FabClaim,
+    Lineup,
     NewsFlag,
     NewsReview,
     OfferVerdict,
@@ -19,12 +26,16 @@ from ff.contracts import (
     ReviewFinding,
     ReviewPosture,
     Roster,
+    RosterAudit,
+    RosterSlot,
     SeasonPhase,
     StandingProjection,
     TeamWindow,
     TradeEvaluation,
     TradeSide,
 )
+from ff.contracts.models import WeeklyContext
+from ff.sleeper import player_name
 from ff.values import ValueBook, normalize_pick
 
 TRADE_CHECK_IDS: Tuple[str, ...] = (
@@ -81,9 +92,15 @@ _UNHEALTHY_ACTIVE_STATUSES: FrozenSet[str] = frozenset(
 )
 _WATCH_INJURY_STATUSES: FrozenSet[str] = frozenset({"questionable", "doubtful"})
 _HIGH_RISK_FLAG_CODES: FrozenSet[str] = frozenset({"INJURY", "DISCIPLINE", "ROLE_CHANGE"})
+_WAIVER_HIGH_FLAG_CODES: FrozenSet[str] = frozenset({"INJURY", "DISCIPLINE"})
 _DEDICATED_POSITIONS: Tuple[str, ...] = ("QB", "RB", "WR", "TE")
 _TIER_WORSE: Dict[str, str] = {"early": "mid", "mid": "late", "late": "late"}
 _TIER_BETTER: Dict[str, str] = {"late": "mid", "mid": "early", "early": "early"}
+_DIAGNOSED_TO_TARGET: Dict[str, str] = {
+    "CONTEND": "contend",
+    "MIDDLE_TRAP": "middle_trap",
+    "REBUILD": "rebuild",
+}
 
 
 def _ordinal_round(rnd: int) -> str:
@@ -493,6 +510,43 @@ def _count_healthy_positions(
     return counts
 
 
+def _build_roster_audit(
+    roster: Roster,
+    book: ValueBook,
+    meta: Dict[str, Any],
+    pos_list: List[str],
+    settings: Dict[str, Any],
+) -> Tuple[RosterAudit, bool]:
+    is_sf = (
+        bool(book.format.superflex)
+        if book.format is not None
+        else ("SUPER_FLEX" in pos_list or pos_list.count("QB") >= 2)
+    )
+    audit = audit_roster(
+        roster,
+        book,
+        meta,
+        roster_positions=pos_list,
+        taxi_slots=int(settings.get("taxi_slots") or 0),
+        reserve_slots=int(settings.get("reserve_slots") or 0),
+        taxi_allow_vets=bool(settings.get("taxi_allow_vets")),
+        taxi_years=settings.get("taxi_years"),
+        is_superflex=is_sf,
+        drop_limit=max(16, len(roster.player_ids)),
+        ir_statuses=ir_eligible_statuses(settings),
+    )
+    return audit, is_sf
+
+
+def _dedicated_slot_requirements(pos_list: Sequence[str]) -> Dict[str, int]:
+    return {
+        "QB": pos_list.count("QB") + pos_list.count("SUPER_FLEX"),
+        "RB": pos_list.count("RB"),
+        "WR": pos_list.count("WR"),
+        "TE": pos_list.count("TE"),
+    }
+
+
 def _check_trade_roster_impact(
     evaluation: TradeEvaluation,
     book: ValueBook,
@@ -516,24 +570,7 @@ def _check_trade_roster_impact(
     meta = players_meta or {}
     settings = league_settings or {}
     pos_list = list(roster_positions)
-    is_sf = (
-        bool(book.format.superflex)
-        if book.format is not None
-        else ("SUPER_FLEX" in pos_list or pos_list.count("QB") >= 2)
-    )
-    audit = audit_roster(
-        my_roster,
-        book,
-        meta,
-        roster_positions=pos_list,
-        taxi_slots=int(settings.get("taxi_slots") or 0),
-        reserve_slots=int(settings.get("reserve_slots") or 0),
-        taxi_allow_vets=bool(settings.get("taxi_allow_vets")),
-        taxi_years=settings.get("taxi_years"),
-        is_superflex=is_sf,
-        drop_limit=max(16, len(my_roster.player_ids)),
-        ir_statuses=ir_eligible_statuses(settings),
-    )
+    audit, _ = _build_roster_audit(my_roster, book, meta, pos_list, settings)
 
     incoming_players = [a for a in evaluation.side_a.assets if not a.is_pick]
     outgoing_players = [a for a in evaluation.side_b.assets if not a.is_pick]
@@ -564,12 +601,7 @@ def _check_trade_roster_impact(
     insufficient_cuts = required_cuts > len(forced_drops)
 
     # Starter depth check against dedicated starting slots (QB counts SUPER_FLEX as well).
-    dedicated_req: Dict[str, int] = {
-        "QB": pos_list.count("QB") + pos_list.count("SUPER_FLEX"),
-        "RB": pos_list.count("RB"),
-        "WR": pos_list.count("WR"),
-        "TE": pos_list.count("TE"),
-    }
+    dedicated_req = _dedicated_slot_requirements(pos_list)
     asset_map: Dict[str, Asset] = {a.id: a for a in outgoing_players + incoming_players}
     excluded_pool = set(my_roster.taxi) | set(my_roster.reserve)
     pre_active = list(dict.fromkeys(pid for pid in my_roster.player_ids if pid not in excluded_pool))
@@ -985,6 +1017,37 @@ def _window_injury_context(my_window: Optional[TeamWindow]) -> Optional[str]:
     return f"Window context ({my_window.diagnosed}): verify recovery timeline against pivot plan"
 
 
+def _news_degraded_message(
+    news_review: Optional[NewsReview],
+    gaps: List[str],
+) -> Optional[str]:
+    if news_review is None:
+        msg = "Player news feed unavailable (news_review omitted)"
+        gaps.append(msg)
+        return msg
+    if news_review.degraded_feeds:
+        msg = f"News feed(s) degraded: {', '.join(news_review.degraded_feeds)}"
+        gaps.append(msg)
+        return msg
+    return None
+
+
+def _collect_watch_news_evidence(
+    side_lbl: str,
+    asset: Asset,
+    statuses: Sequence[str],
+    flags: Sequence[NewsFlag],
+) -> List[str]:
+    out: List[str] = []
+    watch_statuses = [s for s in statuses if s.lower() in _WATCH_INJURY_STATUSES]
+    med_flags = [f for f in flags if f.severity == "medium"]
+    if watch_statuses:
+        out.append(f"{side_lbl} {asset.name}: Sleeper status {watch_statuses[0]}")
+    for fl in med_flags:
+        out.append(f"{side_lbl} {asset.name}: {fl.code} ({fl.severity}) - {fl.headline}")
+    return out
+
+
 def _check_trade_news_injury(
     evaluation: TradeEvaluation,
     my_window: Optional[TeamWindow],
@@ -1006,14 +1069,7 @@ def _check_trade_news_injury(
         )
 
     meta = players_meta or {}
-    degraded_msg: Optional[str] = None
-    if news_review is None:
-        degraded_msg = "Player news feed unavailable (news_review omitted)"
-        gaps.append(degraded_msg)
-    elif news_review.degraded_feeds:
-        degraded_msg = f"News feed(s) degraded: {', '.join(news_review.degraded_feeds)}"
-        gaps.append(degraded_msg)
-
+    degraded_msg = _news_degraded_message(news_review, gaps)
     brief_by_id: Dict[str, PlayerNewsBrief] = (
         {b.player_id: b for b in news_review.briefs} if news_review is not None else {}
     )
@@ -1039,12 +1095,7 @@ def _check_trade_news_injury(
                 for fl in high_flags:
                     risk_evidence.append(f"{side_lbl} {asset.name}: {fl.code} ({fl.severity}) - {fl.headline}")
 
-            watch_statuses = [s for s in statuses if s.lower() in _WATCH_INJURY_STATUSES]
-            med_flags = [f for f in flags if f.severity == "medium"]
-            if watch_statuses:
-                watch_evidence.append(f"{side_lbl} {asset.name}: Sleeper status {watch_statuses[0]}")
-            for fl in med_flags:
-                watch_evidence.append(f"{side_lbl} {asset.name}: {fl.code} ({fl.severity}) - {fl.headline}")
+            watch_evidence.extend(_collect_watch_news_evidence(side_lbl, asset, statuses, flags))
 
     if risk_evidence:
         ctx_note = _window_injury_context(my_window)
@@ -1126,4 +1177,977 @@ def review_trade(
         findings=findings,
         data_gaps=deduped_gaps,
     )
+
+
+def _waiver_subject(
+    add_token: str,
+    drop_token: Optional[str],
+    bid: Optional[int],
+    add_asset: Optional[Asset],
+    drop_asset: Optional[Asset],
+    subject: Optional[str],
+) -> str:
+    if subject and subject.strip():
+        return subject.strip()
+    add_lbl = add_asset.name if add_asset is not None else (add_token.strip() or "(empty)")
+    drop_part = ""
+    if drop_token is not None:
+        drop_lbl = drop_asset.name if drop_asset is not None else (drop_token.strip() or "(empty)")
+        drop_part = f" / Drop: {drop_lbl}"
+    bid_part = f" (${bid})" if bid is not None else ""
+    return f"Add: {add_lbl}{drop_part}{bid_part}"
+
+
+def _enriched_player_asset(
+    pid: str,
+    book: ValueBook,
+    meta: Dict[str, Any],
+    slot: Optional[RosterSlot] = None,
+) -> Asset:
+    valued = book.value_for_sleeper_id(pid)
+    raw_row = meta.get(pid)
+    row: Dict[str, Any] = raw_row if isinstance(raw_row, dict) else {}
+    fallback_pos = (slot.position if slot is not None else None) or row.get("position")
+    if valued is not None:
+        asset = valued.model_copy()
+        asset.fill_from_meta(row)
+        if asset.position is None and fallback_pos:
+            asset.position = fallback_pos
+        return asset
+    asset = Asset(
+        id=pid,
+        name=slot.name if slot is not None else player_name(pid, meta),
+        kind="player",
+        position=fallback_pos,
+        team=slot.team if slot is not None else None,
+        age=slot.age if slot is not None else None,
+        value=slot.value if slot is not None else 0,
+        depth_chart_order=slot.depth_chart_order if slot is not None else None,
+        injury_status=slot.injury_status if slot is not None else None,
+    )
+    asset.fill_from_meta(row)
+    return asset
+
+
+def _resolve_waiver_player(
+    token: Optional[str],
+    book: ValueBook,
+    meta: Dict[str, Any],
+) -> Optional[Asset]:
+    if token is None:
+        return None
+    tok = token.strip()
+    if not tok:
+        return None
+
+    pid: Optional[str] = None
+    if tok in meta and isinstance(meta[tok], dict):
+        pid = tok
+    elif meta:
+        try:
+            pid = resolve_player(tok, meta)
+        except ValueError:
+            pid = None
+    if pid is None:
+        resolved = book.resolve(tok)
+        if resolved is not None and not resolved.is_pick:
+            pid = resolved.id
+    if pid is None:
+        return None
+
+    return _enriched_player_asset(pid, book, meta)
+
+
+def _free_room_evidence(audit: RosterAudit) -> List[str]:
+    notes: List[str] = []
+    if audit.active_open > 0:
+        notes.append(f"Open active roster slot(s): {audit.active_open}")
+    if audit.ir_candidates:
+        ir_names = ", ".join(f"{c.name} ({c.injury_status or 'IR'})" for c in audit.ir_candidates)
+        notes.append(f"Zero-cost IR move(s) available: {ir_names}")
+    if audit.taxi_candidates:
+        taxi_names = ", ".join(c.name for c in audit.taxi_candidates)
+        notes.append(f"Zero-cost taxi stash(es) available: {taxi_names}")
+    return notes
+
+
+def _check_waiver_eligibility(
+    *,
+    add_token: str,
+    add_asset: Optional[Asset],
+    drop_token: Optional[str],
+    drop_asset: Optional[Asset],
+    target_roster: Roster,
+    rosters: Sequence[Roster],
+    audit: RosterAudit,
+) -> ReviewFinding:
+    evidence: List[str] = []
+
+    if add_asset is None:
+        evidence.append(f"Add token '{add_token}' could not be resolved to an NFL player")
+    else:
+        owner_team: Optional[str] = None
+        for r in rosters:
+            if add_asset.id in r.player_ids:
+                owner_team = r.team_name
+                break
+        if owner_team is None and add_asset.id in target_roster.player_ids:
+            owner_team = target_roster.team_name
+        if owner_team is not None:
+            evidence.append(f"{add_asset.name} is already rostered by {owner_team}")
+
+    target_ids = set(target_roster.player_ids)
+    taxi_set = set(target_roster.taxi)
+    reserve_set = set(target_roster.reserve)
+
+    if drop_token is not None:
+        if drop_asset is None:
+            evidence.append(f"Drop token '{drop_token}' could not be resolved to an NFL player")
+        elif drop_asset.id not in target_ids:
+            evidence.append(f"{drop_asset.name} is not on {target_roster.team_name}'s roster")
+        elif (drop_asset.id in taxi_set or drop_asset.id in reserve_set) and audit.active_open <= 0:
+            pool_name = "taxi" if drop_asset.id in taxi_set else "IR/reserve"
+            evidence.append(
+                f"{drop_asset.name} sits on {pool_name}; cutting frees 0 active slots "
+                f"(active_open={audit.active_open})"
+            )
+    else:
+        net_open = audit.active_open + len(audit.ir_candidates) + len(audit.taxi_candidates)
+        if net_open <= 0:
+            evidence.append(
+                f"Active roster is full (active_open={audit.active_open}) with no open IR/taxi moves; "
+                "--drop is required"
+            )
+
+    if evidence:
+        return ReviewFinding(
+            check_id="eligibility",
+            dimension="Availability & Roster-Cap Legality",
+            severity="BLOCKER",
+            summary="Waiver claim fails player availability or roster-cap legality.",
+            evidence=evidence,
+        )
+
+    return ReviewFinding(
+        check_id="eligibility",
+        dimension="Availability & Roster-Cap Legality",
+        severity="CLEAR",
+        summary="Target is an unrostered player and active roster capacity is legally covered.",
+        evidence=[],
+    )
+
+
+def _check_waiver_free_slot(
+    *,
+    drop_token: Optional[str],
+    drop_asset: Optional[Asset],
+    drop_invalid: bool,
+    audit: RosterAudit,
+    starter_ids: Set[str],
+    gaps: List[str],
+) -> ReviewFinding:
+    free_notes = _free_room_evidence(audit)
+    if drop_token is None:
+        summary = (
+            "No unnecessary cut; open slot or zero-cost IR/taxi move absorbs the add."
+            if free_notes
+            else "No open slot or free IR/taxi move available."
+        )
+        return ReviewFinding(
+            check_id="free_slot_check",
+            dimension="Zero-Cost IR / Taxi Move First",
+            severity="CLEAR",
+            summary=summary,
+            evidence=[],
+        )
+
+    if drop_invalid or drop_asset is None:
+        reason = "Invalid or unresolved drop target prevents free-slot check"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="free_slot_check",
+            dimension="Zero-Cost IR / Taxi Move First",
+            severity="UNKNOWN",
+            summary="Free-slot check unjudged for invalid drop target.",
+            evidence=[reason],
+        )
+
+    if not free_notes:
+        return ReviewFinding(
+            check_id="free_slot_check",
+            dimension="Zero-Cost IR / Taxi Move First",
+            severity="CLEAR",
+            summary="No open active slot or IR/taxi stash exists to avoid a cut.",
+            evidence=[],
+        )
+
+    is_starter = drop_asset.id in starter_ids
+    cut_desc = f"Proposed drop: {drop_asset.name} ({drop_asset.value:,} FC)" + (
+        " [active starter]" if is_starter else ""
+    )
+    if drop_asset.value >= 300 or is_starter:
+        return ReviewFinding(
+            check_id="free_slot_check",
+            dimension="Zero-Cost IR / Taxi Move First",
+            severity="RISK",
+            summary=(
+                f"Cutting {drop_asset.name} ({drop_asset.value:,} FC) unnecessarily when free roster room exists."
+            ),
+            evidence=[cut_desc] + free_notes,
+        )
+
+    return ReviewFinding(
+        check_id="free_slot_check",
+        dimension="Zero-Cost IR / Taxi Move First",
+        severity="WATCH",
+        summary=f"Cutting {drop_asset.name} ({drop_asset.value:,} FC) despite available open/IR/taxi room.",
+        evidence=[cut_desc] + free_notes,
+    )
+
+
+def _check_waiver_drop_opportunity_cost(
+    *,
+    add_asset: Optional[Asset],
+    effective_drop: Optional[Asset],
+    drop_supplied: bool,
+    drop_invalid: bool,
+    target_roster: Roster,
+    book: ValueBook,
+    meta: Dict[str, Any],
+    pos_list: Sequence[str],
+    optimal_starter_ids: Set[str],
+    lineup_gain: Optional[float],
+    gaps: List[str],
+) -> ReviewFinding:
+    if add_asset is None or drop_invalid:
+        reason = "Unresolved or invalid waiver player prevents add-vs-drop comparison"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="drop_opportunity_cost",
+            dimension="Add vs. Drop Net Value & Lineup Impact",
+            severity="UNKNOWN",
+            summary="Opportunity cost unjudged due to unresolved/invalid player.",
+            evidence=[reason],
+        )
+
+    drop_val = effective_drop.value if effective_drop is not None else 0
+    net_dynasty = add_asset.value - drop_val
+    dynasty_loss = -net_dynasty
+    has_lineup_gain = lineup_gain is not None and lineup_gain > 0.0
+
+    drops_optimal_starter = effective_drop is not None and effective_drop.id in optimal_starter_ids
+
+    shortages: List[str] = []
+    dedicated_req = _dedicated_slot_requirements(pos_list)
+    excluded_pool = set(target_roster.taxi) | set(target_roster.reserve)
+    if (
+        effective_drop is not None
+        and effective_drop.id not in excluded_pool
+        and effective_drop.position in dedicated_req
+        and dedicated_req[effective_drop.position] > 0
+    ):
+        drop_pos = effective_drop.position
+        pre_active = list(dict.fromkeys(pid for pid in target_roster.player_ids if pid not in excluded_pool))
+        post_active = [pid for pid in pre_active if pid != effective_drop.id]
+        if add_asset.id not in post_active:
+            post_active.append(add_asset.id)
+        asset_map = {add_asset.id: add_asset, effective_drop.id: effective_drop}
+        pre_healthy = _count_healthy_positions(pre_active, asset_map, book, meta)
+        post_healthy = _count_healthy_positions(post_active, asset_map, book, meta)
+        incoming_healthy = _count_healthy_positions([add_asset.id], asset_map, book, meta)
+        req = dedicated_req[drop_pos]
+        if post_healthy[drop_pos] < req and (
+            post_healthy[drop_pos] < pre_healthy[drop_pos] or incoming_healthy[drop_pos] == 0
+        ):
+            shortages.append(
+                f"{drop_pos} healthy active depth drops {pre_healthy[drop_pos]} -> {post_healthy[drop_pos]} (need {req})"
+            )
+
+    evidence = [f"Add: {add_asset.name} ({add_asset.value:,} FC)"]
+    if effective_drop is not None:
+        tag = "" if drop_supplied else " (implied lowest active)"
+        evidence.append(f"Drop{tag}: {effective_drop.name} ({drop_val:,} FC)")
+    else:
+        evidence.append("Drop: none required (open/IR/taxi slot)")
+    evidence.append(f"Net dynasty value: {net_dynasty:+,} FC")
+    if lineup_gain is not None:
+        evidence.append(f"Weekly optimal lineup delta: {lineup_gain:+.2f} pts")
+    if drops_optimal_starter and effective_drop is not None:
+        evidence.append(f"Cut player {effective_drop.name} is a current optimal weekly starter")
+    evidence.extend(shortages)
+
+    if drops_optimal_starter or shortages or (dynasty_loss > 500 and not has_lineup_gain):
+        if drops_optimal_starter:
+            summary = f"Dropping current optimal starter ({effective_drop.name if effective_drop else ''})."
+        elif shortages:
+            summary = "Cut leaves a dedicated starting slot below league healthy depth."
+        else:
+            summary = f"Net dynasty loss of {dynasty_loss:,} FC (> 500) without weekly starter upgrade."
+        return ReviewFinding(
+            check_id="drop_opportunity_cost",
+            dimension="Add vs. Drop Net Value & Lineup Impact",
+            severity="RISK",
+            summary=summary,
+            evidence=evidence,
+        )
+
+    if (100 < dynasty_loss <= 500 and not has_lineup_gain) or (
+        add_asset.value == 0 and not has_lineup_gain
+    ):
+        summary = (
+            f"Unvalued 0 FC speculative add ({add_asset.name})."
+            if add_asset.value == 0 and not (100 < dynasty_loss <= 500)
+            else f"Net dynasty loss of {dynasty_loss:,} FC (100-500 FC range) without starter upgrade."
+        )
+        return ReviewFinding(
+            check_id="drop_opportunity_cost",
+            dimension="Add vs. Drop Net Value & Lineup Impact",
+            severity="WATCH",
+            summary=summary,
+            evidence=evidence,
+        )
+
+    return ReviewFinding(
+        check_id="drop_opportunity_cost",
+        dimension="Add vs. Drop Net Value & Lineup Impact",
+        severity="CLEAR",
+        summary=f"Net value {net_dynasty:+,} FC aligns with roster and weekly lineup impact.",
+        evidence=[],
+    )
+
+
+def _check_waiver_window_fit(
+    *,
+    add_asset: Optional[Asset],
+    effective_drop: Optional[Asset],
+    drop_invalid: bool,
+    bid: Optional[int],
+    my_window: Optional[TeamWindow],
+    target_roster: Roster,
+    book: ValueBook,
+    meta: Dict[str, Any],
+    pos_list: Sequence[str],
+    is_sf: bool,
+    optimal_starter_ids: Set[str],
+    projections: Optional[Dict[str, Dict[str, Any]]],
+    scoring: Optional[Dict[str, Any]],
+    gaps: List[str],
+) -> ReviewFinding:
+    if my_window is None:
+        reason = "Team window unavailable; configure user/team to evaluate waiver window fit"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="window_fit",
+            dimension="Competitive Window & Role Alignment",
+            severity="UNKNOWN",
+            summary="Team competitive window unavailable.",
+            evidence=[reason],
+        )
+
+    if add_asset is None or drop_invalid:
+        reason = "Unresolved or invalid waiver player prevents window fit check"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="window_fit",
+            dimension="Competitive Window & Role Alignment",
+            severity="UNKNOWN",
+            summary="Window fit unjudged due to unresolved/invalid player.",
+            evidence=[reason],
+        )
+
+    target_mode = (
+        my_window.effective_target
+        if my_window.target_source in ("config", "override")
+        else _DIAGNOSED_TO_TARGET[my_window.diagnosed]
+    )
+
+    def _rebuild_conflicts() -> List[str]:
+        issues: List[str] = []
+        if (
+            effective_drop is not None
+            and effective_drop.age is not None
+            and effective_drop.age <= 24
+            and (effective_drop.position or "") not in ("K", "DEF")
+        ):
+            issues.append(
+                f"Cuts young age-{effective_drop.age:.0f} asset {effective_drop.name} ({effective_drop.value:,} FC)"
+            )
+        if (
+            bid is not None
+            and bid > 0
+            and add_asset.age is not None
+            and add_asset.age >= 28
+            and (add_asset.position or "").upper() != "QB"
+            and add_asset.value < 1500
+        ):
+            issues.append(
+                f"Spends ${bid} FAAB on age-{add_asset.age:.0f} short-term rental "
+                f"{add_asset.name} ({add_asset.value:,} FC)"
+            )
+        return issues
+
+    def _contend_conflicts() -> List[str]:
+        if effective_drop is None:
+            return []
+        add_mult = depth_chart_multiplier(
+            add_asset.position, add_asset.depth_chart_order, add_asset.team, is_superflex=is_sf
+        )
+        has_proj = projections is not None and scoring is not None
+        if has_proj and projections is not None and scoring is not None:
+            add_pts = project_points(projections.get(add_asset.id, {}), scoring)
+            add_is_zero_stash = add_pts <= 0.0
+        else:
+            add_is_zero_stash = (
+                (not _is_healthy_active_status(add_asset.status, add_asset.injury_status))
+                or add_asset.redraft_value == 0
+                or (add_asset.value == 0 and add_asset.redraft_value is None)
+                or (add_mult < 0.5 and (add_asset.redraft_value or 0) < 1000)
+            )
+        if not add_is_zero_stash:
+            return []
+
+        drop_pos = effective_drop.position
+        dedicated_req = _dedicated_slot_requirements(pos_list)
+        excluded_pool = set(target_roster.taxi) | set(target_roster.reserve)
+        pre_active = list(dict.fromkeys(pid for pid in target_roster.player_ids if pid not in excluded_pool))
+        asset_map = {effective_drop.id: effective_drop, add_asset.id: add_asset}
+        pre_healthy = _count_healthy_positions(pre_active, asset_map, book, meta)
+        drop_mult = depth_chart_multiplier(
+            drop_pos, effective_drop.depth_chart_order, effective_drop.team, is_superflex=is_sf
+        )
+        drop_healthy = _is_healthy_active_status(effective_drop.status, effective_drop.injury_status)
+        is_thin_backup = (
+            drop_pos in dedicated_req
+            and dedicated_req[drop_pos] > 0
+            and pre_healthy.get(drop_pos, 0) <= dedicated_req[drop_pos] + 1
+            and drop_mult >= 0.70
+            and drop_healthy
+        )
+        if has_proj and projections is not None and scoring is not None:
+            drop_pts = project_points(projections.get(effective_drop.id, {}), scoring)
+            drop_usable = (
+                (drop_pts > 0.0 and drop_healthy)
+                or effective_drop.id in optimal_starter_ids
+                or is_thin_backup
+            )
+        else:
+            drop_usable = (
+                effective_drop.id in optimal_starter_ids
+                or (effective_drop.redraft_value is not None and effective_drop.redraft_value >= 1000 and drop_healthy)
+                or is_thin_backup
+            )
+        if drop_usable:
+            return [
+                f"Cuts usable contributor {effective_drop.name} "
+                f"({effective_drop.depth_role or effective_drop.position or '?'}) "
+                f"for zero-point stash {add_asset.name}"
+            ]
+        return []
+
+    if target_mode == "rebuild":
+        issues = _rebuild_conflicts()
+        if issues:
+            return ReviewFinding(
+                check_id="window_fit",
+                dimension="Competitive Window & Role Alignment",
+                severity="RISK",
+                summary="Waiver move conflicts with REBUILD timeline.",
+                evidence=issues,
+            )
+    elif target_mode == "contend":
+        issues = _contend_conflicts()
+        if issues:
+            return ReviewFinding(
+                check_id="window_fit",
+                dimension="Competitive Window & Role Alignment",
+                severity="RISK",
+                summary="Contender drops usable weekly depth for a zero-point stash.",
+                evidence=issues,
+            )
+    else:
+        lean = my_window.pivot_lean
+        if lean == "PIVOT_REBUILD":
+            issues = _rebuild_conflicts()
+            if (
+                not issues
+                and effective_drop is not None
+                and effective_drop.age is not None
+                and add_asset.age is not None
+                and add_asset.age >= 27
+                and effective_drop.age < add_asset.age
+                and add_asset.value < effective_drop.value
+            ):
+                issues.append(
+                    f"Swaps younger {effective_drop.name} (age {effective_drop.age:.0f}, {effective_drop.value:,} FC) "
+                    f"for older {add_asset.name} (age {add_asset.age:.0f}, {add_asset.value:,} FC) against {lean}"
+                )
+            if issues:
+                return ReviewFinding(
+                    check_id="window_fit",
+                    dimension="Competitive Window & Role Alignment",
+                    severity="WATCH",
+                    summary=f"Move conflicts with MIDDLE_TRAP {lean} direction.",
+                    evidence=issues,
+                )
+        elif lean == "PIVOT_CONTEND":
+            issues = _contend_conflicts()
+            if issues:
+                return ReviewFinding(
+                    check_id="window_fit",
+                    dimension="Competitive Window & Role Alignment",
+                    severity="WATCH",
+                    summary=f"Move conflicts with MIDDLE_TRAP {lean} direction.",
+                    evidence=issues,
+                )
+
+    return ReviewFinding(
+        check_id="window_fit",
+        dimension="Competitive Window & Role Alignment",
+        severity="CLEAR",
+        summary=f"Aligned with {my_window.diagnosed} window ({my_window.effective_target}).",
+        evidence=[],
+    )
+
+
+def _check_waiver_fab_calibration(
+    *,
+    bid: Optional[int],
+    add_asset: Optional[Asset],
+    target_roster: Roster,
+    settings: Dict[str, Any],
+    meta: Dict[str, Any],
+    fab_claims: Sequence[FabClaim],
+    trending_ids: Optional[Set[str]],
+    lineup_gain: Optional[float],
+    gaps: List[str],
+) -> ReviewFinding:
+    waiver_type = settings.get("waiver_type")
+    waiver_budget = int(settings.get("waiver_budget") or 0)
+    if waiver_type != 2 or waiver_budget <= 0:
+        return ReviewFinding(
+            check_id="fab_calibration",
+            dimension="FAAB Budget & League Bid History",
+            severity="CLEAR",
+            summary="Non-FAAB league; FAAB calibration N/A.",
+            evidence=[],
+        )
+
+    remaining_fab = max(0, waiver_budget - target_roster.fab_used)
+    all_summary = bid_summary([c.bid for c in fab_claims])
+    contested_claims = [c for c in fab_claims if c.bidders > 1]
+    contested_summary = bid_summary([c.bid for c in contested_claims])
+    pos = add_asset.position if add_asset is not None else None
+    pos_summary = (
+        bid_summary([c.bid for c in fab_claims if (meta.get(c.player_id) or {}).get("position") == pos])
+        if pos
+        else None
+    )
+
+    stats_evidence = [f"Remaining FAAB: ${remaining_fab} of ${waiver_budget} (spent ${target_roster.fab_used})"]
+    if contested_summary is not None:
+        stats_evidence.append(
+            f"Contested bids (n={int(contested_summary['n'])}): "
+            f"median ${contested_summary['median']:g}, p75 ${contested_summary['p75']:g}, max ${contested_summary['max']:g}"
+        )
+    if all_summary is not None:
+        stats_evidence.append(
+            f"All claims (n={int(all_summary['n'])}): "
+            f"median ${all_summary['median']:g}, p75 ${all_summary['p75']:g}, max ${all_summary['max']:g}"
+        )
+    if pos_summary is not None and pos:
+        stats_evidence.append(
+            f"{pos} claims (n={int(pos_summary['n'])}): "
+            f"median ${pos_summary['median']:g}, p75 ${pos_summary['p75']:g}, max ${pos_summary['max']:g}"
+        )
+
+    if bid is not None and (bid < 0 or bid > remaining_fab):
+        msg = (
+            f"Negative FAAB bid (${bid}) is invalid"
+            if bid < 0
+            else f"Bid ${bid} exceeds remaining FAAB budget (${remaining_fab})"
+        )
+        return ReviewFinding(
+            check_id="fab_calibration",
+            dimension="FAAB Budget & League Bid History",
+            severity="BLOCKER",
+            summary="Proposed FAAB bid exceeds remaining waiver budget.",
+            evidence=[msg] + stats_evidence,
+        )
+
+    contested_p75 = contested_summary["p75"] if contested_summary is not None else 0.0
+    contested_median = contested_summary["median"] if contested_summary is not None else 0.0
+    is_starter_upgrade = lineup_gain is not None and lineup_gain > 0.0
+
+    if bid is None:
+        ev = list(stats_evidence)
+        if not fab_claims:
+            ev.append("Zero recorded league waiver claims to calibrate bid against")
+        return ReviewFinding(
+            check_id="fab_calibration",
+            dimension="FAAB Budget & League Bid History",
+            severity="WATCH",
+            summary="Bid omitted (--bid); review remaining budget and league bid history.",
+            evidence=ev,
+        )
+
+    if add_asset is None:
+        reason = "Unresolved add player prevents FAAB target valuation check"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="fab_calibration",
+            dimension="FAAB Budget & League Bid History",
+            severity="UNKNOWN",
+            summary="FAAB target demand unjudged for unresolved player.",
+            evidence=[reason] + stats_evidence,
+        )
+
+    risk_reasons: List[str] = []
+    if contested_p75 > 0 and bid > 2.0 * contested_p75:
+        risk_reasons.append(f"Bid ${bid} exceeds 2x contested 75th percentile (${contested_p75:g})")
+    if (
+        remaining_fab > 0
+        and bid > 0.40 * remaining_fab
+        and add_asset.value < 1500
+        and not is_starter_upgrade
+    ):
+        pct = bid / remaining_fab * 100.0
+        risk_reasons.append(
+            f"Bid ${bid} spends {pct:.0f}% of remaining FAAB (>40%) on <1,500 FC non-starter "
+            f"({add_asset.value:,} FC)"
+        )
+    is_trending = trending_ids is not None and add_asset.id in trending_ids
+    if bid == 0 and contested_median > 0 and (add_asset.value >= 1500 or is_trending):
+        why = f"{add_asset.value:,} FC value" if add_asset.value >= 1500 else "trending add"
+        risk_reasons.append(
+            f"$0 bid risks losing high-demand target ({why}) when contested median is ${contested_median:g}"
+        )
+
+    if risk_reasons:
+        return ReviewFinding(
+            check_id="fab_calibration",
+            dimension="FAAB Budget & League Bid History",
+            severity="RISK",
+            summary="FAAB bid is heavily miscalibrated relative to budget and league history.",
+            evidence=risk_reasons + stats_evidence,
+        )
+
+    watch_reasons: List[str] = []
+    if not fab_claims:
+        watch_reasons.append("League has zero recorded waiver claims to calibrate bid against")
+    if contested_p75 > 0 and bid > contested_p75:
+        watch_reasons.append(f"Bid ${bid} exceeds league contested 75th percentile (${contested_p75:g})")
+
+    if watch_reasons:
+        return ReviewFinding(
+            check_id="fab_calibration",
+            dimension="FAAB Budget & League Bid History",
+            severity="WATCH",
+            summary="FAAB bid needs calibration against league bid history.",
+            evidence=watch_reasons + stats_evidence,
+        )
+
+    return ReviewFinding(
+        check_id="fab_calibration",
+        dimension="FAAB Budget & League Bid History",
+        severity="CLEAR",
+        summary=f"Bid ${bid} fits remaining budget (${remaining_fab}) and league claim pricing.",
+        evidence=[],
+    )
+
+
+def _check_waiver_news_injury(
+    *,
+    add_asset: Optional[Asset],
+    effective_drop: Optional[Asset],
+    drop_invalid: bool,
+    players_meta: Optional[Dict[str, Any]],
+    news_review: Optional[NewsReview],
+    gaps: List[str],
+) -> ReviewFinding:
+    meta = players_meta or {}
+    degraded_msg = _news_degraded_message(news_review, gaps)
+    brief_by_id: Dict[str, PlayerNewsBrief] = (
+        {b.player_id: b for b in news_review.briefs} if news_review is not None else {}
+    )
+    risk_evidence: List[str] = []
+    watch_evidence: List[str] = []
+
+    if add_asset is not None:
+        row = meta.get(add_asset.id)
+        meta_row = row if isinstance(row, dict) else {}
+        brief = brief_by_id.get(add_asset.id)
+        statuses = _asset_statuses(add_asset, meta_row, brief)
+        flags: Sequence[NewsFlag] = brief.flags if brief is not None else ()
+        bad_statuses = [s for s in statuses if s.lower() in _UNHEALTHY_ACTIVE_STATUSES]
+        high_flags = [
+            f for f in flags if f.severity == "high" and f.code in _WAIVER_HIGH_FLAG_CODES
+        ]
+        if bad_statuses:
+            risk_evidence.append(f"Add {add_asset.name}: Sleeper status {bad_statuses[0]}")
+        for fl in high_flags:
+            risk_evidence.append(f"Add {add_asset.name}: {fl.code} ({fl.severity}) - {fl.headline}")
+        watch_evidence.extend(_collect_watch_news_evidence("Add", add_asset, statuses, flags))
+
+    if effective_drop is not None:
+        row = meta.get(effective_drop.id)
+        meta_row = row if isinstance(row, dict) else {}
+        brief = brief_by_id.get(effective_drop.id)
+        statuses = _asset_statuses(effective_drop, meta_row, brief)
+        flags = brief.flags if brief is not None else ()
+        for fl in flags:
+            if fl.code == "ROLE_CHANGE":
+                kws = _flag_keywords(fl)
+                if not (kws and kws.issubset(_NEGATIVE_ROLE_KWS)):
+                    risk_evidence.append(
+                        f"Drop {effective_drop.name}: {fl.code} ({fl.severity}) - {fl.headline}"
+                    )
+            elif fl.code == "TRANSACTION" and (_flag_keywords(fl) & _POSITIVE_TX_KWS):
+                risk_evidence.append(
+                    f"Drop {effective_drop.name}: {fl.code} ({fl.severity}) - {fl.headline}"
+                )
+        watch_evidence.extend(_collect_watch_news_evidence("Drop", effective_drop, statuses, flags))
+
+    if risk_evidence:
+        return ReviewFinding(
+            check_id="news_injury",
+            dimension="Injury, Role & News Risk",
+            severity="RISK",
+            summary="Waiver move carries high-severity add injury/discipline or drop role-change risk.",
+            evidence=risk_evidence,
+        )
+
+    if watch_evidence:
+        return ReviewFinding(
+            check_id="news_injury",
+            dimension="Injury, Role & News Risk",
+            severity="WATCH",
+            summary="Involved player carries Questionable/Doubtful tag or medium news alert.",
+            evidence=watch_evidence,
+        )
+
+    if add_asset is None or drop_invalid:
+        reason = "Unresolved or invalid waiver player prevents full news/injury verification"
+        gaps.append(reason)
+        return ReviewFinding(
+            check_id="news_injury",
+            dimension="Injury, Role & News Risk",
+            severity="UNKNOWN",
+            summary="News/injury status unverified due to unresolved/invalid player.",
+            evidence=[reason],
+        )
+
+    if degraded_msg is not None:
+        return ReviewFinding(
+            check_id="news_injury",
+            dimension="Injury, Role & News Risk",
+            severity="UNKNOWN",
+            summary="News feeds degraded or unavailable; injury/role status unverified.",
+            evidence=[degraded_msg],
+        )
+
+    count = 1 + (1 if effective_drop is not None else 0)
+    return ReviewFinding(
+        check_id="news_injury",
+        dimension="Injury, Role & News Risk",
+        severity="CLEAR",
+        summary=f"All news feeds healthy; no active injury or role-change flags across {count} player(s).",
+        evidence=[],
+    )
+
+
+def review_waiver(
+    *,
+    add_token: str,
+    drop_token: Optional[str],
+    bid: Optional[int],
+    target_roster: Roster,
+    rosters: Sequence[Roster],
+    book: ValueBook,
+    players_meta: Optional[Dict[str, Any]],
+    roster_positions: Sequence[str],
+    league_settings: Optional[Dict[str, Any]],
+    my_window: Optional[TeamWindow],
+    news_review: Optional[NewsReview],
+    fab_claims: Sequence[FabClaim] = (),
+    trending_ids: Optional[Set[str]] = None,
+    projections: Optional[Dict[str, Dict[str, Any]]] = None,
+    scoring: Optional[Dict[str, Any]] = None,
+    weekly: Optional[WeeklyContext] = None,
+    season: str = "",
+    week: int = 0,
+    subject: Optional[str] = None,
+) -> DecisionReview:
+    """Run all 6 deterministic red-team checks on a proposed waiver claim."""
+    meta = players_meta or {}
+    settings = league_settings or {}
+    pos_list = list(roster_positions)
+    gaps: List[str] = []
+
+    add_asset = _resolve_waiver_player(add_token, book, meta)
+    drop_supplied = drop_token is not None
+    drop_asset = _resolve_waiver_player(drop_token, book, meta) if drop_supplied else None
+    audit, is_sf = _build_roster_audit(target_roster, book, meta, pos_list, settings)
+
+    target_ids = set(target_roster.player_ids)
+    drop_owned = drop_asset is not None and drop_asset.id in target_ids
+    drop_invalid = drop_supplied and not drop_owned
+
+    net_open = audit.active_open + len(audit.ir_candidates) + len(audit.taxi_candidates)
+    effective_drop: Optional[Asset]
+    if drop_supplied:
+        effective_drop = drop_asset if drop_owned else None
+    elif net_open <= 0:
+        active_drops = [d for d in audit.drop_candidates if d.is_active]
+        if not active_drops:
+            active_drops = sorted(audit.starters, key=lambda s: (s.value, s.name))
+        effective_drop = (
+            _enriched_player_asset(active_drops[0].player_id, book, meta, active_drops[0])
+            if active_drops
+            else None
+        )
+    else:
+        effective_drop = None
+
+    baseline: Optional[Lineup] = None
+    lineup_gain: Optional[float] = None
+    if projections is not None and scoring is not None:
+        try:
+            baseline = optimal_lineup(
+                target_roster,
+                projections,
+                scoring,
+                pos_list,
+                meta,
+                season=season,
+                week=week,
+                weekly=weekly,
+                contingencies=False,
+            )
+            if add_asset is not None and not drop_invalid:
+                drop_pid = effective_drop.id if effective_drop is not None else None
+                post_ids = [
+                    pid for pid in target_roster.player_ids if drop_pid is None or pid != drop_pid
+                ]
+                if add_asset.id not in post_ids:
+                    post_ids.append(add_asset.id)
+                post_starters = [
+                    pid for pid in target_roster.starters if drop_pid is None or pid != drop_pid
+                ]
+                post_taxi = [
+                    pid
+                    for pid in target_roster.taxi
+                    if (drop_pid is None or pid != drop_pid) and pid != add_asset.id
+                ]
+                post_reserve = [
+                    pid
+                    for pid in target_roster.reserve
+                    if (drop_pid is None or pid != drop_pid) and pid != add_asset.id
+                ]
+                post_roster = target_roster.model_copy(
+                    update={
+                        "player_ids": post_ids,
+                        "starters": post_starters,
+                        "taxi": post_taxi,
+                        "reserve": post_reserve,
+                    }
+                )
+                post_lineup = optimal_lineup(
+                    post_roster,
+                    projections,
+                    scoring,
+                    pos_list,
+                    meta,
+                    season=season,
+                    week=week,
+                    weekly=weekly,
+                    contingencies=False,
+                )
+                lineup_gain = round(post_lineup.total - baseline.total, 2)
+        except ValueError as exc:
+            gaps.append(f"Weekly lineup simulation unavailable: {exc}")
+            baseline = None
+            lineup_gain = None
+
+    optimal_starter_ids: Set[str] = (
+        {s.player_id for s in baseline.slots if s.player_id}
+        if baseline is not None
+        else {s.player_id for s in audit.starters}
+    )
+
+    findings = [
+        _check_waiver_eligibility(
+            add_token=add_token,
+            add_asset=add_asset,
+            drop_token=drop_token,
+            drop_asset=drop_asset,
+            target_roster=target_roster,
+            rosters=rosters,
+            audit=audit,
+        ),
+        _check_waiver_free_slot(
+            drop_token=drop_token,
+            drop_asset=drop_asset,
+            drop_invalid=drop_invalid,
+            audit=audit,
+            starter_ids=optimal_starter_ids,
+            gaps=gaps,
+        ),
+        _check_waiver_drop_opportunity_cost(
+            add_asset=add_asset,
+            effective_drop=effective_drop,
+            drop_supplied=drop_supplied,
+            drop_invalid=drop_invalid,
+            target_roster=target_roster,
+            book=book,
+            meta=meta,
+            pos_list=pos_list,
+            optimal_starter_ids=optimal_starter_ids,
+            lineup_gain=lineup_gain,
+            gaps=gaps,
+        ),
+        _check_waiver_window_fit(
+            add_asset=add_asset,
+            effective_drop=effective_drop,
+            drop_invalid=drop_invalid,
+            bid=bid,
+            my_window=my_window,
+            target_roster=target_roster,
+            book=book,
+            meta=meta,
+            pos_list=pos_list,
+            is_sf=is_sf,
+            optimal_starter_ids=optimal_starter_ids,
+            projections=projections,
+            scoring=scoring,
+            gaps=gaps,
+        ),
+        _check_waiver_fab_calibration(
+            bid=bid,
+            add_asset=add_asset,
+            target_roster=target_roster,
+            settings=settings,
+            meta=meta,
+            fab_claims=fab_claims,
+            trending_ids=trending_ids,
+            lineup_gain=lineup_gain,
+            gaps=gaps,
+        ),
+        _check_waiver_news_injury(
+            add_asset=add_asset,
+            effective_drop=effective_drop,
+            drop_invalid=drop_invalid,
+            players_meta=meta,
+            news_review=news_review,
+            gaps=gaps,
+        ),
+    ]
+    deduped_gaps = list(dict.fromkeys(g for g in gaps if g))
+    return DecisionReview(
+        action="waiver",
+        subject=_waiver_subject(add_token, drop_token, bid, add_asset, drop_asset, subject),
+        posture=compute_posture(findings),
+        findings=findings,
+        data_gaps=deduped_gaps,
+    )
+
 
