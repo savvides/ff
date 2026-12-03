@@ -1199,3 +1199,28 @@ class DraftClassStrategy(BaseModel):
     owned_picks: List[PickOutlook]
     target_reachability: List[TargetReachability]
     tier_cliffs: List[str]
+
+
+ReviewAction = Literal["trade", "waiver", "lineup"]
+ReviewSeverity = Literal["BLOCKER", "RISK", "WATCH", "CLEAR", "UNKNOWN"]
+ReviewPosture = Literal["BLOCKED", "RETHINK", "CAUTION", "GO"]
+
+
+class ReviewFinding(BaseModel):
+    """Single deterministic check result in a DecisionReview."""
+
+    check_id: str
+    dimension: str
+    severity: ReviewSeverity
+    summary: str
+    evidence: List[str] = Field(default_factory=list)
+
+
+class DecisionReview(BaseModel):
+    """Complete deterministic red-team review for a trade, waiver, or lineup decision."""
+
+    action: ReviewAction
+    subject: str
+    posture: ReviewPosture
+    findings: List[ReviewFinding]
+    data_gaps: List[str] = Field(default_factory=list)

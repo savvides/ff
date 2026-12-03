@@ -8,6 +8,7 @@ from ff.contracts import (
     ArbitrageMover,
     Asset,
     DecisionFilter,
+    DecisionReview,
     DraftFit,
     DraftPickInfo,
     Lineup,
@@ -25,6 +26,7 @@ from ff.contracts import (
     WaiverTarget,
 )
 from ff.core.config import Config
+from ff.analysis.redteam import EXPECTED_CHECK_IDS, compute_posture
 from ff.analysis.trade import apply_site_adjustments
 from ff.analysis.waivers import waiver_positions
 from ff.analysis.lineup import SLOT_ELIGIBILITY, game_locked, unavailable
@@ -1020,6 +1022,46 @@ def validate_rookie_mock(mock: MockDraftResult, rosters: Sequence[Roster]) -> Li
         name="Rookie Mock Illustrative Length Bound",
         passed=len_ok,
         message="" if len_ok else f"illustrative length ({len(mock.illustrative)}) exceeds bound ({max_picks})",
+    ))
+
+    return checks
+
+
+def validate_review(review: DecisionReview) -> List[QACheck]:
+    """Validate DecisionReview ordering, posture rollup, evidence, and data_gaps invariants."""
+    checks: List[QACheck] = []
+
+    expected_ids = list(EXPECTED_CHECK_IDS[review.action])
+    actual_ids = [f.check_id for f in review.findings]
+    order_ok = actual_ids == expected_ids
+    checks.append(QACheck(
+        name="Review Check Order Complete",
+        passed=order_ok,
+        message="" if order_ok else f"check_ids {actual_ids} != expected {expected_ids}",
+    ))
+
+    expected_posture = compute_posture(review.findings)
+    posture_ok = review.posture == expected_posture
+    checks.append(QACheck(
+        name="Review Posture Matches Rollup",
+        passed=posture_ok,
+        message="" if posture_ok else f"posture '{review.posture}' != computed '{expected_posture}'",
+    ))
+
+    missing_evidence = [f.check_id for f in review.findings if f.severity != "CLEAR" and not f.evidence]
+    evidence_ok = not missing_evidence
+    checks.append(QACheck(
+        name="Review Non-Clear Findings Have Evidence",
+        passed=evidence_ok,
+        message="" if evidence_ok else f"Non-CLEAR findings missing evidence: {missing_evidence}",
+    ))
+
+    has_unknown = any(f.severity == "UNKNOWN" for f in review.findings)
+    gaps_ok = (not has_unknown) or bool(review.data_gaps)
+    checks.append(QACheck(
+        name="Review Unknown Findings Record Data Gaps",
+        passed=gaps_ok,
+        message="" if gaps_ok else "UNKNOWN finding emitted without descriptive data_gaps",
     ))
 
     return checks
