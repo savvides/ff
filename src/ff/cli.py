@@ -465,6 +465,25 @@ class _LazyContext(dict):
             return settings.get("taxi_years")
         elif key == "ir_statuses":
             return ir_eligible_statuses(self._get_league().get("settings") or {})
+        elif key == "league":
+            return self._get_league()
+        elif key == "trending":
+            return _trending_adds(self._sc, 25) if hasattr(self._sc, "trending") else []
+        elif key == "fab_claims":
+            if hasattr(self._sc, "transactions") and hasattr(self._sc, "state"):
+                return _fab_claims(self._cfg, self._sc)
+            return []
+        elif key == "standings":
+            return self["season_sim"] if hasattr(self._sc, "matchups") else []
+        elif key == "value_book_for_market":
+            return lambda sec: _book(
+                self._cfg,
+                include_secondary=(sec != "none"),
+                secondary=sec,
+                sc=self._sc,
+            )
+        elif key == "projections_for_week":
+            return lambda s, w: ProjectionsClient().week(str(s), int(w))
         raise KeyError(key)
 
 
@@ -490,10 +509,11 @@ def _prepare_weekly(ctx: _LazyContext, team: Optional[str]) -> Roster:
     if target is None:
         raise ValueError("Could not find that team in the fresh roster snapshot.")
     candidates = None
-    if ctx.get("weekly_candidates", False):
-        ctx["projections"], candidates = ProjectionsClient().snapshot(str(cfg.season), ctx["week"], fresh=True)
+    proj_client = ProjectionsClient()
+    if ctx.get("weekly_candidates", False) and hasattr(proj_client, "snapshot"):
+        ctx["projections"], candidates = proj_client.snapshot(str(cfg.season), ctx["week"], fresh=True)
     else:
-        ctx["projections"] = ProjectionsClient().week(str(cfg.season), ctx["week"], fresh=True)
+        ctx["projections"] = proj_client.week(str(cfg.season), ctx["week"], fresh=True)
     if not ctx["projections"]:
         raise ValueError(f"No projections available for {cfg.season} week {ctx['week']}.")
     ctx["weekly"], ctx["players_meta"] = load_weekly(

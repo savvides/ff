@@ -435,3 +435,152 @@ def test_review_cli_network_error_handled_by_guard(fake_clients, league, monkeyp
     )
     assert res.exit_code == 1
     assert "could not reach" in res.output
+
+
+def test_review_tools_in_allowed_tools():
+    from ff.services.llm.tools import ALLOWED_TOOLS, TOOL_SCHEMAS
+
+    expected = {"review_trade", "review_waiver", "review_lineup"}
+    assert expected.issubset(set(ALLOWED_TOOLS))
+
+    by_name = {schema["name"]: schema for schema in TOOL_SCHEMAS}
+    trade_props = by_name["review_trade"]["parameters"]["properties"]
+    assert {"give", "get", "partner", "market", "fc_only", "mode"}.issubset(trade_props)
+    assert by_name["review_trade"]["parameters"]["required"] == ["give", "get"]
+
+    waiver_props = by_name["review_waiver"]["parameters"]["properties"]
+    assert {"add", "drop", "bid", "team", "mode"}.issubset(waiver_props)
+    assert by_name["review_waiver"]["parameters"]["required"] == ["add"]
+
+    lineup_props = by_name["review_lineup"]["parameters"]["properties"]
+    assert {"team", "week", "season"}.issubset(lineup_props)
+
+
+def test_dispatch_review_trade_waiver_lineup(
+    fake_clients,
+    league,
+    rosters_raw,
+    users_raw,
+    players_meta,
+    multi_market_book,
+    trending,
+    traded_picks,
+):
+    from ff.qa import run_qa
+    from ff.services.llm.dispatcher import dispatch_tool
+    from ff.sleeper import build_rosters
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        name="Test Dynasty",
+        format=detect_format(league),
+        username="alice",
+        user_id="userA",
+    )
+    rosters = build_rosters(rosters_raw, users_raw)
+    now = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    weekly = WeeklyContext(
+        as_of=now,
+        players={
+            pid: WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=now + timedelta(days=1),
+                source="fixture",
+            )
+            for pid in rosters[0].player_ids
+        },
+    )
+    ctx = {
+        "config": cfg,
+        "value_book": multi_market_book,
+        "rosters": rosters,
+        "players_meta": players_meta,
+        "roster_positions": league["roster_positions"],
+        "scoring": league["scoring_settings"],
+        "projections": {
+            "7564": {"rec": 8, "rec_yd": 100, "rec_td": 1},
+            "9221": {"rush_yd": 90, "rush_td": 1},
+        },
+        "weekly": weekly,
+        "season": "2026",
+        "week": 1,
+        "state": {"season": "2026", "season_type": "regular", "week": 1},
+        "trending": trending,
+        "league": league,
+        "fab_claims": [],
+        "traded_picks": traded_picks,
+        "standings": [],
+    }
+
+    trade_res = dispatch_tool(
+        "review_trade",
+        {
+            "give": ["Jahmyr Gibbs"],
+            "get": ["Bijan Robinson"],
+            "partner": "Gridiron Kings",
+        },
+        ctx,
+    )
+    trade_review = DecisionReview.model_validate(trade_res)
+    assert trade_review.action == "trade"
+    assert [f.check_id for f in trade_review.findings] == list(TRADE_CHECK_IDS)
+    assert run_qa("review", review=trade_review).passed
+
+    fc_trade_res = dispatch_tool(
+        "review_trade",
+        {
+            "give": ["Jahmyr Gibbs"],
+            "get": ["Bijan Robinson"],
+            "fc_only": True,
+            "mode": "contend",
+        },
+        ctx,
+    )
+    fc_trade_review = DecisionReview.model_validate(fc_trade_res)
+    assert fc_trade_review.action == "trade"
+    assert run_qa("review", review=fc_trade_review).passed
+
+    waiver_res = dispatch_tool(
+        "review_waiver",
+        {"add": "Rome Odunze", "drop": "Test Kicker", "bid": 15},
+        ctx,
+    )
+    waiver_review = DecisionReview.model_validate(waiver_res)
+    assert waiver_review.action == "waiver"
+    assert [f.check_id for f in waiver_review.findings] == list(WAIVER_CHECK_IDS)
+    assert run_qa("review", review=waiver_review).passed
+
+    lineup_res = dispatch_tool("review_lineup", {}, ctx)
+    lineup_review = DecisionReview.model_validate(lineup_res)
+    assert lineup_review.action == "lineup"
+    assert [f.check_id for f in lineup_review.findings] == list(LINEUP_CHECK_IDS)
+    assert run_qa("review", review=lineup_review).passed
+
+
+def test_dispatch_review_with_lazy_analysis_ctx(fake_clients, league):
+    from ff.cli import SleeperClient, _analysis_ctx
+    from ff.qa import run_qa
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        name="Test Dynasty",
+        format=detect_format(league),
+        username="alice",
+        user_id="userA",
+    )
+    ctx = _analysis_ctx(cfg, SleeperClient())
+
+    for tool_name, kw in (
+        ("review_trade", {"give": ["Jahmyr Gibbs"], "get": ["Bijan Robinson"], "market": "ktc"}),
+        ("review_waiver", {"add": "Rome Odunze", "bid": 15, "team": "Gridiron Kings"}),
+        ("review_lineup", {}),
+        ("review_lineup", {"week": 5}),
+    ):
+        res = dispatch_tool(tool_name, kw, ctx)
+        parsed = DecisionReview.model_validate(res)
+        assert run_qa("review", review=parsed).passed
+        assert run_qa("ask", tool_name=tool_name, result=res, query="review check").passed
+
