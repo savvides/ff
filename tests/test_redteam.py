@@ -507,6 +507,7 @@ def test_review_trade_offer_realism_and_partner_fit() -> None:
         _player("213", "Youth Stash", "WR", 5000, secondary=5000, redraft=2500, age=21.0),
         _player("214", "Sec Skew", "WR", 5100, secondary=4200, redraft=5100),
         _player("215", "Offseason Vet", "WR", 4500, secondary=4500, redraft=5500, age=27.0),
+        _player("216", "Overpay Target", "WR", 4200, secondary=4200, redraft=4200, age=24.0),
     ]
     book = _base_book(extra)
     roster = _base_roster()
@@ -602,6 +603,35 @@ def test_review_trade_offer_realism_and_partner_fit() -> None:
         pick_attributions=[("give", 1, "2027 1st (Early)")],
     )
     assert _finding(rev_partner_headwind, "offer_realism").severity == "RISK"
+
+    # Overpaying >= 10% FC in partner's favor with aligned partner -> WATCH with non-contradictory summary
+    rev_overpay = _run_trade_review(
+        get_tokens=["Overpay Target"],
+        give_tokens=["Alpha WR"],
+        book=book,
+        my_roster=roster,
+        my_window=_win(),
+        partner_window=_win(2),
+        players_meta=meta,
+    )
+    or_overpay = _finding(rev_overpay, "offer_realism")
+    assert or_overpay.severity == "WATCH"
+    assert "partner's favor" in or_overpay.summary.lower()
+    assert "within threshold" not in or_overpay.summary.lower()
+
+    rev_overpay_no_partner = _run_trade_review(
+        get_tokens=["Overpay Target"],
+        give_tokens=["Alpha WR"],
+        book=book,
+        my_roster=roster,
+        my_window=_win(),
+        partner_window=None,
+        players_meta=meta,
+    )
+    or_overpay_np = _finding(rev_overpay_no_partner, "offer_realism")
+    assert or_overpay_np.severity == "WATCH"
+    assert "partner's favor" in or_overpay_np.summary.lower()
+    assert "within threshold" not in or_overpay_np.summary.lower()
 
 
 def test_review_trade_strategy_window_branches() -> None:
@@ -959,6 +989,38 @@ def test_review_trade_pick_sensitivity_bubble_flip_and_generic() -> None:
         pick_attributions=[("give", 4, "2027 1st (Late)")],
     )
     assert _finding(rev_outgoing_bubble, "pick_sensitivity").severity == "RISK"
+
+    # 7) Mixed unattributed generic + attributed exact same-round picks:
+    #    First pick ("2027 1st") must NOT steal Lock Team's ("2027 1st (Early)") attribution -> generic pick flagged WATCH
+    rev_mixed_generic = _run_trade_review(
+        get_tokens=["2027 1st", "2027 1st (Early)"],
+        give_tokens=["Patrick Mahomes"],
+        book=book,
+        my_roster=roster,
+        my_window=_win(),
+        partner_window=_win(2),
+        players_meta=meta,
+        standings=bubble_standings,
+        pick_attributions=[("get", 3, "2027 1st (Early)")],
+    )
+    ps_mixed = _finding(rev_mixed_generic, "pick_sensitivity")
+    assert ps_mixed.severity == "WATCH"
+    assert any("unattributed generic pick" in ev for ev in ps_mixed.evidence)
+
+    # 8) Mixed unattributed Late + attributed bubble Early same-round picks:
+    #    First pick ("2027 1st (Late)") must NOT steal Bubble Team's ("2027 1st (Early)") attribution -> RISK flip!
+    rev_mixed_late_early = _run_trade_review(
+        get_tokens=["2027 1st (Late)", "2027 1st (Early)"],
+        give_tokens=["Caleb Williams"],
+        book=book,
+        my_roster=roster,
+        my_window=_win(),
+        partner_window=_win(2),
+        players_meta=meta,
+        standings=bubble_standings,
+        pick_attributions=[("get", 2, "2027 1st (Early)")],
+    )
+    assert _finding(rev_mixed_late_early, "pick_sensitivity").severity == "RISK"
 
 
 def test_review_trade_news_injury_and_degraded_feed_precedence() -> None:

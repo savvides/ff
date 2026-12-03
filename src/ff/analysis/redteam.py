@@ -328,9 +328,11 @@ def _check_trade_offer_realism(
 
     if partner_window is None or verdict.status == "FAIL":
         evidence = []
+        fc_loss_fail = False
         if verdict.status == "FAIL":
             sec_label = verdict.secondary_label or "Secondary"
             if evaluation.delta <= 0 and fc_pct >= verdict.threshold_pct:
+                fc_loss_fail = True
                 evidence.append(
                     f"Offer fails {verdict.threshold_pct:.0f}% rule in partner's favor (FC {evaluation.delta:+,}, {fc_pct:.1f}%)"
                 )
@@ -342,11 +344,27 @@ def _check_trade_offer_realism(
                 )
         if partner_window is None:
             evidence.append("Partner window omitted (--partner not specified); partner fit unverified")
-        summary = (
-            "Secondary market failed 10% parity rule while FC is within threshold."
-            if partner_window is not None
-            else "Partner omitted; acceptance realism beyond raw value is unverified."
-        )
+            if fc_loss_fail:
+                summary = (
+                    f"Partner omitted; offer fails {verdict.threshold_pct:.0f}% rule in partner's favor."
+                )
+            elif verdict.status == "FAIL":
+                summary = (
+                    f"Partner omitted; {verdict.secondary_label or 'Secondary market'} failed "
+                    f"{verdict.threshold_pct:.0f}% parity rule while FC is within threshold."
+                )
+            else:
+                summary = "Partner omitted; acceptance realism beyond raw value is unverified."
+        elif fc_loss_fail:
+            summary = (
+                f"Offer fails {verdict.threshold_pct:.0f}% rule in partner's favor "
+                "(partner likely accepts, verify overpay)."
+            )
+        else:
+            summary = (
+                f"{verdict.secondary_label or 'Secondary market'} failed "
+                f"{verdict.threshold_pct:.0f}% parity rule while FC is within threshold."
+            )
         return ReviewFinding(
             check_id="offer_realism",
             dimension="Acceptance & Partner Fit",
@@ -627,10 +645,16 @@ def _normalize_attr_side(side_label: str) -> str:
     return low
 
 
-def _parse_pick_parts(asset: Asset) -> Tuple[Optional[str], Optional[int], Optional[str], bool]:
+def _canonical_pick_key(asset: Asset) -> str:
     id_key = normalize_pick(asset.id) or ""
     name_key = normalize_pick(asset.name) or ""
-    key = name_key if re.search(r"(pick \d+\.\d+|early|mid|late)$", name_key) else (id_key or name_key)
+    if re.search(r"(pick \d+\.\d+|early|mid|late)$", name_key):
+        return name_key
+    return id_key or name_key
+
+
+def _parse_pick_parts(asset: Asset) -> Tuple[Optional[str], Optional[int], Optional[str], bool]:
+    key = _canonical_pick_key(asset)
     slot_m = re.match(r"^(20\d{2}) pick (\d+)\.\d+$", key)
     if slot_m:
         return slot_m.group(1), int(slot_m.group(2)), None, True
@@ -656,31 +680,49 @@ def _match_side_attributions(
     matched: Dict[int, Tuple[int, Optional[str]]] = {}
     used_attrs: Set[int] = set()
     pick_indices = [idx for idx, a in enumerate(side_assets) if a.is_pick]
+    parsed_entries = [
+        (orig_rid, tok_or_tier, normalize_pick(tok_or_tier) if tok_or_tier else None)
+        for orig_rid, tok_or_tier in entries
+    ]
 
-    # Pass 1: exact normalized pick key or (season, round) match for full pick tokens.
+    # Pass 1: exact normalized pick key across all picks before any loose fallback.
     for a_idx in pick_indices:
-        a = side_assets[a_idx]
-        a_norm = normalize_pick(a.id) or normalize_pick(a.name)
-        a_season, a_rnd, _, _ = _parse_pick_parts(a)
-        for e_idx, (orig_rid, tok_or_tier) in enumerate(entries):
-            if e_idx in used_attrs or not tok_or_tier:
-                continue
-            e_norm = normalize_pick(tok_or_tier)
-            if not e_norm:
+        a_norm = _canonical_pick_key(side_assets[a_idx])
+        if not a_norm:
+            continue
+        for e_idx, (orig_rid, tok_or_tier, e_norm) in enumerate(parsed_entries):
+            if e_idx in used_attrs or not e_norm:
                 continue
             if e_norm == a_norm:
                 matched[a_idx] = (orig_rid, tok_or_tier)
                 used_attrs.add(e_idx)
                 break
+
+    # Pass 2: (season, round) fallback for remaining unmatched picks and full pick tokens
+    # (preferring tier-compatible matches when an explicit tier differs).
+    for a_idx in pick_indices:
+        if a_idx in matched:
+            continue
+        a_season, a_rnd, a_tier, _ = _parse_pick_parts(side_assets[a_idx])
+        if a_season is None or a_rnd is None:
+            continue
+        for e_idx, (orig_rid, tok_or_tier, e_norm) in enumerate(parsed_entries):
+            if e_idx in used_attrs or not e_norm:
+                continue
             e_m = re.match(r"^(20\d{2}) (\d+)(?: (early|mid|late))?$", e_norm)
-            if e_m and a_season == e_m.group(1) and a_rnd == int(e_m.group(2)):
+            if not e_m:
+                continue
+            e_season, e_rnd, e_tier = e_m.group(1), int(e_m.group(2)), e_m.group(3)
+            if a_season == e_season and a_rnd == e_rnd and (
+                e_tier is None or a_tier is None or a_tier == e_tier
+            ):
                 matched[a_idx] = (orig_rid, tok_or_tier)
                 used_attrs.add(e_idx)
                 break
 
-    # Pass 2: match bare tiers ("early"/"mid"/"late") or None positionally to remaining picks.
-    for e_idx, (orig_rid, tok_or_tier) in enumerate(entries):
-        if e_idx in used_attrs:
+    # Pass 3: match bare tiers ("early"/"mid"/"late") or None positionally to remaining picks.
+    for e_idx, (orig_rid, tok_or_tier, e_norm) in enumerate(parsed_entries):
+        if e_idx in used_attrs or e_norm:
             continue
         tok_low = tok_or_tier.strip().lower() if tok_or_tier else None
         for a_idx in pick_indices:
