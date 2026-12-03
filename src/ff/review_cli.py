@@ -507,11 +507,12 @@ def review_waiver_cmd(
     week_num = cli._current_week(state)
     proj: Optional[Dict[str, Dict[str, Any]]] = None
     weekly: Optional[WeeklyContext] = None
+    extra_gaps: List[str] = []
     if (
         league.get("season_type", "regular") == "regular"
         and str(state.get("season") or cfg.season) == season_str
     ):
-        proj, weekly, players_meta, _ = _fetch_weekly_bundle(
+        proj, weekly, players_meta, weekly_gaps = _fetch_weekly_bundle(
             sc=sc,
             cfg=cfg,
             target=target,
@@ -521,6 +522,12 @@ def review_waiver_cmd(
             week_val=week_num,
             attempt_weekly=True,
             require_proj_for_weekly=True,
+        )
+        is_offseason = season_phase.phase.startswith("offseason")
+        extra_gaps.extend(
+            g
+            for g in weekly_gaps
+            if not (is_offseason and g.startswith("No projections published"))
         )
 
     add_pid = _resolve_player_id(add, book, players_meta)
@@ -570,6 +577,9 @@ def review_waiver_cmd(
         season=season_str,
         week=week_num,
     )
+    if extra_gaps:
+        merged_gaps = list(dict.fromkeys([*review.data_gaps, *extra_gaps]))
+        review = review.model_copy(update={"data_gaps": merged_gaps})
     _emit_review(review, json_output=json_output)
 
 
@@ -693,8 +703,9 @@ def review_lineup_cmd(
             season_phase=detect_season_phase(state),
         )
         my_window = next((w for w in windows if w.roster_id == target.roster_id), None)
-    except requests.exceptions.RequestException:
+    except requests.exceptions.RequestException as exc:
         my_window = None
+        extra_gaps.append(f"Team competitive window unavailable: {exc}")
 
     active_pids = [
         pid

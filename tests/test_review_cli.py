@@ -700,5 +700,247 @@ def test_dispatch_review_handles_unreachable_state_week(
     waiver_res = dispatch_tool("review_waiver", {"add": "Rome Odunze"}, ctx)
     waiver_parsed = DecisionReview.model_validate(waiver_res)
     assert run_qa("review", review=waiver_parsed).passed
+    assert any("Weekly schedule/availability feed unavailable" in g for g in waiver_parsed.data_gaps)
+
+
+def test_review_waiver_cli_load_weekly_failure_records_data_gap(fake_clients, league, monkeypatch):
+    _setup_cli(league, monkeypatch)
+
+    def broken_weekly(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("schedule down")
+
+    monkeypatch.setattr(cli_mod, "load_weekly", broken_weekly)
+    res = runner.invoke(
+        app,
+        ["review", "waiver", "--add", "Rome Odunze", "--drop", "Test Kicker", "--json"],
+    )
+    assert res.exit_code == 0, res.output
+    review = DecisionReview.model_validate(json.loads(res.stdout))
+    assert any(
+        "Weekly schedule/availability feed unavailable" in g and "schedule down" in g
+        for g in review.data_gaps
+    )
+
+
+def test_review_waiver_cli_offseason_empty_projections_suppressed(fake_clients, league, monkeypatch):
+    _setup_cli(league, monkeypatch)
+
+    class EmptyProj:
+        def week(self, season, week, positions=None, *, fresh=False):
+            return {}
+
+    monkeypatch.setattr(cli_mod, "ProjectionsClient", lambda *a, **k: EmptyProj())
+    orig_sc_cls = cli_mod.SleeperClient
+
+    def offseason_sleeper(*a, **k):
+        inst = orig_sc_cls(*a, **k)
+        inst.state = lambda sport="nfl", *, fresh=False: {"season": "2026", "season_type": "off"}
+        return inst
+
+    monkeypatch.setattr(cli_mod, "SleeperClient", offseason_sleeper)
+    res_off = runner.invoke(app, ["review", "waiver", "--add", "Rome Odunze", "--json"])
+    assert res_off.exit_code == 0, res_off.output
+    rev_off = DecisionReview.model_validate(json.loads(res_off.stdout))
+    assert not any("No projections published" in g for g in rev_off.data_gaps)
+
+    def regular_sleeper(*a, **k):
+        inst = orig_sc_cls(*a, **k)
+        inst.state = lambda sport="nfl", *, fresh=False: {
+            "season": "2026",
+            "season_type": "regular",
+            "week": 1,
+        }
+        return inst
+
+    monkeypatch.setattr(cli_mod, "SleeperClient", regular_sleeper)
+    res_reg = runner.invoke(app, ["review", "waiver", "--add", "Rome Odunze", "--json"])
+    assert res_reg.exit_code == 0, res_reg.output
+    rev_reg = DecisionReview.model_validate(json.loads(res_reg.stdout))
+    assert any("No projections published" in g for g in rev_reg.data_gaps)
+
+
+def test_review_lineup_window_request_exception_records_data_gap(
+    fake_clients,
+    league,
+    rosters_raw,
+    users_raw,
+    players_meta,
+    multi_market_book,
+    monkeypatch,
+):
+    from ff.services.llm.dispatcher import dispatch_tool
+    from ff.sleeper import build_rosters
+
+    _setup_cli(league, monkeypatch)
+
+    def boom_windows(*args, **kwargs):
+        raise requests.exceptions.ConnectionError("windows down")
+
+    monkeypatch.setattr(cli_mod, "_league_windows", boom_windows)
+    res = runner.invoke(app, ["review", "lineup", "--json"])
+    assert res.exit_code == 0, res.output
+    cli_rev = DecisionReview.model_validate(json.loads(res.stdout))
+    assert any("Team competitive window unavailable" in g and "windows down" in g for g in cli_rev.data_gaps)
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        name="Test Dynasty",
+        format=detect_format(league),
+        username="alice",
+        user_id="userA",
+    )
+    rosters = build_rosters(rosters_raw, users_raw)
+    now = datetime(2026, 9, 1, tzinfo=timezone.utc)
+    weekly = WeeklyContext(
+        as_of=now,
+        players={
+            pid: WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(days=1), source="fixture")
+            for pid in rosters[0].player_ids
+        },
+    )
+
+    class BoomWindowCtx(dict):
+        pass
+
+    ctx = BoomWindowCtx(
+        {
+            "config": cfg,
+            "value_book": multi_market_book,
+            "rosters": rosters,
+            "players_meta": players_meta,
+            "roster_positions": league["roster_positions"],
+            "scoring": league["scoring_settings"],
+            "projections": {"7564": {"rec": 8, "rec_yd": 100, "rec_td": 1}},
+            "weekly": weekly,
+            "season": "2026",
+            "week": 1,
+            "state": {"season": "2026", "season_type": "regular", "week": 1},
+            "league": league,
+        }
+    )
+    monkeypatch.setattr(
+        "ff.services.llm.dispatcher._target_window_for_roster",
+        lambda *a, **k: (_ for _ in ()).throw(requests.exceptions.ConnectionError("windows down")),
+    )
+    disp_rev = DecisionReview.model_validate(dispatch_tool("review_lineup", {}, ctx))
+    assert any("Team competitive window unavailable" in g and "windows down" in g for g in disp_rev.data_gaps)
+
+
+def test_dispatch_review_lineup_then_waiver_same_team_refreshes_candidates(
+    fake_clients,
+    league,
+    players_meta,
+    monkeypatch,
+):
+    from ff.cli import SleeperClient, _analysis_ctx
+    from ff.qa import run_qa
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    snapshot_calls = []
+
+    class SnapshotProjections:
+        def week(self, season, week, positions=None, *, fresh=False):
+            return {
+                "7564": {"rec": 8},
+                "9221": {"rec": 4},
+            }
+
+        def snapshot(self, season, week, positions=None, *, fresh=False):
+            snapshot_calls.append((season, week))
+            return (
+                {
+                    "7564": {"rec": 8},
+                    "9221": {"rec": 4},
+                    "5555": {"rec": 10},
+                },
+                {"5555": players_meta["5555"]},
+            )
+
+    monkeypatch.setattr(cli_mod, "ProjectionsClient", lambda *a, **k: SnapshotProjections())
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        name="Test Dynasty",
+        format=detect_format(league),
+        username="alice",
+        user_id="userA",
+    )
+    ctx = _analysis_ctx(cfg, SleeperClient())
+
+    lineup_res = dispatch_tool("review_lineup", {}, ctx)
+    lineup_parsed = DecisionReview.model_validate(lineup_res)
+    assert run_qa("review", review=lineup_parsed).passed
+    assert ctx["weekly_has_candidates"] is False
+    assert "5555" not in ctx["weekly"].players
+    assert snapshot_calls == []
+
+    waiver_res = dispatch_tool(
+        "review_waiver",
+        {"add": "Rome Odunze", "drop": "Jahmyr Gibbs", "bid": 15},
+        ctx,
+    )
+    waiver_parsed = DecisionReview.model_validate(waiver_res)
+    assert run_qa("review", review=waiver_parsed).passed
+    assert ctx["weekly_has_candidates"] is True
+    assert len(snapshot_calls) == 1
+    assert "5555" in ctx["weekly"].players
+    assert ctx["weekly"].players["5555"].game_status != "unknown"
+    drop_cost = next(f for f in waiver_parsed.findings if f.check_id == "drop_opportunity_cost")
+    assert any("Weekly optimal lineup delta: +6.00 pts" in ev for ev in drop_cost.evidence)
+
+
+def test_dispatch_review_trade_ktc_fallback_has_no_none_leakage(
+    league,
+    rosters_raw,
+    users_raw,
+    players_meta,
+    multi_market_book,
+):
+    from ff.services.llm.dispatcher import dispatch_tool
+    from ff.sleeper import build_rosters
+    from ff.values import ValueBook
+
+    cfg = Config(
+        league_id="LG1",
+        season=2026,
+        name="Test Dynasty",
+        format=detect_format(league),
+        username="alice",
+        user_id="userA",
+    )
+    dp_book = ValueBook(
+        list(multi_market_book.assets),
+        fmt=cfg.format,
+        secondary_source="dp",
+        secondary_label="DynastyProcess",
+    )
+
+    def failing_fetcher(_market: str):
+        raise requests.exceptions.ConnectionError("ktc offline")
+
+    ctx = {
+        "config": cfg,
+        "value_book": dp_book,
+        "value_book_for_market": failing_fetcher,
+        "rosters": build_rosters(rosters_raw, users_raw),
+        "players_meta": players_meta,
+        "roster_positions": league["roster_positions"],
+        "league": league,
+        "state": {"season": "2026", "season_type": "regular", "week": 1},
+    }
+    res = dispatch_tool(
+        "review_trade",
+        {"give": ["Jahmyr Gibbs"], "get": ["Bijan Robinson"], "market": "ktc"},
+        ctx,
+    )
+    parsed = DecisionReview.model_validate(res)
+    joined = " ".join(
+        f.summary + " " + " ".join(f.evidence) for f in parsed.findings
+    ).lower()
+    assert "none unjudged" not in joined
+    assert "none consensus" not in joined
+    assert "none values" not in joined
+    assert "none unavailable" not in joined
 
 

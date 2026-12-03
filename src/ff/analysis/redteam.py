@@ -136,6 +136,24 @@ def _trade_subject(evaluation: TradeEvaluation, subject: Optional[str]) -> str:
     return f"Give: {give_str} -> Get: {get_str}"
 
 
+def _display_secondary_label(
+    evaluation: TradeEvaluation,
+    book: Optional[ValueBook] = None,
+    *,
+    verdict: Optional[OfferVerdict] = None,
+    fallback: str = "Secondary market",
+) -> str:
+    for raw in (
+        verdict.secondary_label if verdict is not None else None,
+        evaluation.secondary_label,
+        book.secondary_label if book is not None else None,
+    ):
+        label = (raw or "").strip()
+        if label and label.lower() != "none":
+            return label
+    return fallback
+
+
 def _secondary_missing(evaluation: TradeEvaluation, book: ValueBook) -> bool:
     sec_source = evaluation.effective_secondary_source() or book.secondary_source
     return (
@@ -155,7 +173,9 @@ def _check_trade_asset_resolution(
     gaps: List[str],
 ) -> ReviewFinding:
     sec_missing = _secondary_missing(evaluation, book)
-    sec_label = evaluation.secondary_label or book.secondary_label or "Secondary market"
+    sec_label = _display_secondary_label(evaluation, book)
+    sec_mid_label = _display_secondary_label(evaluation, book, fallback="secondary market")
+    sec_source = evaluation.effective_secondary_source() or book.secondary_source
 
     if evaluation.unresolved or not evaluation.side_a.assets or not evaluation.side_b.assets:
         evidence: List[str] = []
@@ -165,7 +185,16 @@ def _check_trade_asset_resolution(
             evidence.append("Receive side (side_a) is empty")
         if not evaluation.side_b.assets:
             evidence.append("Give side (side_b) is empty")
-        if not fc_only and sec_missing:
+        sides_empty = not evaluation.side_a.assets or not evaluation.side_b.assets
+        has_unpriced_asset = any(
+            a.secondary_value is None
+            for a in (*evaluation.side_a.assets, *evaluation.side_b.assets)
+        )
+        if (
+            not fc_only
+            and sec_missing
+            and (not sides_empty or sec_source in (None, "none") or has_unpriced_asset)
+        ):
             gaps.append(f"{sec_label} values unavailable or incomplete")
         return ReviewFinding(
             check_id="asset_resolution",
@@ -182,7 +211,7 @@ def _check_trade_asset_resolution(
             check_id="asset_resolution",
             dimension="Asset & Price Integrity",
             severity="UNKNOWN",
-            summary=f"Active market coverage incomplete ({sec_label} unjudged).",
+            summary=f"Active market coverage incomplete ({sec_mid_label} unjudged).",
             evidence=evidence,
         )
 
@@ -217,7 +246,8 @@ def _check_trade_value_edge(
     fc_pct = evaluation.pct_diff
     sec_delta = None if fc_only else evaluation.secondary_delta
     sec_pct = None if fc_only else evaluation.secondary_pct_diff
-    sec_label = evaluation.secondary_label or "Secondary"
+    sec_label = _display_secondary_label(evaluation)
+    sec_mid_label = _display_secondary_label(evaluation, fallback="secondary market")
     has_sec = sec_delta is not None and sec_pct is not None
     arb = evaluation.secondary_arbitrage_label() if has_sec else None
 
@@ -283,7 +313,7 @@ def _check_trade_value_edge(
             check_id="value_edge",
             dimension="Net Value & Market Consensus",
             severity="UNKNOWN",
-            summary=f"FantasyCalc is fair/favorable, but {sec_label} consensus is unavailable.",
+            summary=f"FantasyCalc is fair/favorable, but {sec_mid_label} consensus is unavailable.",
             evidence=evidence + [reason],
         )
 
@@ -362,8 +392,11 @@ def _check_trade_offer_realism(
     if partner_window is None or verdict.status == "FAIL":
         evidence = []
         fc_loss_fail = False
+        sec_label = _display_secondary_label(evaluation, verdict=verdict)
+        sec_mid_label = _display_secondary_label(
+            evaluation, verdict=verdict, fallback="secondary market"
+        )
         if verdict.status == "FAIL":
-            sec_label = verdict.secondary_label or "Secondary"
             if evaluation.delta <= 0 and fc_pct >= verdict.threshold_pct:
                 fc_loss_fail = True
                 evidence.append(
@@ -383,7 +416,7 @@ def _check_trade_offer_realism(
                 )
             elif verdict.status == "FAIL":
                 summary = (
-                    f"Partner omitted; {verdict.secondary_label or 'Secondary market'} failed "
+                    f"Partner omitted; {sec_mid_label} failed "
                     f"{verdict.threshold_pct:.0f}% parity rule while FC is within threshold."
                 )
             else:
@@ -395,7 +428,7 @@ def _check_trade_offer_realism(
             )
         else:
             summary = (
-                f"{verdict.secondary_label or 'Secondary market'} failed "
+                f"{sec_label} failed "
                 f"{verdict.threshold_pct:.0f}% parity rule while FC is within threshold."
             )
         return ReviewFinding(
@@ -1777,16 +1810,17 @@ def _check_waiver_fab_calibration(
         )
 
     if bid is not None and (bid < 0 or bid > remaining_fab):
-        msg = (
-            f"Negative FAAB bid (${bid}) is invalid"
-            if bid < 0
-            else f"Bid ${bid} exceeds remaining FAAB budget (${remaining_fab})"
-        )
+        if bid < 0:
+            msg = f"Negative FAAB bid (${bid}) is invalid"
+            summary = "Proposed FAAB bid is invalid (negative)."
+        else:
+            msg = f"Bid ${bid} exceeds remaining FAAB budget (${remaining_fab})"
+            summary = "Proposed FAAB bid exceeds remaining waiver budget."
         return ReviewFinding(
             check_id="fab_calibration",
             dimension="FAAB Budget & League Bid History",
             severity="BLOCKER",
-            summary="Proposed FAAB bid exceeds remaining waiver budget.",
+            summary=summary,
             evidence=[msg] + stats_evidence,
         )
 
@@ -2510,11 +2544,16 @@ def _check_lineup_points_left_on_bench(
             evidence=evidence,
         )
 
+    summary = (
+        f"No positive points left on bench (current {current_total:g} vs optimal {opt_total:g} pts)."
+        if current_total - opt_total >= 0.1
+        else f"Current lineup matches optimal projected value ({current_total:g} vs {opt_total:g} pts)."
+    )
     return ReviewFinding(
         check_id="points_left_on_bench",
         dimension="Current vs. Optimal Delta",
         severity="CLEAR",
-        summary=f"Current lineup matches optimal projected value ({current_total:g} vs {opt_total:g} pts).",
+        summary=summary,
         evidence=[],
     )
 

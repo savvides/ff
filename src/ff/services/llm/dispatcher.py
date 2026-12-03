@@ -785,7 +785,7 @@ def _strip_secondary_book(book: ValueBook) -> ValueBook:
         secondary_html="",
         secondary_map={},
         secondary_source="none",
-        secondary_label="none",
+        secondary_label="None",
         secondary_notes=list(book.secondary_notes),
     )
 
@@ -1131,6 +1131,7 @@ def _handle_review_waiver(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
 
     season_str = _ctx_season(ctx)
     week_num = _ctx_week(ctx)
+    extra_gaps: List[str] = []
     weekly_matches_target = (
         "weekly" in ctx
         and ctx["weekly"] is not None
@@ -1141,7 +1142,13 @@ def _handle_review_waiver(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
     )
     weekly: Optional[WeeklyContext] = ctx.get("weekly") if weekly_matches_target else None
     prepare = ctx.get("prepare_weekly")
-    if weekly is None and prepare is not None and league.get("season_type", "regular") == "regular":
+    needs_candidates = weekly is not None and not ctx.get("weekly_has_candidates")
+    if (
+        (weekly is None or needs_candidates)
+        and prepare is not None
+        and league.get("season_type", "regular") == "regular"
+    ):
+        prior_weekly, prior_proj = weekly, proj
         ctx["weekly_candidates"] = True
         try:
             target = prepare(team)
@@ -1151,8 +1158,15 @@ def _handle_review_waiver(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
             rosters = list(ctx.get("rosters") or rosters)
             season_str = str(ctx.get("season") or season_str)
             week_num = int(ctx.get("week") or week_num)
-        except (ValueError, requests.exceptions.RequestException):
-            weekly = None
+        except (ValueError, requests.exceptions.RequestException) as exc:
+            weekly = prior_weekly
+            proj = prior_proj
+            msg = str(exc)
+            if not (
+                season_phase.phase.startswith("offseason")
+                and msg.startswith("No projections available")
+            ):
+                extra_gaps.append(f"Weekly schedule/availability feed unavailable: {msg}")
 
     add_pid = _resolve_player_id(add_token, book, players_meta)
     drop_pid = _resolve_player_id(drop_token, book, players_meta)
@@ -1201,6 +1215,9 @@ def _handle_review_waiver(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
         season=season_str,
         week=week_num,
     )
+    if extra_gaps:
+        merged_gaps = list(dict.fromkeys([*review.data_gaps, *extra_gaps]))
+        review = review.model_copy(update={"data_gaps": merged_gaps})
     return review.model_dump(mode="json")
 
 
@@ -1336,8 +1353,9 @@ def _handle_review_lineup(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dict[s
                     players_meta=players_meta,
                     season_phase=window.detect_season_phase(_ctx_state(ctx)),
                 )
-        except requests.exceptions.RequestException:
+        except requests.exceptions.RequestException as exc:
             my_window = None
+            extra_gaps.append(f"Team competitive window unavailable: {exc}")
 
     active_pids = [
         pid

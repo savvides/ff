@@ -519,6 +519,7 @@ def _prepare_weekly(ctx: _LazyContext, team: Optional[str]) -> Roster:
     ctx["weekly"], ctx["players_meta"] = load_weekly(
         sc, cfg.league_id, target, str(cfg.season), ctx["week"], ctx._get_league(), ctx["players_meta"], candidate_meta=candidates)
     ctx["weekly_team"] = str(target.roster_id)
+    ctx["weekly_has_candidates"] = bool(ctx.get("weekly_candidates"))
     return target
 
 

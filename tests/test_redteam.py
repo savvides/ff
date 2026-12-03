@@ -28,6 +28,7 @@ from ff.contracts import (
     NewsFlag,
     NewsItem,
     NewsReview,
+    OfferVerdict,
     PlayerNewsBrief,
     ReviewAction,
     ReviewFinding,
@@ -3354,6 +3355,193 @@ def test_review_lineup_waiver_upgrade_and_news() -> None:
         my_window=_win(),
     )
     assert rev_a.model_dump_json() == rev_b.model_dump_json()
+
+
+def test_review_trade_empty_side_no_spurious_gap_and_none_label_normalized() -> None:
+    roster = _base_roster()
+    meta = {pid: {"position": "WR", "status": "Active"} for pid in roster.player_ids}
+
+    # Empty receive side with a healthy DP book must NOT emit spurious DP unavailable gap.
+    rev_empty_dp = _run_trade_review(
+        get_tokens=[],
+        give_tokens=["Alpha WR"],
+        book=_base_book(secondary_source="dp"),
+        my_roster=roster,
+        my_window=_win(),
+        partner_window=_win(2),
+        players_meta=meta,
+    )
+    assert _finding(rev_empty_dp, "asset_resolution").severity == "BLOCKER"
+    assert not any("values unavailable or incomplete" in g for g in rev_empty_dp.data_gaps)
+
+    # Lowercase "none" and capitalized "None" secondary labels normalize cleanly (never "none unjudged").
+    for bad_label in ("none", "None", ""):
+        no_sec_book = ValueBook(
+            [a.model_copy(update={"secondary_value": None}) for a in _base_book().assets],
+            secondary_source="none",
+            secondary_label=bad_label,
+        )
+        rev_none_lbl = _run_trade_review(
+            get_tokens=["Beta WR"],
+            give_tokens=["Alpha WR"],
+            book=no_sec_book,
+            my_roster=roster,
+            my_window=_win(),
+            partner_window=_win(2),
+            players_meta=meta,
+            fc_only=False,
+        )
+        res_f = _finding(rev_none_lbl, "asset_resolution")
+        val_f = _finding(rev_none_lbl, "value_edge")
+        assert "none unjudged" not in res_f.summary.lower()
+        assert "none consensus" not in val_f.summary.lower()
+        assert "secondary market" in res_f.summary.lower()
+        assert "secondary market" in val_f.summary.lower()
+        assert all(
+            "none values" not in g.lower() and "none unavailable" not in g.lower()
+            for g in rev_none_lbl.data_gaps
+        )
+
+    # Offer realism with verdict.secondary_label == "none" also normalizes cleanly.
+    dp_book = _base_book(secondary_source="dp")
+    ev, _ = analyze_trade(["Beta WR"], ["Alpha WR"], dp_book)
+    ev_none_lbl = ev.model_copy(update={"secondary_label": "none"})
+    verdict_none_fail = OfferVerdict(
+        status="FAIL",
+        threshold_pct=10.0,
+        secondary_source="dp",
+        secondary_label="none",
+        fc_pct=0.0,
+        secondary_pct=18.0,
+        reasons=["failed"],
+    )
+    rev_offer = review_trade(
+        evaluation=ev_none_lbl,
+        verdict=verdict_none_fail,
+        book=dp_book,
+        my_roster=roster,
+        my_window=_win(),
+        season_phase=_phase(),
+        roster_positions=_SF_SLOTS,
+        players_meta=meta,
+        news_review=_clean_news(["101", "102"]),
+        partner_window=_win(2),
+    )
+    offer_f = _finding(rev_offer, "offer_realism")
+    assert not offer_f.summary.lower().startswith("none ")
+    assert "secondary market" in offer_f.summary.lower()
+
+
+def test_review_waiver_negative_fab_bid_wording() -> None:
+    book = _base_book([_player("341", "High Demand WR", "WR", 1700, secondary=1700, redraft=1700)])
+    meta = {
+        a.id: {"full_name": a.name, "position": a.position, "status": "Active", "age": a.age}
+        for a in book.assets
+        if not a.is_pick
+    }
+    roster = Roster(
+        roster_id=1,
+        team_name="FAAB Team",
+        player_ids=["101", "102", "103", "105", "106", "104", "108", "109"],
+        starters=["101", "102", "103", "105", "106", "104"],
+        fab_used=10,
+    )
+    rev_neg = _run_waiver_review(
+        add_token="High Demand WR",
+        drop_token="Deep Stash",
+        bid=-5,
+        target_roster=roster,
+        book=book,
+        players_meta=meta,
+        roster_positions=["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"],
+        my_window=_win(),
+        fab_claims=_waiver_claims(),
+    )
+    fab_f = _finding(rev_neg, "fab_calibration")
+    assert fab_f.severity == "BLOCKER"
+    assert fab_f.summary == "Proposed FAAB bid is invalid (negative)."
+
+
+def test_review_lineup_out_starter_higher_raw_projection_wording() -> None:
+    meta = _lineup_meta()
+    meta["wr_out"] = {"full_name": "Out WR", "position": "WR", "status": "Active", "injury_status": "Out"}
+    slots = ["QB", "RB", "WR", "FLEX", "BN"]
+    pids = ["qb1", "rb1", "wr1", "wr_out", "bn_wr"]
+    roster = Roster(
+        roster_id=1,
+        team_name="Out Starter Team",
+        player_ids=pids,
+        starters=["qb1", "rb1", "wr1", "wr_out"],
+    )
+    proj = {
+        "qb1": {"pass_yd": 250.0},  # 10.0
+        "rb1": {"rush_yd": 100.0},  # 10.0
+        "wr1": {"rec": 5.0, "rec_yd": 80.0},  # 13.0
+        "wr_out": {"rec": 6.0, "rec_yd": 60.0},  # 12.0 raw, but Out!
+        "bn_wr": {"rec": 4.0, "rec_yd": 40.0},  # 8.0 healthy replacement
+    }
+    wk = _lineup_weekly(
+        pids,
+        overrides={
+            "wr_out": WeeklyPlayer(
+                kickoff=_AS_OF + timedelta(hours=2),
+                game_status="scheduled",
+                injury_status="Out",
+                source="s",
+            )
+        },
+    )
+    rev = _run_lineup_review(
+        target_roster=roster,
+        roster_positions=slots,
+        players_meta=meta,
+        projections=proj,
+        weekly=wk,
+    )
+    plb = _finding(rev, "points_left_on_bench")
+    assert plb.severity == "CLEAR"
+    assert "matches optimal projected value" not in plb.summary
+    assert plb.summary == "No positive points left on bench (current 45 vs optimal 41 pts)."
+
+    # Tiny negative diff (< 0.1) still says "matches optimal projected value".
+    base_pids = ["qb1", "rb1", "wr1", "wr2", "bn_wr"]
+    base_proj = {
+        "qb1": {"pass_yd": 250.0},
+        "rb1": {"rush_yd": 100.0},
+        "wr1": {"rec": 5.0, "rec_yd": 80.0},
+        "wr2": {"rec": 4.0, "rec_yd": 60.0},
+        "bn_wr": {"rec": 1.0, "rec_yd": 10.0},
+    }
+    cur_roster = Roster(
+        roster_id=1,
+        team_name="Tiny",
+        player_ids=base_pids,
+        starters=["qb1", "rb1", "wr1", "wr2"],
+    )
+    opt_tiny_neg = optimal_lineup(
+        cur_roster,
+        base_proj,
+        _LINEUP_SCORING,
+        slots,
+        meta,
+        season="2026",
+        week=7,
+        weekly=_lineup_weekly(base_pids),
+        contingencies=False,
+    )
+    opt_tiny_neg.slots[-1].points = round(opt_tiny_neg.slots[-1].points - 0.05, 2)
+    cur_info = projected_points(cur_roster, base_proj, _LINEUP_SCORING, meta)
+    rev_tiny_neg = _run_lineup_review(
+        target_roster=cur_roster,
+        roster_positions=slots,
+        players_meta=meta,
+        optimal=opt_tiny_neg,
+        current_info=cur_info,
+        weekly=_lineup_weekly(base_pids),
+    )
+    plb_tiny = _finding(rev_tiny_neg, "points_left_on_bench")
+    assert plb_tiny.severity == "CLEAR"
+    assert "Current lineup matches optimal projected value" in plb_tiny.summary
 
 
 
