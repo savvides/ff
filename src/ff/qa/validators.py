@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ff.contracts import (
     ArbitrageMover,
@@ -19,6 +19,7 @@ from ff.contracts import (
     RosterAudit,
     RosterSlot,
     RosterValuation,
+    StandingProjection,
     TeamPicks,
     TeamWindow,
     TradeEvaluation,
@@ -1020,6 +1021,63 @@ def validate_rookie_mock(mock: MockDraftResult, rosters: Sequence[Roster]) -> Li
         name="Rookie Mock Illustrative Length Bound",
         passed=len_ok,
         message="" if len_ok else f"illustrative length ({len(mock.illustrative)}) exceeds bound ({max_picks})",
+    ))
+
+    return checks
+
+
+def _check_slot_odds_maps(odds_maps: Sequence[Dict[int, float]], label: str) -> List[QACheck]:
+    """Validate slot probability bounds and ~1.0 sum for non-empty distributions."""
+    probs_ok = all(0.0 <= prob <= 1.0 for m in odds_maps for prob in m.values())
+    sums_ok = all(abs(sum(m.values()) - 1.0) <= 0.02 for m in odds_maps if m)
+    return [
+        QACheck(
+            name=f"Standings {label} Odds In Range",
+            passed=probs_ok,
+            message="" if probs_ok else f"Standings {label.lower()} probability outside [0.0, 1.0]",
+        ),
+        QACheck(
+            name=f"Standings {label} Odds Sum Valid",
+            passed=sums_ok,
+            message="" if sums_ok else f"Non-empty {label.lower()} odds do not sum within 0.02 of 1.0",
+        ),
+    ]
+
+
+def validate_standings(
+    projections: Sequence[StandingProjection],
+    rosters: Sequence[Roster],
+) -> List[QACheck]:
+    """Validate simulated standings and draft-slot probability invariants."""
+    checks: List[QACheck] = []
+
+    valid_rids = {r.roster_id for r in rosters}
+    rids_ok = all(p.roster_id in valid_rids for p in projections)
+    checks.append(QACheck(
+        name="Standings Roster IDs Valid",
+        passed=rids_ok,
+        message="" if rids_ok else "StandingProjection references unknown roster_id",
+    ))
+
+    playoff_ok = all(0.0 <= p.playoff_odds <= 1.0 for p in projections)
+    checks.append(QACheck(
+        name="Standings Playoff Odds In Range",
+        passed=playoff_ok,
+        message="" if playoff_ok else "playoff_odds outside [0.0, 1.0]",
+    ))
+
+    checks.extend(_check_slot_odds_maps([p.slot_odds for p in projections], "Slot"))
+    checks.extend(_check_slot_odds_maps([p.later_slot_odds for p in projections], "Later Slot"))
+
+    lotto_101_ok = all(
+        abs(p.lottery_odds_101 - p.slot_odds.get(1, 0.0)) <= 1e-4
+        for p in projections
+        if p.lottery_odds_101 is not None
+    )
+    checks.append(QACheck(
+        name="Standings Lottery 1.01 Odds Consistent",
+        passed=lotto_101_ok,
+        message="" if lotto_101_ok else "lottery_odds_101 does not match slot_odds.get(1, 0.0)",
     ))
 
     return checks

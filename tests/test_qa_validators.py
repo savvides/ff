@@ -14,6 +14,7 @@ from ff.contracts import (
     RosterAudit,
     RosterSlot,
     RosterValuation,
+    StandingProjection,
     TeamContext,
     TeamPicks,
     TradeEvaluation,
@@ -679,3 +680,89 @@ def test_validate_rookie_mock_catches_invalid_invariants():
         }
     )
     assert any(not c.passed for c in validate_rookie_mock(too_many_picks, rosters))
+
+
+def test_validate_rookie_mock_round_split_outlooks():
+    from ff.contracts import PickOutlook, PickProspectOdds
+    from ff.qa.validators import validate_rookie_mock
+
+    mock, rosters = _sample_mock_draft()
+    r1_outlook = mock.pick_outlooks[0].model_copy(
+        update={
+            "round": 1,
+            "expected_slot": 1.4,
+            "slot_low": 1,
+            "slot_high": 2,
+            "slot_odds": {1: 0.6, 2: 0.4},
+        }
+    )
+    r2_outlook = PickOutlook(
+        season="2026",
+        round=2,
+        owner_roster_id=1,
+        owner_team="Team A",
+        original_roster_id=1,
+        original_team="Team A",
+        expected_slot=2.0,
+        slot_low=2,
+        slot_high=2,
+        slot_odds={2: 1.0},
+        prospects=[
+            PickProspectOdds(
+                prospect_key="p-3",
+                name="Gamma WR",
+                position="WR",
+                class_rank=3,
+                tier=2,
+                avail_pct=0.9,
+                taken_pct=0.5,
+            )
+        ],
+    )
+    round_split_mock = mock.model_copy(update={"pick_outlooks": [r1_outlook, r2_outlook]})
+    assert all(c.passed for c in validate_rookie_mock(round_split_mock, rosters))
+
+
+def test_validate_standings_checks_lottery_and_later_slot_odds():
+    from ff.qa.engine import VALIDATOR_MAP
+    from ff.qa.validators import validate_standings
+
+    assert VALIDATOR_MAP["standings"] is validate_standings
+
+    rosters = [Roster(roster_id=i, team_name=f"T{i}") for i in (1, 2)]
+    assert all(c.passed for c in validate_standings([], rosters))
+
+    good = [
+        StandingProjection(
+            roster_id=1, team_name="T1", exp_wins=4.0, playoff_odds=0.0,
+            draft_slot=1.4, slot_odds={1: 0.6, 2: 0.4},
+            later_draft_slot=2.0, later_slot_odds={2: 1.0}, lottery_odds_101=0.6,
+        ),
+        StandingProjection(
+            roster_id=2, team_name="T2", exp_wins=8.0, playoff_odds=1.0,
+            draft_slot=1.6, slot_odds={1: 0.4, 2: 0.6},
+            later_draft_slot=1.0, later_slot_odds={1: 1.0}, lottery_odds_101=0.4,
+        ),
+    ]
+    assert all(c.passed for c in validate_standings(good, rosters))
+
+    bad_odds = [good[0].model_copy(update={"later_slot_odds": {1: 0.5, 2: 0.1}}), good[1]]
+    assert not all(c.passed for c in validate_standings(bad_odds, rosters))
+
+    bad_101 = [good[0].model_copy(update={"lottery_odds_101": 0.25}), good[1]]
+    assert not all(c.passed for c in validate_standings(bad_101, rosters))
+
+    bad_rid = [good[0].model_copy(update={"roster_id": 99}), good[1]]
+    assert not all(c.passed for c in validate_standings(bad_rid, rosters))
+
+    bad_playoff = [good[0].model_copy(update={"playoff_odds": 1.2}), good[1]]
+    assert not all(c.passed for c in validate_standings(bad_playoff, rosters))
+
+    bad_slot_sum = [good[0].model_copy(update={"slot_odds": {1: 0.5, 2: 0.2}}), good[1]]
+    assert not all(c.passed for c in validate_standings(bad_slot_sum, rosters))
+
+    bad_slot_range = [good[0].model_copy(update={"slot_odds": {1: 1.1, 2: -0.1}}), good[1]]
+    assert not all(c.passed for c in validate_standings(bad_slot_range, rosters))
+
+    bad_later_range = [good[0].model_copy(update={"later_slot_odds": {1: -0.1, 2: 1.1}}), good[1]]
+    assert not all(c.passed for c in validate_standings(bad_later_range, rosters))
