@@ -43,6 +43,7 @@ from ff.analysis.trade import (
 from ff.analysis.waivers import waiver_targets
 from ff.analysis.window import (
     analyze_league_windows,
+    assess_toilet_bowl_incentive,
     detect_season_phase,
     evaluate_trade_filters,
 )
@@ -92,6 +93,7 @@ __all__ = [
     "precompute_starter_injuries",
     "detect_season_phase",
     "analyze_league_windows",
+    "assess_toilet_bowl_incentive",
     "evaluate_trade_filters",
 ]
 

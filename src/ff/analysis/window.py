@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+import re
 from statistics import median
 from typing import Any, Dict, FrozenSet, List, Literal, Optional, Sequence, Set, Tuple
 
@@ -12,11 +13,14 @@ from ff.contracts import (
     Asset,
     AssetDurationFlag,
     DecisionFilter,
+    DraftOrderRules,
     Roster,
     RosterValuation,
     SeasonPhase,
+    StandingProjection,
     TeamPicks,
     TeamWindow,
+    ToiletBowlIncentive,
     TradeEvaluation,
 )
 from ff.sleeper import player_name
@@ -302,6 +306,8 @@ def _asset_flags(
     effective_target: TargetMode,
     pivot_lean: Optional[PivotLean],
     is_dynasty: bool,
+    toilet_bowl: Optional[ToiletBowlIncentive] = None,
+    draft_order: Optional[DraftOrderRules] = None,
 ) -> List[AssetDurationFlag]:
     if not is_dynasty:
         return []
@@ -398,6 +404,18 @@ def _asset_flags(
             if gap_sell or age_sell:
                 sev: FlagSeverity = "HIGH" if a.id in optimal_starter_ids else "MODERATE"
                 detail = f"gap {gap:+.0f}%" if gap_sell and gap is not None else f"age {age:.0f} redraft points"
+                tb_hold = (
+                    is_in_season
+                    and toilet_bowl is not None
+                    and toilet_bowl.active
+                    and toilet_bowl.signal == "WIN_TOILET_BOWL"
+                    and (draft_order is None or draft_order.toilet_bowl_advances == "winner")
+                )
+                reason = (
+                    f"Win-now production ({detail}); hold through Weeks 15-17 toilet bowl for 1.01 lottery odds, or shop afterward."
+                    if tb_hold
+                    else f"Win-now production ({detail}) better liquidated for picks or younger core."
+                )
                 flags.append(
                     AssetDurationFlag(
                         player_id=a.id,
@@ -407,7 +425,7 @@ def _asset_flags(
                         value=a.value,
                         kind="SELL_POINTS",
                         severity=sev,
-                        reason=f"Win-now production ({detail}) better liquidated for picks or younger core.",
+                        reason=reason,
                     )
                 )
 
@@ -439,6 +457,180 @@ def _asset_flags(
     return flags
 
 
+def assess_toilet_bowl_incentive(
+    roster_id: int,
+    rosters: Sequence[Roster],
+    sim: Sequence[StandingProjection],
+    ledger: Optional[Sequence[TeamPicks]],
+    draft_order: Optional[DraftOrderRules],
+    *,
+    next_season: str,
+) -> Optional[ToiletBowlIncentive]:
+    """Assess Round 1 toilet-bowl lottery incentives for `roster_id`."""
+    if draft_order is None or draft_order.round1_mode != "toilet_bowl_lottery":
+        return None
+
+    roster_names: Dict[int, str] = {r.roster_id: r.team_name for r in rosters}
+    if ledger:
+        for tp in ledger:
+            if tp.team_name and tp.roster_id not in roster_names:
+                roster_names[tp.roster_id] = tp.team_name
+
+    # Reconciled own 1st ownership from pick_ledger (season == next_season, round == 1).
+    owns_own_first = True
+    own_first_owner: Optional[str] = None
+    if ledger:
+        for tp in ledger:
+            for pk in tp.picks:
+                if (
+                    str(pk.season) == str(next_season)
+                    and pk.round == 1
+                    and pk.original_roster_id == roster_id
+                ):
+                    if tp.roster_id == roster_id:
+                        owns_own_first = True
+                        own_first_owner = None
+                    else:
+                        owns_own_first = False
+                        own_first_owner = (
+                            tp.team_name
+                            or roster_names.get(tp.roster_id)
+                            or f"Team {tp.roster_id}"
+                        )
+
+    sim_by_id = {p.roster_id: p for p in sim}
+    if sim:
+        non_playoff_ids = {p.roster_id for p in sim if p.playoff_odds < 0.50}
+    else:
+        ordered = sorted(
+            rosters,
+            key=lambda r: (r.wins + 0.5 * r.ties, r.points_for, r.max_pf, -r.roster_id),
+            reverse=True,
+        )
+        non_playoff_ids = {r.roster_id for r in ordered[len(ordered) // 2 :]}
+
+    other_non_playoff_firsts: List[str] = []
+    if ledger:
+        my_tp = next((tp for tp in ledger if tp.roster_id == roster_id), None)
+        if my_tp is not None:
+            names_seen = [
+                pk.original_team
+                or roster_names.get(pk.original_roster_id)
+                or f"Team {pk.original_roster_id}"
+                for pk in my_tp.picks
+                if str(pk.season) == str(next_season)
+                and pk.round == 1
+                and pk.original_roster_id != roster_id
+                and pk.original_roster_id in non_playoff_ids
+            ]
+            other_non_playoff_firsts = list(dict.fromkeys(names_seen))
+
+    extra_txt = (
+        f" Also holds non-playoff {next_season} 1st(s): {', '.join(other_non_playoff_firsts)}."
+        if other_non_playoff_firsts
+        else ""
+    )
+
+    if not sim:
+        own_note = (
+            f"Owns own {next_season} 1st."
+            if owns_own_first
+            else f"Own {next_season} 1st belongs to {own_first_owner or 'another team'}."
+        )
+        return ToiletBowlIncentive(
+            active=False,
+            owns_own_first=owns_own_first,
+            own_first_owner=own_first_owner,
+            other_non_playoff_firsts=other_non_playoff_firsts,
+            signal="PLAYOFF_BOUND",
+            expected_r1_slot=None,
+            odds_101=None,
+            expected_later_slot=None,
+            summary=(
+                f"Pre-season: Round 1 uses toilet-bowl lottery (no regular-season games simulated yet). "
+                f"{own_note}{extra_txt}"
+            ),
+        )
+
+    proj = sim_by_id.get(roster_id)
+    expected_r1_slot = proj.draft_slot if proj is not None else None
+    odds_101 = (
+        proj.lottery_odds_101
+        if (proj is not None and proj.lottery_odds_101 is not None)
+        else (proj.slot_odds.get(1, 0.0) if (proj is not None and proj.slot_odds) else None)
+    )
+    expected_later_slot = proj.later_draft_slot if proj is not None else None
+
+    if proj is None or proj.playoff_odds >= 0.50:
+        odds_label = f"{proj.playoff_odds:.0%}" if proj is not None else "playoff-bound"
+        if other_non_playoff_firsts:
+            summary = (
+                f"Playoff-bound ({odds_label} odds); holds non-playoff {next_season} 1st(s) from "
+                f"{', '.join(other_non_playoff_firsts)} whose Round 1 slot tracks toilet-bowl finish."
+            )
+        else:
+            summary = (
+                f"Playoff-bound ({odds_label} odds); Round 1 lottery and toilet bowl do not affect your own pick."
+            )
+        return ToiletBowlIncentive(
+            active=False,
+            owns_own_first=owns_own_first,
+            own_first_owner=own_first_owner,
+            other_non_playoff_firsts=other_non_playoff_firsts,
+            signal="PLAYOFF_BOUND",
+            expected_r1_slot=expected_r1_slot,
+            odds_101=odds_101,
+            expected_later_slot=expected_later_slot,
+            summary=summary,
+        )
+
+    r1_txt = f"R1 exp {expected_r1_slot:.1f}" if expected_r1_slot is not None else "R1 lottery"
+    o101_txt = f" (1.01: {odds_101:.0%})" if odds_101 is not None else ""
+    later_txt = f", R2-4 exp {expected_later_slot:.1f}" if expected_later_slot is not None else ""
+    top_share = draft_order.lottery_weights[0] / sum(draft_order.lottery_weights)
+
+    if owns_own_first:
+        if draft_order.toilet_bowl_advances == "winner":
+            summary = (
+                f"Owns own {next_season} 1st ({r1_txt}{o101_txt}{later_txt}): winning in Weeks 15-17 "
+                f"toilet bowl boosts 1.01 odds (up to {top_share:.0%}) without hurting reverse-standings Rounds 2-4."
+                f"{extra_txt}"
+            )
+        else:
+            summary = (
+                f"Owns own {next_season} 1st ({r1_txt}{o101_txt}{later_txt}): losing advances in Weeks 15-17 "
+                f"toilet bowl for up to {top_share:.0%} 1.01 odds without hurting reverse-standings Rounds 2-4."
+                f"{extra_txt}"
+            )
+        return ToiletBowlIncentive(
+            active=True,
+            owns_own_first=True,
+            own_first_owner=None,
+            other_non_playoff_firsts=other_non_playoff_firsts,
+            signal="WIN_TOILET_BOWL",
+            expected_r1_slot=expected_r1_slot,
+            odds_101=odds_101,
+            expected_later_slot=expected_later_slot,
+            summary=summary,
+        )
+
+    owner_label = own_first_owner or "another team"
+    return ToiletBowlIncentive(
+        active=True,
+        owns_own_first=False,
+        own_first_owner=owner_label,
+        other_non_playoff_firsts=other_non_playoff_firsts,
+        signal="NO_OWN_FIRST",
+        expected_r1_slot=expected_r1_slot,
+        odds_101=odds_101,
+        expected_later_slot=expected_later_slot,
+        summary=(
+            f"Own {next_season} 1st belongs to {owner_label} ({r1_txt}{o101_txt}{later_txt}): "
+            f"toilet-bowl results boost their Round 1 lottery odds rather than yours.{extra_txt}"
+        ),
+    )
+
+
 def analyze_league_windows(
     rosters: List[Roster],
     valuations: List[RosterValuation],
@@ -452,6 +644,9 @@ def analyze_league_windows(
     window_mode: str = "auto",
     mode_override: Optional[str] = None,
     target_roster_id: Optional[int] = None,
+    draft_order: Optional[DraftOrderRules] = None,
+    season_sim: Optional[Sequence[StandingProjection]] = None,
+    next_season: Optional[str] = None,
 ) -> List[TeamWindow]:
     """Diagnose every team's competitive window, future equity, and duration flags."""
     if not rosters:
@@ -529,6 +724,13 @@ def analyze_league_windows(
 
     cut = max(1, (n_teams + 2) // 4)
     median_picks = float(median(pick_values)) if pick_ledger else None
+    resolved_next_season = next_season
+    if resolved_next_season is None and pick_ledger:
+        seasons_in_ledger = sorted({str(pk.season) for tp in pick_ledger for pk in tp.picks})
+        if seasons_in_ledger:
+            resolved_next_season = seasons_in_ledger[0]
+    if resolved_next_season is None:
+        resolved_next_season = str(date.today().year + 1)
 
     windows: List[TeamWindow] = []
     for i, r in enumerate(rosters):
@@ -550,6 +752,18 @@ def analyze_league_windows(
             window_mode,
             mode_override,
         )
+        tb_incentive = (
+            assess_toilet_bowl_incentive(
+                r.roster_id,
+                rosters,
+                season_sim or (),
+                pick_ledger,
+                draft_order,
+                next_season=resolved_next_season,
+            )
+            if is_dynasty
+            else None
+        )
         flags = _asset_flags(
             team_assets[i],
             starter_id_sets[i],
@@ -559,6 +773,8 @@ def analyze_league_windows(
             effective_target,
             pivot_lean,
             is_dynasty,
+            toilet_bowl=tb_incentive,
+            draft_order=draft_order,
         )
         windows.append(
             TeamWindow(
@@ -579,6 +795,7 @@ def analyze_league_windows(
                 pick_value=pick_values[i],
                 season_phase=season_phase,
                 flags=flags,
+                toilet_bowl=tb_incentive,
             )
         )
 
@@ -915,12 +1132,184 @@ def _seasonal_liquidity_filter(
     )
 
 
+_PICK_ORDINALS: Dict[str, int] = {
+    "1": 1, "1st": 1, "first": 1,
+    "2": 2, "2nd": 2, "second": 2,
+    "3": 3, "3rd": 3, "third": 3,
+    "4": 4, "4th": 4, "fourth": 4,
+    "5": 5, "5th": 5, "fifth": 5,
+    "6": 6, "6th": 6, "sixth": 6,
+    "7": 7, "7th": 7, "seventh": 7,
+    "8": 8, "8th": 8, "eighth": 8,
+    "9": 9, "9th": 9, "ninth": 9,
+}
+
+
+def _parse_pick_season_round(asset: Asset) -> Optional[Tuple[str, int]]:
+    """Extract `(season, round_num)` from a pick Asset's id or name."""
+    if not asset.is_pick:
+        return None
+    for raw in (asset.id, asset.name):
+        if not raw:
+            continue
+        s = raw.lower().strip()
+        ym = re.search(r"\b(20\d{2})\b", s)
+        if not ym:
+            continue
+        season = ym.group(1)
+        slot_m = re.search(r"\b([1-9])\.\d{1,2}\b", s)
+        if slot_m:
+            return season, int(slot_m.group(1))
+        rnd_m = re.search(r"\b(?:round\s*|r)([1-9])\b", s)
+        if rnd_m:
+            return season, int(rnd_m.group(1))
+        for part in (s[ym.end() :], s[: ym.start()]):
+            for tok in re.split(r"[\s()\[\],]+", part):
+                if tok in _PICK_ORDINALS:
+                    return season, _PICK_ORDINALS[tok]
+    return None
+
+
+def _is_explicitly_late_pick(asset: Asset) -> bool:
+    for raw in (asset.id, asset.name):
+        if raw and re.search(r"\blate\b", raw.lower()):
+            return True
+    return False
+
+
+def _toilet_bowl_filter(
+    evaluation: TradeEvaluation,
+    team_window: Optional[TeamWindow],
+    season_phase: SeasonPhase,
+    draft_order: Optional[DraftOrderRules],
+    non_playoff_roster_ids: Optional[Set[int]],
+    next_season: Optional[str],
+    give_first_origins: Optional[Set[int]],
+    get_first_origins: Optional[Set[int]],
+) -> Optional[DecisionFilter]:
+    if draft_order is None or draft_order.round1_mode != "toilet_bowl_lottery":
+        return None
+
+    tb = team_window.toilet_bowl if team_window is not None else None
+    is_tb_active = tb is not None and tb.active
+
+    get_pick_assets = [a for a in evaluation.side_a.assets if a.is_pick]
+    give_pick_assets = [a for a in evaluation.side_b.assets if a.is_pick]
+    get_picks = [_parse_pick_season_round(a) for a in get_pick_assets]
+    give_picks = [_parse_pick_season_round(a) for a in give_pick_assets]
+
+    def _is_next_r1(parsed: Optional[Tuple[str, int]]) -> bool:
+        return parsed is not None and parsed[1] == 1 and (next_season is None or parsed[0] == str(next_season))
+
+    give_early_capital = any(p is not None and p[1] in (1, 2) for p in give_picks)
+    give_next_r1 = any(_is_next_r1(p) for p in give_picks)
+
+    if give_first_origins is not None and team_window is not None:
+        giving_own_1st = team_window.roster_id in give_first_origins
+    else:
+        giving_own_1st = bool(tb is not None and tb.owns_own_first and give_next_r1)
+
+    np_ids = non_playoff_roster_ids or set()
+    if give_first_origins is not None or get_first_origins is not None:
+        moved_origins = (give_first_origins or set()) | (get_first_origins or set())
+        non_playoff_1st_moved = bool(np_ids & moved_origins)
+    else:
+        non_playoff_1st_moved = bool(np_ids) and any(
+            _is_next_r1(parsed) and not _is_explicitly_late_pick(asset)
+            for asset, parsed in [*zip(get_pick_assets, get_picks), *zip(give_pick_assets, give_picks)]
+        )
+
+    if not is_tb_active and not non_playoff_1st_moved:
+        return None
+
+    win_a, _ = _win_now_side(evaluation.side_a.assets)
+    win_b, _ = _win_now_side(evaluation.side_b.assets)
+    net_win_now = win_a - win_b
+    advances_winner = draft_order.toilet_bowl_advances == "winner"
+    season_label = next_season or "upcoming"
+
+    details: List[str] = [f"Net win-now shift: {net_win_now:+,d}"]
+    if tb is not None and tb.expected_r1_slot is not None:
+        odds_s = f", 1.01 {tb.odds_101:.0%}" if tb.odds_101 is not None else ""
+        later_s = f", R2-4 exp {tb.expected_later_slot:.1f}" if tb.expected_later_slot is not None else ""
+        details.append(f"Outlook: R1 exp {tb.expected_r1_slot:.1f}{odds_s}{later_s}")
+
+    signal: FilterSignal
+    summary: str
+
+    if is_tb_active and tb is not None and tb.signal == "WIN_TOILET_BOWL":
+        if giving_own_1st:
+            signal = "HEADWIND"
+            summary = f"Trading away your own {season_label} 1st removes your toilet-bowl lottery incentive."
+        elif advances_winner and net_win_now > 0:
+            if give_early_capital:
+                signal = "CAUTION"
+                summary = (
+                    "Adding short-term points improves toilet-bowl lottery odds, but surrendering a "
+                    "1st/2nd may outweigh the 1.01 gain."
+                )
+            else:
+                signal = "TAILWIND"
+                summary = (
+                    "Adding cheap short-term points boosts Weeks 15-17 toilet-bowl 1.01 lottery odds "
+                    "without hurting reverse-standings Rounds 2-4 picks."
+                )
+        elif not advances_winner and net_win_now > 0:
+            signal = "HEADWIND"
+            summary = "Adding short-term points risks advancing the wrong way in a loser-advances toilet bowl."
+        elif advances_winner and net_win_now < 0:
+            signal = "CAUTION"
+            summary = (
+                "Selling playable points weakens Weeks 15-17 toilet-bowl 1.01 lottery odds "
+                "(consider waiting until after Weeks 15-17)."
+            )
+        elif non_playoff_1st_moved:
+            signal = "NEUTRAL"
+            summary = "Non-playoff 1st in this deal tracks toilet-bowl finish rather than regular-season tanking."
+        else:
+            signal = "NEUTRAL"
+            summary = f"Minimal impact on Weeks 15-17 toilet-bowl lottery posture ({season_phase.label})."
+    elif is_tb_active and tb is not None and tb.signal == "NO_OWN_FIRST":
+        owner_label = tb.own_first_owner or "another team"
+        if advances_winner and net_win_now > 0:
+            signal = "HEADWIND"
+            summary = (
+                f"Buying short-term points boosts {owner_label}'s Round 1 lottery odds on your "
+                f"{season_label} 1st while hurting your Rounds 2-4 reverse-standings slot."
+            )
+        elif non_playoff_1st_moved:
+            signal = "NEUTRAL"
+            summary = (
+                f"Non-playoff 1st in this deal tracks toilet-bowl finish rather than regular-season "
+                f"standings (your own 1st belongs to {owner_label})."
+            )
+        else:
+            signal = "NEUTRAL"
+            summary = f"Your own {season_label} 1st belongs to {owner_label}; toilet-bowl wins do not aid your Round 1 slot."
+    else:
+        signal = "NEUTRAL"
+        summary = "Non-playoff 1st in this deal tracks the original team's toilet-bowl finish rather than regular-season tanking."
+
+    return DecisionFilter(
+        name="Toilet Bowl",
+        signal=signal,
+        summary=summary,
+        details=details,
+    )
+
+
 def evaluate_trade_filters(
     evaluation: TradeEvaluation,
     team_window: Optional[TeamWindow],
     season_phase: SeasonPhase,
+    *,
+    draft_order: Optional[DraftOrderRules] = None,
+    non_playoff_roster_ids: Optional[Set[int]] = None,
+    next_season: Optional[str] = None,
+    give_first_origins: Optional[Set[int]] = None,
+    get_first_origins: Optional[Set[int]] = None,
 ) -> List[DecisionFilter]:
-    """Evaluate Duration, RB Option Risk, and Seasonal Liquidity filters without mutating the trade."""
+    """Evaluate Duration, RB Option Risk, Seasonal Liquidity, and optional Toilet Bowl filters without mutating the trade."""
     if not evaluation.is_dynasty:
         msg = "Dynasty strategy filters do not apply to redraft leagues."
         return [
@@ -928,8 +1317,21 @@ def evaluate_trade_filters(
             DecisionFilter(name="RB Option Risk", signal="N/A", summary=msg),
             DecisionFilter(name="Seasonal Liquidity", signal="N/A", summary=msg),
         ]
-    return [
+    filters = [
         _duration_filter(evaluation, team_window),
         _rb_option_filter(evaluation, team_window, season_phase),
         _seasonal_liquidity_filter(evaluation, season_phase),
     ]
+    tb_filter = _toilet_bowl_filter(
+        evaluation,
+        team_window,
+        season_phase,
+        draft_order,
+        non_playoff_roster_ids,
+        next_season,
+        give_first_origins,
+        get_first_origins,
+    )
+    if tb_filter is not None:
+        filters.append(tb_filter)
+    return filters

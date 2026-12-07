@@ -26,13 +26,23 @@ DECLINE_AGE = {"RB": 27, "WR": 29, "TE": 30, "QB": 33}
 _GAP = 15.0  # % dynasty-vs-redraft gap that counts as a real premium
 _FUTURE_SHARE = 0.25  # share of dynasty value not backed by this season's production
 _YOUNG = {"QB": 26}  # default 24
+_TOILET_BOWL_MAX_COST = 2500
 
 
-def trade_stance(power_rank: Optional[int], num_teams: int,
-                 playoff_odds: Optional[float]) -> str:
-    """'seller', 'buyer' or 'hold'."""
+def trade_stance(
+    power_rank: Optional[int],
+    num_teams: int,
+    playoff_odds: Optional[float],
+    *,
+    toilet_bowl_signal: Optional[str] = None,
+) -> str:
+    """'seller', 'buyer', 'hold', or 'toilet_bowl'."""
     if playoff_odds is not None:
-        return "seller" if playoff_odds < 0.10 else "buyer" if playoff_odds >= 0.50 else "hold"
+        if playoff_odds < 0.10:
+            if toilet_bowl_signal == "WIN_TOILET_BOWL":
+                return "toilet_bowl"
+            return "seller"
+        return "buyer" if playoff_odds >= 0.50 else "hold"
     return {"rebuild": "seller", "contend": "buyer"}.get(detect_status(power_rank, num_teams), "hold")
 
 
@@ -49,7 +59,10 @@ def sell_candidates(assets: Iterable[Asset], stance: str, *,
         why = []
         decline = DECLINE_AGE.get(a.position or "")
         if decline and a.age is not None and a.age >= decline - 1:
-            why.append(f"age {a.age:.0f}, {a.position}s decline from about {decline}")
+            note = f"age {a.age:.0f}, {a.position}s decline from about {decline}"
+            if stance == "toilet_bowl":
+                note += " (needed for toilet bowl if starting; shop after Weeks 15-17)"
+            why.append(note)
         gap = value_redraft_gap(a, min_value)
         if stance == "seller" and gap is not None and gap <= -_GAP:
             premium = ((a.redraft_value or 0) - a.value) / a.value * 100
@@ -64,16 +77,21 @@ def buy_candidates(book: ValueBook, exclude: Set[str], stance: str, *,
                    min_value: int = 1500, limit: int = 8) -> List[Tuple[Asset, str]]:
     """(asset, why) to target, skipping ids in `exclude`. A seller wants young
     players whose price is mostly future value (a contender gives up few points
-    by moving them); a buyer wants production priced below its points."""
+    by moving them); a buyer wants production priced below its points; a
+    toilet-bowl team wants young future value plus affordable short-term points."""
     out: List[Tuple[Asset, float, str]] = []
     for a in book.assets:
         if a.is_pick or a.id in exclude or a.value < min_value or a.redraft_value is None:
             continue
         gap = value_redraft_gap(a, min_value)
         future = (a.value - a.redraft_value) / a.value
-        if stance == "seller" and future >= _FUTURE_SHARE and a.age is not None \
+        if stance in ("seller", "toilet_bowl") and future >= _FUTURE_SHARE and a.age is not None \
                 and a.age <= _YOUNG.get(a.position or "", 24):
             out.append((a, float(a.value), f"age {a.age:.0f}, {future:.0%} of his price is future value"))
+        elif stance == "toilet_bowl" and a.value <= _TOILET_BOWL_MAX_COST \
+                and gap is not None and gap <= -_GAP and a.redraft_value > a.value:
+            out.append((a, float(a.redraft_value),
+                        f"cheap toilet-bowl points (redraft {a.redraft_value:,}, costs {a.value:,})"))
         elif stance == "buyer" and gap is not None and gap <= -_GAP:
             out.append((a, float(a.redraft_value or 0),
                         f"scores like a {a.redraft_value:,} player, costs {a.value:,}"))

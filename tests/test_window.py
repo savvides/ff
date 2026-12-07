@@ -5,9 +5,27 @@ from typing import Any, Dict, List, Optional
 
 import pytest
 
+from ff.analysis.picks import pick_ledger
 from ff.analysis.roster import value_all_rosters
-from ff.analysis.window import analyze_league_windows, detect_season_phase, evaluate_trade_filters
-from ff.contracts import Asset, FuturePick, Roster, SeasonPhase, TeamPicks, TeamWindow, TradeEvaluation, TradeSide
+from ff.analysis.window import (
+    analyze_league_windows,
+    assess_toilet_bowl_incentive,
+    detect_season_phase,
+    evaluate_trade_filters,
+)
+from ff.contracts import (
+    Asset,
+    DraftOrderRules,
+    FuturePick,
+    Roster,
+    SeasonPhase,
+    StandingProjection,
+    TeamPicks,
+    TeamWindow,
+    ToiletBowlIncentive,
+    TradeEvaluation,
+    TradeSide,
+)
 from ff.values import ValueBook
 
 
@@ -1078,3 +1096,294 @@ def test_trade_filters_seasonal_mixed_two_sided_net_vet_shift() -> None:
     assert evaluate_trade_filters(ev_off_mixed_tailwind, _window("contend", off_draft), off_draft)[2].signal == "TAILWIND"
     ev_off_mixed_headwind = _trade([vet_tiny, pick_1st], [vet_big, pick_2nd])
     assert evaluate_trade_filters(ev_off_mixed_headwind, _window("rebuild", off_draft), off_draft)[2].signal == "HEADWIND"
+
+
+def _tb_filter(
+    evaluation: TradeEvaluation,
+    team_window: Optional[TeamWindow],
+    season_phase: SeasonPhase,
+    draft_order: Optional[DraftOrderRules],
+    non_playoff_roster_ids: Optional[set[int]],
+    next_season: Optional[str],
+    *,
+    give_first_origins: Optional[set[int]] = None,
+    get_first_origins: Optional[set[int]] = None,
+):
+    filters = evaluate_trade_filters(
+        evaluation,
+        team_window,
+        season_phase,
+        draft_order=draft_order,
+        non_playoff_roster_ids=non_playoff_roster_ids,
+        next_season=next_season,
+        give_first_origins=give_first_origins,
+        get_first_origins=get_first_origins,
+    )
+    return next((f for f in filters if f.name == "Toilet Bowl"), None)
+
+
+def test_assess_toilet_bowl_incentive_signals_and_reacquired_first() -> None:
+    rosters = [
+        Roster(roster_id=1, team_name="Alpha"),
+        Roster(roster_id=2, team_name="Beta"),
+        Roster(roster_id=3, team_name="Gamma"),
+        Roster(roster_id=4, team_name="Delta"),
+    ]
+    sim = [
+        StandingProjection(
+            roster_id=1, team_name="Alpha", exp_wins=10.0, playoff_odds=0.95,
+            draft_slot=4.0, later_draft_slot=4.0, lottery_odds_101=0.0,
+        ),
+        StandingProjection(
+            roster_id=2, team_name="Beta", exp_wins=8.0, playoff_odds=0.75,
+            draft_slot=3.0, later_draft_slot=3.0, lottery_odds_101=0.0,
+        ),
+        StandingProjection(
+            roster_id=3, team_name="Gamma", exp_wins=5.0, playoff_odds=0.05,
+            draft_slot=1.4, later_draft_slot=2.0, lottery_odds_101=0.60,
+        ),
+        StandingProjection(
+            roster_id=4, team_name="Delta", exp_wins=3.0, playoff_odds=0.01,
+            draft_slot=1.6, later_draft_slot=1.0, lottery_odds_101=0.40,
+        ),
+    ]
+    lottery_rules = DraftOrderRules(
+        round1_mode="toilet_bowl_lottery",
+        lottery_weights=[20, 10],
+        toilet_bowl_advances="winner",
+    )
+    book = ValueBook([_pick("2027 1st", 3500)])
+    ranks = {1: 1, 2: 2, 3: 3, 4: 4}
+
+    # Team 3 traded away 2027 1st to Team 2 and later re-acquired it; Team 4 traded 2027 1st to Team 1.
+    traded = [
+        {"season": "2027", "round": 1, "roster_id": 3, "owner_id": 2},
+        {"season": "2027", "round": 1, "roster_id": 4, "owner_id": 1},
+        {"season": "2027", "round": 1, "roster_id": 3, "owner_id": 3},
+    ]
+    ledger = pick_ledger(rosters, traded, book, ranks, seasons=["2027"], rounds=1)
+
+    # 1. reverse_standings / None -> None
+    assert assess_toilet_bowl_incentive(1, rosters, sim, ledger, DraftOrderRules(), next_season="2027") is None
+    assert assess_toilet_bowl_incentive(1, rosters, sim, ledger, None, next_season="2027") is None
+
+    # 2. Pre-Week-1 empty sim -> clean inactive ToiletBowlIncentive without crashing
+    pre_inc = assess_toilet_bowl_incentive(3, rosters, [], ledger, lottery_rules, next_season="2027")
+    assert pre_inc is not None and not pre_inc.active and pre_inc.owns_own_first
+
+    # 3. WIN_TOILET_BOWL when playoff_odds < 0.50 and owns own 1st (even after re-acquiring via last trade row)
+    inc = assess_toilet_bowl_incentive(3, rosters, sim, ledger, lottery_rules, next_season="2027")
+    assert inc is not None
+    assert inc.active and inc.owns_own_first and inc.signal == "WIN_TOILET_BOWL"
+    assert inc.own_first_owner is None
+    assert inc.expected_r1_slot == 1.4 and inc.odds_101 == 0.60 and inc.expected_later_slot == 2.0
+
+    # 4. NO_OWN_FIRST names own_first_owner when traded away
+    inc_no = assess_toilet_bowl_incentive(4, rosters, sim, ledger, lottery_rules, next_season="2027")
+    assert inc_no is not None
+    assert inc_no.active and not inc_no.owns_own_first and inc_no.signal == "NO_OWN_FIRST"
+    assert inc_no.own_first_owner == "Alpha"
+
+    # 5. PLAYOFF_BOUND lists other_non_playoff_firsts owned
+    inc_po = assess_toilet_bowl_incentive(1, rosters, sim, ledger, lottery_rules, next_season="2027")
+    assert inc_po is not None
+    assert not inc_po.active and inc_po.signal == "PLAYOFF_BOUND"
+    assert inc_po.other_non_playoff_firsts == ["Delta"]
+
+    # 6. Loser-advances rule mentions losing advancing in summary
+    loser_rules = DraftOrderRules(
+        round1_mode="toilet_bowl_lottery",
+        lottery_weights=[20, 10],
+        toilet_bowl_advances="loser",
+    )
+    inc_loser = assess_toilet_bowl_incentive(3, rosters, sim, ledger, loser_rules, next_season="2027")
+    assert inc_loser is not None and "los" in inc_loser.summary.lower()
+
+
+def test_analyze_league_windows_toilet_bowl_and_sell_points_copy() -> None:
+    peak = detect_season_phase({"season_type": "regular", "week": 13})
+    off_draft = detect_season_phase({"season_type": "off"}, today=date(2026, 4, 10))
+    positions = ["QB", "WR"]
+
+    # Team 4 is REBUILD with a win-now WR (high redraft vs dynasty -> SELL_POINTS)
+    assets: List[Asset] = []
+    rosters: List[Roster] = []
+    for i in range(1, 5):
+        qb = _player(f"qb{i}", f"QB {i}", "QB", 9000 - i * 1500, redraft=9000 - i * 1500, age=26.0)
+        wr_val = 2000 if i == 4 else 6000 - i * 500
+        wr_redraft = 4200 if i == 4 else 6000 - i * 500
+        wr = _player(f"wr{i}", f"WR {i}", "WR", wr_val, redraft=wr_redraft, age=29.0)
+        assets.extend([qb, wr])
+        rosters.append(Roster(roster_id=i, team_name=f"Team {i}", player_ids=[qb.id, wr.id], max_pf=1500.0 - i * 100))
+
+    book = ValueBook(assets + [_pick("2027 1st", 3500)])
+    vals = value_all_rosters(rosters, book)
+    sim = [
+        StandingProjection(roster_id=1, team_name="Team 1", exp_wins=11.0, playoff_odds=0.98, draft_slot=4.0, later_draft_slot=4.0, lottery_odds_101=0.0),
+        StandingProjection(roster_id=2, team_name="Team 2", exp_wins=9.0, playoff_odds=0.80, draft_slot=3.0, later_draft_slot=3.0, lottery_odds_101=0.0),
+        StandingProjection(roster_id=3, team_name="Team 3", exp_wins=5.0, playoff_odds=0.05, draft_slot=1.4, later_draft_slot=2.0, lottery_odds_101=0.60),
+        StandingProjection(roster_id=4, team_name="Team 4", exp_wins=3.0, playoff_odds=0.01, draft_slot=1.6, later_draft_slot=1.0, lottery_odds_101=0.40),
+    ]
+    lottery_rules = DraftOrderRules(round1_mode="toilet_bowl_lottery", lottery_weights=[20, 10])
+    ledger = pick_ledger(rosters, [], book, {1: 1, 2: 2, 3: 3, 4: 4}, seasons=["2027"], rounds=1)
+
+    baseline = {
+        w.roster_id: w
+        for w in analyze_league_windows(rosters, vals, book, positions, season_phase=peak, pick_ledger=ledger)
+    }
+    tb_wins = {
+        w.roster_id: w
+        for w in analyze_league_windows(
+            rosters, vals, book, positions,
+            season_phase=peak, pick_ledger=ledger,
+            draft_order=lottery_rules, season_sim=sim, next_season="2027",
+        )
+    }
+    assert tb_wins[4].diagnosed == baseline[4].diagnosed == "REBUILD"
+    assert tb_wins[4].toilet_bowl is not None and tb_wins[4].toilet_bowl.signal == "WIN_TOILET_BOWL"
+    sell_flags = [f for f in tb_wins[4].flags if f.kind == "SELL_POINTS"]
+    assert sell_flags and "toilet bowl" in sell_flags[0].reason.lower()
+
+    off_wins = {
+        w.roster_id: w
+        for w in analyze_league_windows(
+            rosters, vals, book, positions,
+            season_phase=off_draft, pick_ledger=ledger,
+            draft_order=lottery_rules, season_sim=sim, next_season="2027",
+        )
+    }
+    off_sell_flags = [f for f in off_wins[4].flags if f.kind == "SELL_POINTS"]
+    assert off_sell_flags and "toilet bowl" not in off_sell_flags[0].reason.lower()
+
+
+def test_evaluate_trade_filters_toilet_bowl_scenarios() -> None:
+    phase_wk13 = detect_season_phase({"season_type": "regular", "week": 13})
+    lottery_rules = DraftOrderRules(round1_mode="toilet_bowl_lottery", lottery_weights=[20, 10])
+    loser_rules = DraftOrderRules(
+        round1_mode="toilet_bowl_lottery", lottery_weights=[20, 10], toilet_bowl_advances="loser"
+    )
+
+    win_tb_window = TeamWindow(
+        roster_id=3,
+        team_name="Gamma",
+        diagnosed="REBUILD",
+        effective_target="rebuild",
+        target_source="auto",
+        win_now_score=25.0,
+        win_now_rank=9,
+        future_score=50.0,
+        future_rank=6,
+        starter_win_now_value=12000,
+        season_phase=phase_wk13,
+        toilet_bowl=ToiletBowlIncentive(
+            active=True, owns_own_first=True, signal="WIN_TOILET_BOWL",
+            expected_r1_slot=1.4, odds_101=0.60, expected_later_slot=2.0,
+            summary="Win toilet bowl for 1.01 odds.",
+        ),
+    )
+    no_first_window = win_tb_window.model_copy(
+        update={
+            "roster_id": 4,
+            "team_name": "Delta",
+            "toilet_bowl": ToiletBowlIncentive(
+                active=True, owns_own_first=False, own_first_owner="Alpha", signal="NO_OWN_FIRST",
+                expected_r1_slot=1.6, odds_101=0.40, expected_later_slot=1.0,
+                summary="Own 1st belongs to Alpha.",
+            ),
+        }
+    )
+    playoff_window = TeamWindow(
+        roster_id=1,
+        team_name="Alpha",
+        diagnosed="CONTEND",
+        effective_target="contend",
+        target_source="auto",
+        win_now_score=90.0,
+        win_now_rank=1,
+        future_score=80.0,
+        future_rank=2,
+        starter_win_now_value=35000,
+        season_phase=phase_wk13,
+        toilet_bowl=ToiletBowlIncentive(
+            active=False, owns_own_first=True, signal="PLAYOFF_BOUND",
+            expected_r1_slot=4.0, odds_101=0.0, expected_later_slot=4.0,
+            summary="Playoff-bound.",
+        ),
+    )
+
+    rudolph = _player("rud", "Mason Rudolph", "QB", 300, redraft=700, age=29.0)
+    vet_pts = _player("vpts", "Veteran Scorer", "WR", 2200, redraft=3200, age=28.0)
+    pick_312 = Asset(id="2027 pick 3.12", name="2027 Pick 3.12", kind="pick", position="PICK", value=350, redraft_value=0)
+    pick_2nd = Asset(id="2027 2", name="2027 2nd", kind="pick", position="PICK", value=1800, redraft_value=0)
+    pick_1st_early = Asset(id="2027 1 early", name="2027 1st (Early)", kind="pick", position="PICK", value=4500, redraft_value=0)
+    pick_1st_late = Asset(id="2027 1 late", name="2027 1st (Late)", kind="pick", position="PICK", value=3000, redraft_value=0)
+    young_wr = _player("ywr", "Young WR", "WR", 4500, redraft=2500, age=22.0)
+
+    # Default / reverse_standings omits Toilet Bowl filter
+    assert _tb_filter(_trade([rudolph], [pick_312]), win_tb_window, phase_wk13, DraftOrderRules(), {3, 4}, "2027") is None
+
+    # Rental QB (win-now > 0) for late 3rd while WIN_TOILET_BOWL -> TAILWIND
+    f_tail = _tb_filter(_trade([rudolph], [pick_312]), win_tb_window, phase_wk13, lottery_rules, {3, 4}, "2027")
+    assert f_tail is not None and f_tail.name == "Toilet Bowl" and f_tail.signal == "TAILWIND"
+
+    # Giving up 2nd for points while WIN_TOILET_BOWL -> CAUTION
+    f_caut = _tb_filter(_trade([vet_pts], [pick_2nd]), win_tb_window, phase_wk13, lottery_rules, {3, 4}, "2027")
+    assert f_caut is not None and f_caut.signal == "CAUTION"
+
+    # Trading away own 1st while WIN_TOILET_BOWL -> HEADWIND
+    f_sell_own = _tb_filter(
+        _trade([young_wr], [pick_1st_early]),
+        win_tb_window,
+        phase_wk13,
+        lottery_rules,
+        {3, 4},
+        "2027",
+        give_first_origins={3},
+    )
+    assert f_sell_own is not None and f_sell_own.signal == "HEADWIND"
+
+    # Giving someone else's 1st for points while WIN_TOILET_BOWL -> CAUTION (not HEADWIND)
+    f_sell_other = _tb_filter(
+        _trade([vet_pts], [pick_1st_early]),
+        win_tb_window,
+        phase_wk13,
+        lottery_rules,
+        {3, 4},
+        "2027",
+        give_first_origins={4},
+    )
+    assert f_sell_other is not None and f_sell_other.signal == "CAUTION"
+
+    # NO_OWN_FIRST buying points -> HEADWIND naming Alpha
+    f_no_first = _tb_filter(_trade([rudolph], [pick_312]), no_first_window, phase_wk13, lottery_rules, {3, 4}, "2027")
+    assert f_no_first is not None and f_no_first.signal == "HEADWIND" and "Alpha" in f_no_first.summary
+
+    # Playoff team trading a non-playoff 1st still receives Toilet Bowl context filter.
+    f_po = _tb_filter(
+        _trade([pick_1st_early], [young_wr]),
+        playoff_window,
+        phase_wk13,
+        lottery_rules,
+        {3, 4},
+        "2027",
+        get_first_origins={4},
+    )
+    assert f_po is not None and "toilet-bowl" in f_po.summary.lower()
+
+    # Playoff team trading only a playoff 1st does NOT emit Toilet Bowl filter.
+    assert (
+        _tb_filter(
+            _trade([pick_1st_late], [young_wr]),
+            playoff_window,
+            phase_wk13,
+            lottery_rules,
+            {3, 4},
+            "2027",
+            get_first_origins={2},
+        )
+        is None
+    )
+
+    # Loser-advances toilet bowl acquiring points -> HEADWIND
+    f_loser = _tb_filter(_trade([rudolph], [pick_312]), win_tb_window, phase_wk13, loser_rules, {3, 4}, "2027")
+    assert f_loser is not None and f_loser.signal == "HEADWIND"

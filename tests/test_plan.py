@@ -38,3 +38,19 @@ def test_buy_targets_follow_the_stance():
     assert [a.id for a, _ in buy_candidates(book, set(), "buyer")] == ["old_rb"]
     assert buy_candidates(book, {"young_wr"}, "seller") == []
     assert buy_candidates(book, set(), "hold") == []
+
+
+def test_toilet_bowl_stance_and_candidates():
+    book = ValueBook(ASSETS)
+    assert trade_stance(10, 12, 0.02, toilet_bowl_signal="WIN_TOILET_BOWL") == "toilet_bowl"
+    assert trade_stance(10, 12, 0.02, toilet_bowl_signal="NO_OWN_FIRST") == "seller"
+    assert trade_stance(6, 12, 0.30, toilet_bowl_signal="WIN_TOILET_BOWL") == "hold"
+
+    sells = sell_candidates([OLD_RB], "toilet_bowl")
+    assert sells and "worth" not in sells[0][1] and "toilet bowl" in sells[0][1].lower()
+
+    buys = buy_candidates(book, set(), "toilet_bowl", min_value=500)
+    buy_ids = [a.id for a, _ in buys]
+    assert "young_wr" in buy_ids
+    assert "cheap" in buy_ids
+    assert "old_rb" not in buy_ids
