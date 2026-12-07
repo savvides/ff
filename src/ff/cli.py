@@ -563,6 +563,18 @@ class _LazyContext(dict):
             return self._sc.traded_picks(self._cfg.league_id)
         elif key == "season_sim":
             return _season_sim(self._cfg, self._sc, self._get_league(), self["rosters"])
+        elif key == "losers_bracket":
+            draft_order = getattr(self._cfg, "draft_order", None)
+            if getattr(draft_order, "round1_mode", None) != "toilet_bowl_lottery":
+                return None
+            if not hasattr(self._sc, "matchups") or not hasattr(self._sc, "losers_bracket"):
+                return None
+            try:
+                sched = self["season_schedule"]
+            except requests.exceptions.RequestException:
+                return None
+            remaining = sched[1] if isinstance(sched, tuple) and len(sched) >= 2 else []
+            return _live_losers_bracket(self._cfg, self._sc, remaining)[0]
         elif key == "season_schedule":
             if hasattr(self._sc, "matchups"):
                 return _season_schedule_data(self._cfg, self._sc, self._get_league(), self["rosters"])

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import requests
 
 from ff.analysis import cleanup, fit, lineup, movers, picks, plan, roster, trade, waivers, window
 from ff.analysis.draft import available
 from ff.analysis.compare import compare_players, resolve_player
-from ff.analysis.picks import parse_pick_query, resolve_pick_query
+from ff.analysis.picks import match_roster_by_query, parse_pick_query, resolve_pick_query
 from ff.analysis.prospects import (
     build_class_strategy,
     build_prospect_board,
@@ -16,7 +16,12 @@ from ff.analysis.prospects import (
     prospect_format_key,
     simulate_rookie_mock,
 )
-from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
+from ff.analysis.standings import (
+    power_rank_draft_orders,
+    power_rank_round_draft_orders,
+    simulate_draft_orders,
+    simulate_round_draft_orders,
+)
 from ff.analysis.weekly_waivers import weekly_waivers
 from ff.contracts import Format, NewsReview, PickOutlook, Prospect, ProspectTarget, TradeEvaluation
 from ff.news import review_players
@@ -107,6 +112,78 @@ def _require_roster(rosters: List[Any], team_query: Optional[str], ctx: Dict[str
     return r
 
 
+def _optional_season_sim(ctx: Dict[str, Any]) -> List[Any]:
+    sc = getattr(ctx, "_sc", None)
+    if "season_sim" in ctx or sc is None or hasattr(sc, "matchups"):
+        try:
+            return list(ctx.get("season_sim") or [])
+        except requests.exceptions.RequestException:
+            return []
+    return []
+
+
+def _ranks_from_sim(
+    sim: Sequence[Any],
+    valuations: Sequence[Any],
+) -> Tuple[Dict[int, Optional[int]], Optional[Dict[int, Optional[int]]]]:
+    if not sim:
+        return {v.roster_id: v.power_rank for v in valuations}, None
+    if any(getattr(p, "later_draft_slot", None) is not None for p in sim):
+        later_order = sorted(
+            sim,
+            key=lambda p: (
+                p.later_draft_slot if p.later_draft_slot is not None else p.draft_slot,
+                p.draft_slot,
+                p.roster_id,
+            ),
+            reverse=True,
+        )
+        r1_order = sorted(
+            sim,
+            key=lambda p: (
+                p.draft_slot,
+                p.later_draft_slot if p.later_draft_slot is not None else p.draft_slot,
+                p.roster_id,
+            ),
+            reverse=True,
+        )
+        later_ranks: Dict[int, Optional[int]] = {
+            p.roster_id: i for i, p in enumerate(later_order, 1)
+        }
+        round1_ranks: Dict[int, Optional[int]] = {
+            p.roster_id: i for i, p in enumerate(r1_order, 1)
+        }
+        return later_ranks, round1_ranks
+    order = sorted(sim, key=lambda p: (p.draft_slot, p.roster_id), reverse=True)
+    return {p.roster_id: i for i, p in enumerate(order, 1)}, None
+
+
+def _resolve_next_season(
+    ctx: Dict[str, Any],
+    *,
+    cfg: Any = None,
+    ledger: Optional[Sequence[Any]] = None,
+) -> Optional[str]:
+    if ledger:
+        seasons_in_ledger = sorted({str(pk.season) for tp in ledger for pk in tp.picks})
+        if seasons_in_ledger:
+            return seasons_in_ledger[0]
+    sc = getattr(ctx, "_sc", None)
+    if "seasons" in ctx or sc is None or hasattr(sc, "drafts"):
+        try:
+            seasons = ctx.get("seasons") or []
+        except requests.exceptions.RequestException:
+            seasons = []
+        if seasons:
+            return str(seasons[0])
+    season_val = getattr(cfg, "season", None) if cfg else None
+    if isinstance(season_val, int) and not isinstance(season_val, bool):
+        return str(season_val + 1)
+    if isinstance(season_val, str) and season_val.isdigit():
+        return str(int(season_val) + 1)
+    return None
+
+
 def _optional_pick_ledger(
     ctx: Dict[str, Any],
     rosters: List[Any],
@@ -129,14 +206,16 @@ def _optional_pick_ledger(
     rounds = ctx.get("rounds")
     if not seasons or not rounds:
         return None
-    power_ranks = {v.roster_id: v.power_rank for v in valuations}
+    sim = _optional_season_sim(ctx)
+    later_ranks, round1_ranks = _ranks_from_sim(sim, valuations)
     return picks.pick_ledger(
         rosters,
         traded_picks,
         value_book,
-        power_ranks,
+        later_ranks,
         seasons=seasons,
         rounds=rounds,
+        round1_ranks=round1_ranks,
     )
 
 
@@ -150,24 +229,37 @@ def _compute_league_windows(
     target_roster_id: Optional[int],
     window_mode: str,
     mode_override: Optional[str] = None,
+    valuations: Optional[List[Any]] = None,
+    ledger: Optional[List[Any]] = None,
+    next_season: Optional[str] = None,
 ) -> List[Any]:
     cfg = ctx.get("config")
     fmt = getattr(cfg, "format", None) if cfg else None
     is_dynasty = bool(fmt.is_dynasty) if fmt is not None else True
-    valuations = roster.value_all_rosters(rosters, value_book, players_meta) if (rosters and value_book) else []
-    ledger = _optional_pick_ledger(ctx, rosters, valuations, value_book, is_dynasty)
+    draft_order = getattr(cfg, "draft_order", None) if cfg else None
+    vals = valuations if valuations is not None else (
+        roster.value_all_rosters(rosters, value_book, players_meta) if (rosters and value_book) else []
+    )
+    resolved_ledger = ledger if ledger is not None else _optional_pick_ledger(ctx, rosters, vals, value_book, is_dynasty)
+    sim = _optional_season_sim(ctx)
+    resolved_next = next_season if next_season is not None else _resolve_next_season(
+        ctx, cfg=cfg, ledger=resolved_ledger
+    )
     return window.analyze_league_windows(
         rosters,
-        valuations,
+        vals,
         value_book,
         ctx.get("roster_positions", []),
         season_phase=season_phase,
-        pick_ledger=ledger,
+        pick_ledger=resolved_ledger,
         players_meta=players_meta,
         is_dynasty=is_dynasty,
         window_mode=window_mode,
         mode_override=mode_override,
         target_roster_id=target_roster_id,
+        draft_order=draft_order,
+        season_sim=sim or None,
+        next_season=resolved_next,
     )
 
 
@@ -357,13 +449,27 @@ def _run_class_mock_for_ctx(
             season_phase=season_phase,
             target_roster_id=mine.roster_id if mine is not None else None,
             window_mode=cfg_mode,
+            valuations=valuations,
+            next_season=str(draft_year),
         )
         windows_map = {w.roster_id: w for w in windows}
 
+    draft_order = getattr(cfg, "draft_order", None) if cfg else None
+    is_lottery = draft_order is not None and getattr(draft_order, "round1_mode", None) == "toilet_bowl_lottery"
+    losers_bracket: Optional[List[Dict[str, Any]]] = None
+    if "losers_bracket" in ctx or (is_lottery and sc is not None and hasattr(sc, "losers_bracket")):
+        try:
+            losers_bracket = ctx.get("losers_bracket")
+        except requests.exceptions.RequestException:
+            losers_bracket = None
+
     draft_orders: List[List[int]] = []
+    later_draft_orders: Optional[List[List[int]]] = None
     playoff_teams = int(ctx.get("playoff_teams") or 6) if "playoff_teams" in ctx or hasattr(ctx, "_sc") else 6
     if "draft_orders" in ctx and ctx["draft_orders"]:
         draft_orders = [list(o) for o in ctx["draft_orders"]]
+        if "later_draft_orders" in ctx and ctx["later_draft_orders"]:
+            later_draft_orders = [list(o) for o in ctx["later_draft_orders"]]
     elif "season_schedule" in ctx or (hasattr(ctx, "_sc") and (sc is None or hasattr(sc, "matchups"))):
         try:
             sched = ctx.get("season_schedule")
@@ -372,18 +478,42 @@ def _run_class_mock_for_ctx(
         if isinstance(sched, tuple) and len(sched) == 4:
             scores, remaining, po_teams, median = sched
             playoff_teams = int(po_teams or playoff_teams)
-            draft_orders = simulate_draft_orders(
-                rosters,
-                scores,
-                remaining,
+            if is_lottery:
+                draft_orders, later_orders = simulate_round_draft_orders(
+                    rosters,
+                    scores,
+                    remaining,
+                    playoff_teams=playoff_teams,
+                    median_game=median,
+                    sims=sims,
+                    seed=0,
+                    draft_order=draft_order,
+                    losers_bracket=losers_bracket,
+                )
+                later_draft_orders = later_orders or None
+            else:
+                draft_orders = simulate_draft_orders(
+                    rosters,
+                    scores,
+                    remaining,
+                    playoff_teams=playoff_teams,
+                    median_game=median,
+                    sims=sims,
+                    seed=0,
+                )
+    if not draft_orders:
+        power_ranks = {v.roster_id: v.power_rank for v in valuations}
+        if is_lottery:
+            draft_orders, later_orders = power_rank_round_draft_orders(
+                power_ranks,
                 playoff_teams=playoff_teams,
-                median_game=median,
+                draft_order=draft_order,
                 sims=sims,
                 seed=0,
             )
-    if not draft_orders:
-        power_ranks = {v.roster_id: v.power_rank for v in valuations}
-        draft_orders = power_rank_draft_orders(power_ranks, sims=sims, seed=0)
+            later_draft_orders = later_orders or None
+        else:
+            draft_orders = power_rank_draft_orders(power_ranks, sims=sims, seed=0)
 
     mock_res = simulate_rookie_mock(
         board,
@@ -400,6 +530,7 @@ def _run_class_mock_for_ctx(
         targets=targets,
         windows=windows_map,
         playoff_teams=playoff_teams,
+        later_draft_orders=later_draft_orders,
     )
     return mock_res, valuations, windows_map
 
@@ -516,12 +647,7 @@ def _handle_draft_class_pick(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dic
             raw_sim = ctx.get("season_sim") or []
         except requests.exceptions.RequestException:
             raw_sim = []
-    sim = sorted(raw_sim, key=lambda p: p.draft_slot, reverse=True)
-    ranks: Dict[int, Optional[int]] = (
-        {p.roster_id: i for i, p in enumerate(sim, 1)}
-        if sim
-        else {v.roster_id: v.power_rank for v in valuations}
-    )
+    later_ranks, round1_ranks = _ranks_from_sim(raw_sim, valuations)
     traded_picks = (
         list(ctx["traded_picks"])
         if ("traded_picks" in ctx and ctx["traded_picks"] is not None)
@@ -531,9 +657,10 @@ def _handle_draft_class_pick(kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Dic
         rosters,
         traded_picks,
         book,
-        ranks,
+        later_ranks,
         seasons=[str(draft_year)],
         rounds=max(default_rounds, parsed_round or 1),
+        round1_ranks=round1_ranks,
     )
     max_ledger_round = max(
         (pk.round for tp in ledger for pk in tp.picks if pk.season == str(draft_year)),
@@ -651,6 +778,99 @@ def _handle_draft_class_strategy(kwargs: Dict[str, Any], ctx: Dict[str, Any]) ->
     return out
 
 
+_ORDINAL_ROUNDS = {1: "1st", 2: "2nd", 3: "3rd"}
+
+
+def _ordinal_round(rnd: int) -> str:
+    return _ORDINAL_ROUNDS.get(rnd, f"{rnd}th")
+
+
+def _format_pick_token_label(pk: Any, eff_tier: Optional[str]) -> str:
+    base = f"{pk.season} {_ordinal_round(pk.round)}"
+    return f"{base} ({eff_tier.capitalize()})" if eff_tier else base
+
+
+def _resolve_trade_side_tokens(
+    tokens: Sequence[str],
+    *,
+    rosters: Sequence[Any],
+    ledger: Sequence[Any],
+    book: ValueBook,
+    next_season: str,
+    later_ranks: Dict[int, Optional[int]],
+    round1_ranks: Optional[Dict[int, Optional[int]]],
+) -> Tuple[List[str], Set[int]]:
+    """Resolve team-prefixed pick tokens against `ledger`, collecting next-season R1 origin roster IDs."""
+    ledger_by_rid = {tp.roster_id: tp for tp in ledger}
+    out: List[str] = []
+    first_origins: Set[int] = set()
+    secondary_map = getattr(book, "secondary_map", None) or {}
+    for raw_tok in tokens:
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        existing = book.resolve(tok)
+        if existing is not None and not existing.is_pick:
+            out.append(tok)
+            continue
+        parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster = parse_pick_query(
+            tok, rosters
+        )
+        target_roster = (
+            explicit_roster
+            if explicit_roster is not None
+            else (match_roster_by_query(team_frag, rosters) if team_frag else None)
+        )
+        if target_roster is not None and parsed_round is not None and slot_pair is None:
+            target_year = str(parsed_year) if parsed_year is not None else str(next_season)
+            eff_ranks = round1_ranks if (parsed_round == 1 and round1_ranks is not None) else later_ranks
+            tp = ledger_by_rid.get(target_roster.roster_id)
+            owned_matches = (
+                [
+                    pk
+                    for pk in tp.picks
+                    if str(pk.season) == target_year and pk.round == parsed_round
+                ]
+                if tp is not None
+                else []
+            )
+            if parsed_tier is not None:
+                owned_matches = [
+                    pk
+                    for pk in owned_matches
+                    if (
+                        pk.tier
+                        or picks.pick_tier(eff_ranks.get(pk.original_roster_id), len(rosters))
+                    ) == parsed_tier
+                ]
+            if not owned_matches:
+                generic_lbl = f"{target_year} {_ordinal_round(parsed_round)}"
+                if parsed_tier:
+                    generic_lbl += f" ({parsed_tier.capitalize()})"
+                out.append(generic_lbl)
+                continue
+            owned_matches.sort(
+                key=lambda pk: (
+                    -pk.value,
+                    -(eff_ranks.get(pk.original_roster_id) or 0),
+                    pk.original_roster_id,
+                )
+            )
+            chosen = owned_matches[0]
+            has_sec_tiers = isinstance(secondary_map, dict) and f"{chosen.season} {chosen.round} early" in secondary_map
+            eff_tier = chosen.tier or (
+                picks.pick_tier(eff_ranks.get(chosen.original_roster_id), len(rosters))
+                if has_sec_tiers
+                else None
+            )
+            out.append(_format_pick_token_label(chosen, eff_tier))
+            if str(chosen.season) == str(next_season) and chosen.round == 1:
+                first_origins.add(chosen.original_roster_id)
+            continue
+        out.append(tok)
+    return out, first_origins
+
+
 def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -> Any:
     if tool_name not in ALLOWED_TOOLS:
         raise ValueError(f"Unknown tool: {tool_name}")
@@ -677,17 +897,61 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
             give = [t.strip() for t in give.split(",") if t.strip()]
         if isinstance(get, str):
             get = [t.strip() for t in get.split(",") if t.strip()]
+        cfg = ctx.get("config")
+        rosters = ctx.get("rosters")
+        fmt = getattr(cfg, "format", None) if cfg else None
+        is_dynasty = bool(getattr(fmt, "is_dynasty", True)) if fmt is not None else True
+        draft_order = getattr(cfg, "draft_order", None) if cfg else None
+
+        resolved_give = list(give)
+        resolved_get = list(get)
+        give_first_origins: Set[int] = set()
+        get_first_origins: Set[int] = set()
+        valuations: Optional[List[Any]] = None
+        ledger: Optional[List[Any]] = None
+        next_season: Optional[str] = None
+        sim: List[Any] = []
+        if cfg and rosters and value_book is not None:
+            valuations = roster.value_all_rosters(rosters, value_book, players_meta)
+            ledger = _optional_pick_ledger(ctx, rosters, valuations, value_book, is_dynasty)
+            next_season = _resolve_next_season(ctx, cfg=cfg, ledger=ledger)
+            sim = _optional_season_sim(ctx)
+            if ledger and next_season is not None:
+                later_ranks, r1_ranks = _ranks_from_sim(sim, valuations)
+                resolved_give, give_first_origins = _resolve_trade_side_tokens(
+                    resolved_give,
+                    rosters=rosters,
+                    ledger=ledger,
+                    book=value_book,
+                    next_season=next_season,
+                    later_ranks=later_ranks,
+                    round1_ranks=r1_ranks,
+                )
+                resolved_get, get_first_origins = _resolve_trade_side_tokens(
+                    resolved_get,
+                    rosters=rosters,
+                    ledger=ledger,
+                    book=value_book,
+                    next_season=next_season,
+                    later_ranks=later_ranks,
+                    round1_ranks=r1_ranks,
+                )
+
         res = trade.evaluate_trade(
-            give_inputs=give,
-            get_inputs=get,
+            give_inputs=resolved_give,
+            get_inputs=resolved_get,
             book=value_book,
             players_meta=players_meta,
         )
         out = res.model_dump() if hasattr(res, "model_dump") else res
-        cfg = ctx.get("config")
-        rosters = ctx.get("rosters")
         if cfg and rosters and isinstance(res, TradeEvaluation) and isinstance(out, dict):
-            season_phase = window.detect_season_phase(ctx.get("state"))
+            sc = getattr(ctx, "_sc", None)
+            raw_state = (
+                ctx.get("state")
+                if ("state" in ctx or sc is None or hasattr(sc, "state"))
+                else None
+            )
+            season_phase = window.detect_season_phase(raw_state)
             my_window = None
             target_r = _find_roster(rosters, None, ctx)
             if target_r is not None and value_book is not None:
@@ -701,9 +965,24 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
                     season_phase=season_phase,
                     target_roster_id=target_r.roster_id,
                     window_mode=cfg_mode,
+                    valuations=valuations,
+                    ledger=ledger,
+                    next_season=next_season,
                 )
                 my_window = next((w for w in windows if w.roster_id == target_r.roster_id), None)
-            filters = window.evaluate_trade_filters(res, my_window, season_phase)
+            non_playoff_ids: Optional[Set[int]] = (
+                {p.roster_id for p in sim if p.playoff_odds < 0.50} if sim else None
+            )
+            filters = window.evaluate_trade_filters(
+                res,
+                my_window,
+                season_phase,
+                draft_order=draft_order,
+                non_playoff_roster_ids=non_playoff_ids,
+                next_season=next_season,
+                give_first_origins=give_first_origins or None,
+                get_first_origins=get_first_origins or None,
+            )
             out["strategy_filters"] = [f.model_dump() for f in filters]
         if isinstance(res, TradeEvaluation) and isinstance(out, dict):
             pids = [
@@ -828,11 +1107,55 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
     elif tool_name == "get_trade_plan":
         rosters = ctx.get("rosters", [])
         value_book = ctx.get("value_book")
+        players_meta = ctx.get("players_meta")
         target_r = _require_roster(rosters, kwargs.get("team"), ctx)
-        valuations = roster.value_all_rosters(rosters, value_book, ctx.get("players_meta"))
+        valuations = roster.value_all_rosters(rosters, value_book, players_meta)
         mine = next(v for v in valuations if v.roster_id == target_r.roster_id)
-        odds = {p.roster_id: p.playoff_odds for p in ctx.get("season_sim") or []}
-        stance = plan.trade_stance(mine.power_rank, len(rosters), odds.get(target_r.roster_id))
+        sim = _optional_season_sim(ctx)
+        odds = {p.roster_id: p.playoff_odds for p in sim}
+        cfg = ctx.get("config")
+        draft_order = getattr(cfg, "draft_order", None) if cfg else None
+        tb_signal: Optional[str] = None
+        if (
+            draft_order is not None
+            and getattr(draft_order, "round1_mode", None) == "toilet_bowl_lottery"
+            and value_book is not None
+        ):
+            sc = getattr(ctx, "_sc", None)
+            raw_state = (
+                ctx.get("state")
+                if ("state" in ctx or sc is None or hasattr(sc, "state"))
+                else None
+            )
+            season_phase = window.detect_season_phase(raw_state)
+            wm = getattr(cfg, "window_mode", "auto") if cfg else "auto"
+            cfg_mode = wm if isinstance(wm, str) else "auto"
+            my_roster = _find_roster(rosters, None, ctx) if cfg else None
+            is_mine = bool(my_roster is not None and target_r.roster_id == my_roster.roster_id)
+            windows = _compute_league_windows(
+                ctx,
+                rosters=rosters,
+                value_book=value_book,
+                players_meta=players_meta,
+                season_phase=season_phase,
+                target_roster_id=target_r.roster_id,
+                window_mode=cfg_mode if is_mine else "auto",
+                valuations=valuations,
+            )
+            tw = next((w for w in windows if w.roster_id == target_r.roster_id), None)
+            if (
+                tw is not None
+                and tw.toilet_bowl is not None
+                and getattr(draft_order, "toilet_bowl_advances", "winner") == "winner"
+            ):
+                tb_signal = tw.toilet_bowl.signal
+
+        stance = plan.trade_stance(
+            mine.power_rank,
+            len(rosters),
+            odds.get(target_r.roster_id),
+            toilet_bowl_signal=tb_signal,
+        )
 
         def rows(found: Any) -> List[Dict[str, Any]]:
             return [{"player": a.name, "position": a.position, "age": a.age, "value": a.value,
@@ -841,13 +1164,22 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         sells = plan.sell_candidates(mine.assets, stance)
         buys = plan.buy_candidates(value_book, set(target_r.player_ids), stance)
         pids = [a.id for a, _ in sells if not a.is_pick] + [a.id for a, _ in buys if not a.is_pick]
-        return {"team": target_r.team_name, "stance": stance,
-                "playoff_odds": odds.get(target_r.roster_id),
-                "shop": rows(sells),
-                "target": rows(buys),
-                "news_review": _compact_news_review(
-                    review_players(pids, ctx.get("players_meta") or {}, "trade")
-                )}
+        outlook = next((p for p in sim if p.roster_id == target_r.roster_id), None)
+        plan_out: Dict[str, Any] = {
+            "team": target_r.team_name,
+            "stance": stance,
+            "playoff_odds": odds.get(target_r.roster_id),
+            "shop": rows(sells),
+            "target": rows(buys),
+            "news_review": _compact_news_review(
+                review_players(pids, players_meta or {}, "trade")
+            ),
+        }
+        if outlook is not None and getattr(outlook, "later_draft_slot", None) is not None:
+            plan_out["r1_slot"] = outlook.draft_slot
+            plan_out["lottery_odds_101"] = outlook.lottery_odds_101
+            plan_out["later_slot"] = outlook.later_draft_slot
+        return plan_out
 
     elif tool_name == "get_picks":
         rosters = ctx.get("rosters", [])
@@ -855,13 +1187,19 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         value_book = ctx.get("value_book")
         players_meta = ctx.get("players_meta")
         valuations = roster.value_all_rosters(rosters, value_book, players_meta) if (rosters and value_book) else []
-        sim = sorted(ctx.get("season_sim") or [], key=lambda p: p.draft_slot, reverse=True)
-        power_ranks: Dict[int, Optional[int]] = (
-            {p.roster_id: i for i, p in enumerate(sim, 1)} if sim
-            else {v.roster_id: v.power_rank for v in valuations})
+        sim = ctx.get("season_sim") or []
+        later_ranks, round1_ranks = _ranks_from_sim(sim, valuations)
         seasons = ctx.get("seasons", ["2026", "2027", "2028"])
         rounds = ctx.get("rounds", 4)
-        ledger = picks.pick_ledger(rosters, traded_picks, value_book, power_ranks, seasons=seasons, rounds=rounds)
+        ledger = picks.pick_ledger(
+            rosters,
+            traded_picks,
+            value_book,
+            later_ranks,
+            seasons=seasons,
+            rounds=rounds,
+            round1_ranks=round1_ranks,
+        )
         team = kwargs.get("team")
         if team and rosters:
             target_r = _find_roster(rosters, team, ctx)

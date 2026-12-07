@@ -786,3 +786,240 @@ def test_dispatch_draft_class_infers_year_degrades_and_decouples_from_class_cli(
     pick_res = dispatch_tool("draft_class_pick", {"query": "2028 1st mid", "sims": 20}, failing_ctx)
     assert pick_res["draft_year"] == 2028
     assert len(pick_res["picks"]) == 2
+
+
+def _make_lottery_test_bundle(
+    ff_home,
+    monkeypatch,
+    *,
+    advances: str = "winner",
+):
+    from ff.contracts import (
+        Asset,
+        DraftOrderRules,
+        Format,
+        Prospect,
+        Roster,
+        StandingProjection,
+    )
+    from ff.core.config import Config
+    from ff.prospects.client import RawProspectBundle
+    from ff.values import ValueBook
+
+    cfg = Config(
+        league_id="LG_LOT",
+        season=2026,
+        format=Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=6, ppr=1.0, tep=0.5),
+        user_id="u3",
+        user_name="t3",
+        draft_order=DraftOrderRules(
+            round1_mode="toilet_bowl_lottery",
+            toilet_bowl_advances=advances,
+            lottery_weights=[50, 30, 15, 5],
+        ),
+    )
+    rosters = [
+        Roster(roster_id=1, owner_id="u1", team_name="T1", player_ids=["p1"], wins=11, losses=3, max_pf=1700.0),
+        Roster(roster_id=2, owner_id="u2", team_name="T2", player_ids=["p2"], wins=10, losses=4, max_pf=1600.0),
+        Roster(roster_id=3, owner_id="u3", team_name="T3", player_ids=["p3", "p3b"], wins=6, losses=8, max_pf=1250.0),
+        Roster(roster_id=4, owner_id="u4", team_name="T4", player_ids=["p4"], wins=5, losses=9, max_pf=1150.0),
+        Roster(roster_id=5, owner_id="u5", team_name="T5", player_ids=["p5"], wins=3, losses=11, max_pf=1000.0),
+        Roster(roster_id=6, owner_id="u6", team_name="T6", player_ids=["p6"], wins=2, losses=12, max_pf=900.0),
+    ]
+    book = ValueBook(
+        [
+            Asset(id="p1", name="Josh Allen", position="QB", age=30, value=9500, redraft_value=9200),
+            Asset(id="p2", name="Ja'Marr Chase", position="WR", age=26, value=9000, redraft_value=8800),
+            Asset(id="p3", name="Derrick Henry", position="RB", age=32, value=2400, redraft_value=4200),
+            Asset(id="p3b", name="Mason Rudolph", position="QB", age=30, value=900, redraft_value=1800),
+            Asset(id="p4", name="Mid WR", position="WR", age=25, value=4500, redraft_value=4400),
+            Asset(id="p5", name="Young RB", position="RB", age=22, value=4200, redraft_value=2400),
+            Asset(id="p6", name="Backup TE", position="TE", age=24, value=2000, redraft_value=1800),
+            Asset(id="2027 1 early", name="2027 1st (Early)", kind="pick", position="PICK", value=5200),
+            Asset(id="2027 1 mid", name="2027 1st (Mid)", kind="pick", position="PICK", value=3600),
+            Asset(id="2027 1 late", name="2027 1st (Late)", kind="pick", position="PICK", value=2600),
+            Asset(id="2027 2 early", name="2027 2nd (Early)", kind="pick", position="PICK", value=1900),
+            Asset(id="2027 2 mid", name="2027 2nd (Mid)", kind="pick", position="PICK", value=1400),
+            Asset(id="2027 2 late", name="2027 2nd (Late)", kind="pick", position="PICK", value=1000),
+            Asset(id="2027 3 late", name="2027 3rd (Late)", kind="pick", position="PICK", value=500),
+        ],
+        fmt=cfg.format,
+    )
+    # T3 projects to R1 slot 1.4 (rank 6 -> early) vs R2-4 reverse-standings slot 4.0 (rank 3 -> mid).
+    season_sim = [
+        StandingProjection(roster_id=1, team_name="T1", exp_wins=11.0, playoff_odds=1.0, draft_slot=6.0, later_draft_slot=6.0),
+        StandingProjection(roster_id=2, team_name="T2", exp_wins=10.0, playoff_odds=1.0, draft_slot=5.0, later_draft_slot=5.0),
+        StandingProjection(roster_id=3, team_name="T3", exp_wins=6.0, playoff_odds=0.0, draft_slot=1.4, later_draft_slot=4.0, lottery_odds_101=0.50),
+        StandingProjection(roster_id=4, team_name="T4", exp_wins=5.0, playoff_odds=0.0, draft_slot=2.2, later_draft_slot=3.0, lottery_odds_101=0.30),
+        StandingProjection(roster_id=5, team_name="T5", exp_wins=3.0, playoff_odds=0.0, draft_slot=3.0, later_draft_slot=2.0, lottery_odds_101=0.15),
+        StandingProjection(roster_id=6, team_name="T6", exp_wins=2.0, playoff_odds=0.0, draft_slot=3.4, later_draft_slot=1.0, lottery_odds_101=0.05),
+    ]
+    espn_prospects = [
+        Prospect(prospect_key="jeremiah smith", name="Jeremiah Smith", position="WR", draft_year=2027,
+                 espn_id="101", college="Ohio State", nfl_overall_rank=1, source="espn", source_label="ESPN"),
+        Prospect(prospect_key="arch manning", name="Arch Manning", position="QB", draft_year=2027,
+                 espn_id="102", college="Texas", nfl_overall_rank=2, source="espn", source_label="ESPN"),
+        Prospect(prospect_key="ryan williams", name="Ryan Williams", position="WR", draft_year=2027,
+                 espn_id="103", college="Alabama", nfl_overall_rank=3, source="espn", source_label="ESPN"),
+        Prospect(prospect_key="dylan raiola", name="Dylan Raiola", position="QB", draft_year=2027,
+                 espn_id="104", college="Nebraska", nfl_overall_rank=4, source="espn", source_label="ESPN"),
+    ]
+
+    class StubProspectClient:
+        def __init__(self, store=None, espn_client=None):
+            self.store = store
+
+        def fetch_raw(self, draft_year, *, source="auto", fresh=False, retries=True, **kwargs):
+            return RawProspectBundle(espn_raw=list(espn_prospects))
+
+    monkeypatch.setattr("ff.services.llm.dispatcher.ProspectClient", StubProspectClient)
+    monkeypatch.setattr(
+        "ff.services.llm.dispatcher.review_players",
+        lambda pids, meta, kind: MagicMock(decision="clear", degraded_feeds=[], warnings=[], briefs=[]),
+    )
+
+    lottery_ctx = {
+        "config": cfg,
+        "rosters": rosters,
+        "value_book": book,
+        "players_meta": {},
+        "traded_picks": [],
+        "roster_positions": ["QB", "RB", "WR", "TE", "FLEX"],
+        "seasons": ["2027"],
+        "rounds": 3,
+        "playoff_teams": 2,
+        "season_sim": season_sim,
+        "season_schedule": (
+            {1: [130.0], 2: [120.0], 3: [105.0], 4: [95.0], 5: [80.0], 6: [70.0]},
+            [],
+            2,
+            False,
+        ),
+        "losers_bracket": [
+            {"r": 1, "m": 1, "t1": 3, "t2": 6, "w": 3, "l": 6},
+            {"r": 1, "m": 2, "t1": 4, "t2": 5, "w": 4, "l": 5},
+            {"r": 2, "m": 3, "p": 1, "t1": 3, "t2": 4, "t1_from": {"w": 1}, "t2_from": {"w": 2}, "w": 3, "l": 4},
+            {"r": 2, "m": 4, "p": 3, "t1": 6, "t2": 5, "t1_from": {"l": 1}, "t2_from": {"l": 2}, "w": 5, "l": 6},
+        ],
+        "state": {"season": "2026", "season_type": "post", "week": 15},
+    }
+    return cfg, lottery_ctx
+
+
+def test_dispatcher_threads_toilet_bowl_lottery_across_tools(ff_home, monkeypatch) -> None:
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    _, lottery_ctx = _make_lottery_test_bundle(ff_home, monkeypatch)
+
+    picks_out = dispatch_tool("get_picks", {"team": "T3"}, lottery_ctx)
+    r1_tier = next(p["tier"] for p in picks_out[0]["picks"] if p["round"] == 1)
+    r2_tier = next(p["tier"] for p in picks_out[0]["picks"] if p["round"] == 2)
+    assert r1_tier != r2_tier
+
+    plan_out = dispatch_tool("get_trade_plan", {"team": "T3"}, lottery_ctx)
+    assert plan_out["stance"] == "toilet_bowl" and "r1_slot" in plan_out
+    assert plan_out["lottery_odds_101"] == 0.50
+    assert plan_out["later_slot"] == 4.0
+
+    trade_out = dispatch_tool("evaluate_trade", {"give": ["2027 late 3rd"], "get": ["Mason Rudolph"]}, lottery_ctx)
+    assert any(f["name"] == "Toilet Bowl" and f["signal"] == "TAILWIND" for f in trade_out["strategy_filters"])
+
+    class_out = dispatch_tool("draft_class_pick", {"query": "2027 T3 1st", "sims": 20}, lottery_ctx)
+    assert class_out["picks"][0]["round"] == 1
+
+
+def test_dispatcher_toilet_bowl_team_prefixed_pick_and_loser_advances(ff_home, monkeypatch) -> None:
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    _, lottery_ctx = _make_lottery_test_bundle(ff_home, monkeypatch)
+
+    win_out = dispatch_tool("get_team_window", {"team": "T3"}, lottery_ctx)
+    assert win_out["toilet_bowl"] is not None
+    assert win_out["toilet_bowl"]["signal"] == "WIN_TOILET_BOWL"
+
+    # Giving away own 2027 1st triggers HEADWIND via resolved give_first_origins
+    give_own = dispatch_tool("evaluate_trade", {"give": ["T3 2027 1st"], "get": ["Mason Rudolph"]}, lottery_ctx)
+    tb_f = next(f for f in give_own["strategy_filters"] if f["name"] == "Toilet Bowl")
+    assert tb_f["signal"] == "HEADWIND"
+
+    # When loser advances, toilet_bowl_signal is not WIN_TOILET_BOWL so stance reverts to seller
+    _, loser_ctx = _make_lottery_test_bundle(ff_home, monkeypatch, advances="loser")
+    loser_plan = dispatch_tool("get_trade_plan", {"team": "T3"}, loser_ctx)
+    assert loser_plan["stance"] == "seller"
+
+
+def test_dispatcher_class_strategy_uses_round_split_mock_and_lazy_context_losers_bracket(
+    ff_home, monkeypatch
+) -> None:
+    import requests
+    from ff.cli import _LazyContext
+    from ff.contracts import DraftOrderRules, Format
+    from ff.core.config import Config
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    _, lottery_ctx = _make_lottery_test_bundle(ff_home, monkeypatch)
+    captured_later: list[object] = []
+    from ff.analysis import prospects as prospects_mod
+
+    orig_mock = prospects_mod.simulate_rookie_mock
+
+    def spy_mock(*args, **kwargs):
+        captured_later.append(kwargs.get("later_draft_orders"))
+        return orig_mock(*args, **kwargs)
+
+    monkeypatch.setattr("ff.services.llm.dispatcher.simulate_rookie_mock", spy_mock)
+    strat_out = dispatch_tool("draft_class_strategy", {"team": "T3", "sims": 20}, lottery_ctx)
+    assert strat_out["team"] == "T3"
+    assert captured_later and captured_later[0] is not None
+
+    cfg = Config(
+        league_id="LG_LOT",
+        season=2026,
+        format=Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=6, ppr=1.0, tep=0.5),
+        user_id="u3",
+        draft_order=DraftOrderRules(round1_mode="toilet_bowl_lottery", lottery_weights=[50, 30, 15, 5]),
+    )
+
+    class DoneSleeper:
+        def league(self, lid):
+            return {"league_id": lid, "settings": {"playoff_teams": 2, "start_week": 1, "playoff_week_start": 2}}
+
+        def rosters(self, lid):
+            return [
+                {"roster_id": i, "owner_id": f"u{i}", "players": [], "settings": {"wins": 1 if i <= 2 else 0, "losses": 0 if i <= 2 else 1}}
+                for i in range(1, 7)
+            ]
+
+        def league_users(self, lid):
+            return [{"user_id": f"u{i}", "display_name": f"t{i}"} for i in range(1, 7)]
+
+        def matchups(self, lid, week, *, ttl=0):
+            return [
+                {"roster_id": 1, "matchup_id": 1, "points": 120},
+                {"roster_id": 2, "matchup_id": 1, "points": 110},
+                {"roster_id": 3, "matchup_id": 2, "points": 100},
+                {"roster_id": 4, "matchup_id": 2, "points": 90},
+                {"roster_id": 5, "matchup_id": 3, "points": 80},
+                {"roster_id": 6, "matchup_id": 3, "points": 70},
+            ]
+
+        def losers_bracket(self, lid):
+            return [
+                {"r": 1, "m": 1, "t1": 3, "t2": 6, "w": 3, "l": 6},
+                {"r": 1, "m": 2, "t1": 4, "t2": 5, "w": 4, "l": 5},
+                {"r": 2, "m": 3, "p": 1, "t1": 3, "t2": 4, "t1_from": {"w": 1}, "t2_from": {"w": 2}, "w": 3, "l": 4},
+                {"r": 2, "m": 4, "p": 3, "t1": 6, "t2": 5, "t1_from": {"l": 1}, "t2_from": {"l": 2}, "w": 5, "l": 6},
+            ]
+
+    lazy = _LazyContext(cfg, DoneSleeper())
+    bracket = lazy.get("losers_bracket")
+    assert isinstance(bracket, list) and len(bracket) == 4
+
+    class FailingBracketSleeper(DoneSleeper):
+        def losers_bracket(self, lid):
+            raise requests.ConnectionError("down")
+
+    assert _LazyContext(cfg, FailingBracketSleeper()).get("losers_bracket") is None
+
+    std_cfg = Config(league_id="LG_STD", season=2026, format=cfg.format, user_id="u3")
+    assert _LazyContext(std_cfg, DoneSleeper()).get("losers_bracket") is None
