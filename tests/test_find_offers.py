@@ -424,3 +424,166 @@ def test_offers_main_reviews_give_side_balancer_players_and_uses_cli_console(
     out = rec_console.export_text()
     assert "Latest News Review" in out
     assert "Gibbs news headline" in out
+
+
+def test_offers_passes_round1_ranks_to_pick_ledger(
+    monkeypatch, league, rosters_raw, users_raw, players_meta, traded_picks, trending, book,
+):
+    from rich.console import Console
+    from ff import cli as ff_cli
+    from ff.contracts import DraftOrderRules, Format
+    from ff.core.config import Config
+    from ff.values import ValueBook
+
+    # 4-team league with 2 playoff teams and 2 non-playoff teams where Team 4 is stronger
+    # than Team 3 in PPG/TB while worse in regular-season record, or completed bracket flips R1 vs R2+.
+    tb_league = {
+        "league_id": "LG_OFF",
+        "name": "Offers TB League",
+        "season": "2026",
+        "total_rosters": 4,
+        "roster_positions": ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN"],
+        "scoring_settings": {"rec": 1.0, "bonus_rec_te": 0.5},
+        "settings": {"type": 2, "draft_rounds": 2, "playoff_teams": 2, "start_week": 1, "playoff_week_start": 3},
+    }
+    tb_users = [
+        {"user_id": "u1", "display_name": "alice", "metadata": {"team_name": "Alpha"}},
+        {"user_id": "u2", "display_name": "bob", "metadata": {"team_name": "Beta"}},
+        {"user_id": "u3", "display_name": "carol", "metadata": {"team_name": "Gamma"}},
+        {"user_id": "u4", "display_name": "dave", "metadata": {"team_name": "Delta"}},
+    ]
+    tb_rosters = [
+        {"roster_id": 1, "owner_id": "u1", "players": ["7564"], "starters": ["7564"], "settings": {"wins": 2, "losses": 0, "ties": 0, "fpts": 280}},
+        {"roster_id": 2, "owner_id": "u2", "players": ["8138"], "starters": ["8138"], "settings": {"wins": 2, "losses": 0, "ties": 0, "fpts": 260}},
+        {"roster_id": 3, "owner_id": "u3", "players": ["9221"], "starters": ["9221"], "settings": {"wins": 0, "losses": 2, "ties": 0, "fpts": 190}},
+        {"roster_id": 4, "owner_id": "u4", "players": ["4984"], "starters": ["4984"], "settings": {"wins": 0, "losses": 2, "ties": 0, "fpts": 170}},
+    ]
+    dp_map = {
+        "7564": 9000, "8138": 8900, "9221": 8500, "4984": 7000,
+        "2027 1": 5000, "2027 1 early": 5800, "2027 1 mid": 5000, "2027 1 late": 4200,
+        "2027 2": 2000, "2027 2 early": 2400, "2027 2 mid": 2000, "2027 2 late": 1600,
+    }
+    assets = [
+        a.model_copy(update={"secondary_value": dp_map.get(a.id)})
+        for a in book.assets
+    ] + [
+        Asset(id="2027 1 early", name="2027 1st (Early)", kind="pick", position="PICK", value=5800, secondary_value=5800),
+        Asset(id="2027 1 mid", name="2027 1st (Mid)", kind="pick", position="PICK", value=5000, secondary_value=5000),
+        Asset(id="2027 1 late", name="2027 1st (Late)", kind="pick", position="PICK", value=4200, secondary_value=4200),
+        Asset(id="2027 2 early", name="2027 2nd (Early)", kind="pick", position="PICK", value=2400, secondary_value=2400),
+        Asset(id="2027 2 mid", name="2027 2nd (Mid)", kind="pick", position="PICK", value=2000, secondary_value=2000),
+        Asset(id="2027 2 late", name="2027 2nd (Late)", kind="pick", position="PICK", value=1600, secondary_value=1600),
+    ]
+    dp_book = ValueBook(
+        assets,
+        fmt=Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=4, ppr=1.0, tep=0.5),
+        secondary_map=dp_map,
+        secondary_source="dp",
+        secondary_label="DynastyProcess",
+    )
+    cfg = Config(
+        league_id="LG_OFF",
+        season=2026,
+        name="Offers TB League",
+        format=Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=4, ppr=1.0, tep=0.5),
+        username="alice",
+        user_id="u1",
+        draft_order=DraftOrderRules(
+            round1_mode="toilet_bowl_lottery",
+            lottery_weights=[90, 10],
+            toilet_bowl_advances="winner",
+        ),
+    )
+
+    class _StubSleeper:
+        def state(self, sport="nfl", *, fresh=False):
+            return {"season": "2026", "previous_season": "2025"}
+
+        def league(self, lid, *, fresh=False):
+            return tb_league
+
+        def rosters(self, lid, *, fresh=False):
+            return tb_rosters
+
+        def league_users(self, lid):
+            return tb_users
+
+        def players(self, sport="nfl", *, fresh=False):
+            return players_meta
+
+        def trending(self, sport="nfl", kind="add", lookback_hours=24, limit=25):
+            return []
+
+        def traded_picks(self, lid):
+            return []
+
+        def matchups(self, lid, week, *, ttl=0):
+            if week == 1:
+                return [
+                    {"roster_id": 1, "matchup_id": 1, "points": 140.0},
+                    {"roster_id": 3, "matchup_id": 1, "points": 95.0},
+                    {"roster_id": 2, "matchup_id": 2, "points": 130.0},
+                    {"roster_id": 4, "matchup_id": 2, "points": 85.0},
+                ]
+            if week == 2:
+                return [
+                    {"roster_id": 1, "matchup_id": 1, "points": 140.0},
+                    {"roster_id": 4, "matchup_id": 1, "points": 85.0},
+                    {"roster_id": 2, "matchup_id": 2, "points": 130.0},
+                    {"roster_id": 3, "matchup_id": 2, "points": 95.0},
+                ]
+            return []
+
+        def drafts(self, lid):
+            return [{"draft_id": "DR_OFF", "status": "complete", "type": "linear",
+                     "season": "2026", "settings": {"teams": 4, "rounds": 2}}]
+
+        def losers_bracket(self, lid):
+            # Team 3 (better non-playoff finish, later_slot=2.0) wins toilet bowl -> gets 90% 1.01 odds -> flips R1 vs R2!
+            return [{"m": 1, "r": 1, "p": 1, "t1": 3, "t2": 4, "w": 3, "l": 4}]
+
+    class _StubVC:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def fetch(self, fmt, **kwargs):
+            return dp_book
+
+    captured = {}
+    orig_pick_ledger = find_offers.pick_ledger
+
+    def _spy_pick_ledger(rosters, traded_picks_arg, book_arg, ranks, *, seasons, rounds, round1_ranks=None):
+        captured["ranks"] = ranks
+        captured["round1_ranks"] = round1_ranks
+        res_ledger = orig_pick_ledger(
+            rosters, traded_picks_arg, book_arg, ranks,
+            seasons=seasons, rounds=rounds, round1_ranks=round1_ranks,
+        )
+        captured["ledger"] = res_ledger
+        return res_ledger
+
+    seen_tiers = []
+    orig_roster_assets = find_offers._roster_assets
+
+    def _spy_roster_assets(book_arg, players_arg, picks_arg, tier_of, origin_of, origins, **kwargs):
+        for pk in picks_arg:
+            seen_tiers.append((pk.original_roster_id, pk.round, tier_of(pk.original_roster_id, pk.round)))
+        return orig_roster_assets(book_arg, players_arg, picks_arg, tier_of, origin_of, origins, **kwargs)
+
+    monkeypatch.setattr(find_offers, "load_config", lambda: cfg)
+    monkeypatch.setattr(find_offers, "SleeperClient", lambda *a, **k: _StubSleeper())
+    monkeypatch.setattr(find_offers, "ValuesClient", _StubVC)
+    monkeypatch.setattr(find_offers, "check_calculators", lambda *a, **k: [])
+    monkeypatch.setattr(find_offers, "pick_ledger", _spy_pick_ledger)
+    monkeypatch.setattr(find_offers, "_roster_assets", _spy_roster_assets)
+    monkeypatch.setattr(ff_cli, "console", Console(width=200))
+
+    rc = find_offers.main(["--sell", "Ja'Marr Chase", "--years", "1"])
+    assert rc == 0
+    assert captured["round1_ranks"] is not None
+    assert captured["round1_ranks"] != captured["ranks"]
+    assert (3, 1, "early") in seen_tiers
+    assert (3, 2, "mid") in seen_tiers
+    assert (4, 1, "mid") in seen_tiers
+    assert (4, 2, "early") in seen_tiers
+

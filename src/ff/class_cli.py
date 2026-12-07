@@ -29,7 +29,7 @@ from ff.analysis.prospects import (
     prospect_format_key,
     simulate_rookie_mock,
 )
-from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
+from ff.analysis.standings import power_rank_round_draft_orders, simulate_round_draft_orders
 from ff.contracts import (
     Format,
     MockDraftResult,
@@ -269,10 +269,12 @@ def _league_draft_orders(
     rosters: List[Roster],
     valuations: List[RosterValuation],
     sims: int,
-) -> Tuple[List[List[int]], int, str]:
+) -> Tuple[List[List[int]], Optional[List[List[int]]], int, str]:
     cli = _cli()
     scores, remaining, playoff_teams, median = cli._season_schedule_data(cfg, sc, league, rosters)
-    draft_orders = simulate_draft_orders(
+    bracket, _ = cli._live_losers_bracket(cfg, sc, remaining)
+    is_lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery"
+    draft_orders, later_orders = simulate_round_draft_orders(
         rosters,
         scores,
         remaining,
@@ -280,13 +282,30 @@ def _league_draft_orders(
         median_game=median,
         sims=sims,
         seed=0,
+        draft_order=cfg.draft_order,
+        losers_bracket=bracket,
     )
-    order_basis = "simulated standings"
+    order_basis = (
+        "simulated standings (R1 toilet-bowl lottery, R2-4 reverse standings)"
+        if is_lottery
+        else "simulated standings"
+    )
     if not draft_orders:
         power_ranks = {v.roster_id: v.power_rank for v in valuations}
-        draft_orders = power_rank_draft_orders(power_ranks, sims=sims, seed=0)
-        order_basis = "power rank (pre-week-1)"
-    return draft_orders, playoff_teams, order_basis
+        draft_orders, later_orders = power_rank_round_draft_orders(
+            power_ranks,
+            playoff_teams=playoff_teams,
+            draft_order=cfg.draft_order,
+            sims=sims,
+            seed=0,
+        )
+        order_basis = (
+            "power rank (pre-week-1; R1 toilet-bowl lottery, R2-4 reverse standings)"
+            if is_lottery
+            else "power rank (pre-week-1)"
+        )
+    later_out: Optional[List[List[int]]] = later_orders if is_lottery else None
+    return draft_orders, later_out, playoff_teams, order_basis
 
 
 def _ranks_from_draft_orders(
@@ -294,7 +313,7 @@ def _ranks_from_draft_orders(
     order_basis: str,
     valuations: Sequence[RosterValuation],
 ) -> Dict[int, Optional[int]]:
-    if order_basis == "simulated standings" and draft_orders:
+    if order_basis.startswith("simulated standings") and draft_orders:
         totals: Dict[int, int] = {}
         counts: Dict[int, int] = {}
         for order in draft_orders:
@@ -326,7 +345,7 @@ def _run_league_mock(
     rounds_n: int,
     sims: int,
     windows_map: Optional[Dict[int, TeamWindow]] = None,
-    precomputed_orders: Optional[Tuple[List[List[int]], int, str]] = None,
+    precomputed_orders: Optional[Tuple[Any, ...]] = None,
 ) -> Tuple[MockDraftResult, Dict[int, TeamWindow], str]:
     cli = _cli()
     if windows_map is None:
@@ -341,13 +360,18 @@ def _run_league_mock(
             players_meta=players_meta,
             target_roster_id=mine.roster_id if mine is not None else None,
             window_mode=cfg.window_mode if mine is not None else "auto",
+            next_season=str(draft_year),
         )
         windows_map = {w.roster_id: w for w in windows}
 
+    later_draft_orders: Optional[List[List[int]]] = None
     if precomputed_orders is not None:
-        draft_orders, playoff_teams, order_basis = precomputed_orders
+        if len(precomputed_orders) == 4:
+            draft_orders, later_draft_orders, playoff_teams, order_basis = precomputed_orders
+        else:
+            draft_orders, playoff_teams, order_basis = precomputed_orders
     else:
-        draft_orders, playoff_teams, order_basis = _league_draft_orders(
+        draft_orders, later_draft_orders, playoff_teams, order_basis = _league_draft_orders(
             cfg, sc, league, rosters, valuations, sims
         )
 
@@ -366,6 +390,7 @@ def _run_league_mock(
         targets=targets,
         windows=windows_map,
         playoff_teams=playoff_teams,
+        later_draft_orders=later_draft_orders,
     )
     return mock, windows_map, order_basis
 
@@ -714,7 +739,19 @@ def pick(
         draft_year = parsed_year
 
     precomputed = _league_draft_orders(cfg, sc, league, rosters, valuations, sims)
-    ranks = _ranks_from_draft_orders(precomputed[0], precomputed[2], valuations)
+    r1_orders, later_orders, _, order_basis = precomputed
+    if later_orders is not None and order_basis.startswith("simulated standings"):
+        ranks = _ranks_from_draft_orders(later_orders, order_basis, valuations)
+        r1_ranks: Optional[Dict[int, Optional[int]]] = _ranks_from_draft_orders(
+            r1_orders, order_basis, valuations
+        )
+    else:
+        ranks = _ranks_from_draft_orders(r1_orders, order_basis, valuations)
+        r1_ranks = (
+            _ranks_from_draft_orders(r1_orders, "simulated standings", valuations)
+            if (cfg.draft_order.round1_mode == "toilet_bowl_lottery" and r1_orders)
+            else None
+        )
     ledger = pick_ledger(
         rosters,
         traded_picks,
@@ -722,6 +759,7 @@ def pick(
         ranks,
         seasons=[str(draft_year)],
         rounds=max(default_rounds, parsed_round or 1),
+        round1_ranks=r1_ranks,
     )
     max_ledger_round = max(
         (pk.round for tp in ledger for pk in tp.picks if pk.season == str(draft_year)),

@@ -60,11 +60,18 @@ from ff.analysis.picks import (
 from ff.analysis.plan import buy_candidates, sell_candidates, trade_stance
 from ff.analysis.prospects import build_prospect_board, simulate_rookie_mock
 from ff.analysis.compare import compare_players, resolve_player
-from ff.analysis.standings import power_rank_draft_orders, simulate_draft_orders
+from ff.analysis.standings import (
+    _valid_live_bracket_rows,
+    power_rank_draft_orders,
+    power_rank_round_draft_orders,
+    simulate_draft_orders,
+    simulate_round_draft_orders,
+)
 from ff.analysis.weekly_waivers import weekly_waivers
 from ff.analysis import (
     analyze_league_windows,
     analyze_trade,
+    assess_toilet_bowl_incentive,
     offer_verdict,
     audit_roster,
     available,
@@ -266,17 +273,48 @@ def _league_windows(
     window_mode: Optional[str] = None,
     ledger: Optional[List[TeamPicks]] = None,
     season_phase: Optional[SeasonPhase] = None,
+    season_sim: Optional[List[StandingProjection]] = None,
+    next_season: Optional[str] = None,
 ) -> List[TeamWindow]:
     """Compute competitive windows and duration flags across all league rosters."""
     league_data = league if league is not None else (sc.league(cfg.league_id) or {})
     meta = players_meta if players_meta is not None else sc.players()
     phase = season_phase if season_phase is not None else detect_season_phase(sc.state())
 
+    sim = season_sim
+    if sim is None and cfg.draft_order.round1_mode == "toilet_bowl_lottery":
+        sim = _season_sim_safe(cfg, sc, league_data, rosters)
+
+    resolved_next_season = next_season
+    seasons_for_ledger: Optional[List[str]] = None
+    rounds_for_ledger: Optional[int] = None
     if ledger is None and cfg.format.is_dynasty and hasattr(sc, "traded_picks") and hasattr(sc, "drafts"):
-        seasons, rounds_n = _pick_window(sc, cfg, league_data)
-        ranks = {v.roster_id: v.power_rank for v in valuations}
+        seasons_for_ledger, rounds_for_ledger = _pick_window(sc, cfg, league_data)
+        if resolved_next_season is None and seasons_for_ledger:
+            resolved_next_season = seasons_for_ledger[0]
+        if sim:
+            ranks, r1_ranks, _ = _finish_ranks_by_round(sim, valuations)
+        else:
+            ranks = {v.roster_id: v.power_rank for v in valuations}
+            r1_ranks = None
         traded = sc.traded_picks(cfg.league_id)
-        ledger = pick_ledger(rosters, traded, book, ranks, seasons=seasons, rounds=rounds_n)
+        ledger = pick_ledger(
+            rosters,
+            traded,
+            book,
+            ranks,
+            seasons=seasons_for_ledger,
+            rounds=rounds_for_ledger,
+            round1_ranks=r1_ranks,
+        )
+    elif resolved_next_season is None and ledger:
+        seasons_in_ledger = sorted({str(pk.season) for tp in ledger for pk in tp.picks})
+        if seasons_in_ledger:
+            resolved_next_season = seasons_in_ledger[0]
+    elif resolved_next_season is None and hasattr(sc, "drafts"):
+        seasons_for_ledger, _ = _pick_window(sc, cfg, league_data)
+        if seasons_for_ledger:
+            resolved_next_season = seasons_for_ledger[0]
 
     resolved_mode = (
         (cfg.window_mode if target_roster_id is not None else "auto")
@@ -295,6 +333,9 @@ def _league_windows(
         window_mode=resolved_mode,
         mode_override=mode_override,
         target_roster_id=target_roster_id,
+        draft_order=cfg.draft_order,
+        season_sim=sim,
+        next_season=resolved_next_season,
     )
 
 
@@ -331,29 +372,118 @@ def _season_schedule_data(
     return scores, remaining, playoff_teams, median
 
 
-def _season_sim(cfg: Config, sc: SleeperClient, league: Dict[str, Any],
-                rosters: List[Roster]) -> List[StandingProjection]:
-    """Simulated rest of the regular season; empty before the first game."""
+def _live_losers_bracket(
+    cfg: Config,
+    sc: Any,
+    remaining: Sequence[Sequence[Tuple[int, int]]],
+) -> Tuple[Optional[List[Dict[str, Any]]], bool]:
+    """Fetch and validate Sleeper `losers_bracket` when lottery is active and regular season is done."""
+    if cfg.draft_order.round1_mode != "toilet_bowl_lottery" or remaining:
+        return None, False
+    if not hasattr(sc, "losers_bracket"):
+        return None, False
+    try:
+        raw = sc.losers_bracket(cfg.league_id)
+    except requests.exceptions.RequestException:
+        return None, False
+    if not raw or not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return None, False
+    inferred_teams = {
+        row[key]
+        for row in raw
+        if isinstance(row, dict)
+        for key in ("t1", "t2")
+        if not isinstance(row.get(f"{key}_from"), dict)
+        and isinstance(row.get(key), int)
+        and not isinstance(row.get(key), bool)
+    }
+    if not inferred_teams:
+        return None, False
+    valid = _valid_live_bracket_rows(raw, inferred_teams)
+    if valid is None:
+        return None, False
+    return valid, True
+
+
+def _run_season_sim(
+    cfg: Config,
+    sc: SleeperClient,
+    league: Dict[str, Any],
+    rosters: List[Roster],
+) -> Tuple[List[StandingProjection], bool, bool]:
+    """Run season simulation and report `(projections, regular_season_done, live_bracket_used)`."""
     scores, remaining, playoff_teams, median = _season_schedule_data(cfg, sc, league, rosters)
     if not scores:
-        return []
-    return simulate_season(
+        return [], False, False
+    bracket, live_ok = _live_losers_bracket(cfg, sc, remaining)
+    sim = simulate_season(
         rosters,
         scores,
         remaining,
         median_game=median,
         playoff_teams=playoff_teams,
+        draft_order=cfg.draft_order,
+        losers_bracket=bracket,
     )
+    if live_ok and bracket is not None:
+        non_playoff_set = {p.roster_id for p in sim if p.playoff_odds < 0.50}
+        live_ok = _valid_live_bracket_rows(bracket, non_playoff_set) is not None
+    return sim, not remaining, live_ok
+
+
+def _season_sim(cfg: Config, sc: SleeperClient, league: Dict[str, Any],
+                rosters: List[Roster]) -> List[StandingProjection]:
+    """Simulated rest of the regular season; empty before the first game."""
+    return _run_season_sim(cfg, sc, league, rosters)[0]
+
+
+def _finish_ranks_by_round(
+    sim: List[StandingProjection],
+    valuations: List[RosterValuation],
+) -> Tuple[Dict[int, Optional[int]], Optional[Dict[int, Optional[int]]], str]:
+    """(later_ranks, round1_ranks, basis) for tiering next year's picks (1 = best finish)."""
+    if not sim:
+        return {v.roster_id: v.power_rank for v in valuations}, None, "power rank"
+    if any(p.later_draft_slot is not None for p in sim):
+        later_order = sorted(
+            sim,
+            key=lambda p: (
+                p.later_draft_slot if p.later_draft_slot is not None else p.draft_slot,
+                p.draft_slot,
+                p.roster_id,
+            ),
+            reverse=True,
+        )
+        r1_order = sorted(
+            sim,
+            key=lambda p: (
+                p.draft_slot,
+                p.later_draft_slot if p.later_draft_slot is not None else p.draft_slot,
+                p.roster_id,
+            ),
+            reverse=True,
+        )
+        later_ranks: Dict[int, Optional[int]] = {
+            p.roster_id: i for i, p in enumerate(later_order, 1)
+        }
+        round1_ranks: Dict[int, Optional[int]] = {
+            p.roster_id: i for i, p in enumerate(r1_order, 1)
+        }
+        return (
+            later_ranks,
+            round1_ranks,
+            "projected finish (R1 toilet-bowl lottery, R2-4 reverse standings)",
+        )
+    order = sorted(sim, key=lambda p: (p.draft_slot, p.roster_id), reverse=True)
+    return {p.roster_id: i for i, p in enumerate(order, 1)}, None, "projected finish"
 
 
 def _finish_ranks(sim: List[StandingProjection],
                   valuations: List[RosterValuation]) -> Tuple[Dict[int, Optional[int]], str]:
     """({roster_id: expected finish, 1 = best}, basis) for tiering next year's
     picks: the simulated draft order once games exist, else roster value."""
-    if sim:
-        order = sorted(sim, key=lambda p: p.draft_slot, reverse=True)
-        return {p.roster_id: i for i, p in enumerate(order, 1)}, "projected finish"
-    return {v.roster_id: v.power_rank for v in valuations}, "power rank"
+    later_ranks, _, basis = _finish_ranks_by_round(sim, valuations)
+    return later_ranks, basis
 
 
 def _current_week(state: Dict[str, Any]) -> int:
@@ -793,19 +923,30 @@ def power() -> None:
     valuations = value_all_rosters(rosters, book, players_meta)
     by_id = {r.roster_id: r for r in rosters}
     mine = _pick_roster(rosters, None, cfg.user_id)
-    windows = _league_windows(
-        sc, cfg, book, rosters, valuations,
-        players_meta=players_meta,
-        target_roster_id=mine.roster_id if mine else None,
-        window_mode=cfg.window_mode if mine else "auto",
-    )
-    win_by_id = {w.roster_id: w for w in windows}
-
     league = sc.league(cfg.league_id) or {}
     sim = _season_sim(cfg, sc, league, rosters)
     seasons, rounds_n = _pick_window(sc, cfg, league, 3)
-    ledger = pick_ledger(rosters, sc.traded_picks(cfg.league_id), book,
-                         _finish_ranks(sim, valuations)[0], seasons=seasons, rounds=rounds_n)
+    later_ranks, r1_ranks, _ = _finish_ranks_by_round(sim, valuations)
+    ledger = pick_ledger(
+        rosters,
+        sc.traded_picks(cfg.league_id),
+        book,
+        later_ranks,
+        seasons=seasons,
+        rounds=rounds_n,
+        round1_ranks=r1_ranks,
+    )
+    windows = _league_windows(
+        sc, cfg, book, rosters, valuations,
+        league=league,
+        players_meta=players_meta,
+        target_roster_id=mine.roster_id if mine else None,
+        window_mode=cfg.window_mode if mine else "auto",
+        ledger=ledger,
+        season_sim=sim,
+        next_season=seasons[0],
+    )
+    win_by_id = {w.roster_id: w for w in windows}
     pick_value = {tp.roster_id: tp.total_value for tp in ledger}
     total = {v.roster_id: v.total_value + pick_value.get(v.roster_id, 0) for v in valuations}
     total_rank = {rid: i for i, rid in enumerate(sorted(total, key=lambda k: -total[k]), 1)}
@@ -861,9 +1002,11 @@ def window(
 
     players_meta = sc.players()
     valuations = value_all_rosters(rosters, book, players_meta)
+    league = sc.league(cfg.league_id) or {}
     is_mine = bool(cfg.user_id and target.owner_id == cfg.user_id)
     windows = _league_windows(
         sc, cfg, book, rosters, valuations,
+        league=league,
         players_meta=players_meta,
         mode_override=mode_clean,
         target_roster_id=target.roster_id,
@@ -897,6 +1040,27 @@ def window(
     ])
     console.print(Panel.fit("\n".join(lines), title="Team Window"))
 
+    if tw.toilet_bowl is not None:
+        tb = tw.toilet_bowl
+        tb_style = {
+            "WIN_TOILET_BOWL": "bold green",
+            "NO_OWN_FIRST": "bold red",
+            "PLAYOFF_BOUND": "cyan",
+        }.get(tb.signal, "white")
+        tb_lines = [f"Signal: [{tb_style}]{tb.signal}[/]"]
+        if tb.expected_r1_slot is not None:
+            odds_txt = f" (1.01: {tb.odds_101:.1%})" if tb.odds_101 is not None else ""
+            later_txt = (
+                f"   |   R2-4 exp slot: [bold]{tb.expected_later_slot:.1f}[/]"
+                if tb.expected_later_slot is not None
+                else ""
+            )
+            tb_lines.append(f"R1 exp slot: [bold]{tb.expected_r1_slot:.1f}[/]{odds_txt}{later_txt}")
+        if tb.other_non_playoff_firsts:
+            tb_lines.append(f"Other non-playoff 1sts held: {', '.join(tb.other_non_playoff_firsts)}")
+        tb_lines.append(tb.summary)
+        console.print(Panel.fit("\n".join(tb_lines), title="Toilet Bowl Incentive"))
+
     if tw.flags:
         ft = Table(title="Duration & RB Exposure")
         for c in ("player", "pos", "age", "value", "flag", "reason"):
@@ -929,27 +1093,72 @@ def standings() -> None:
     cfg, sc = _load()
     league = sc.league(cfg.league_id) or {}
     rosters = _league_rosters(cfg, sc)
-    sim = _season_sim(cfg, sc, league, rosters)
+    sim, regular_done, live_bracket_used = _run_season_sim(cfg, sc, league, rosters)
     if not sim:
         _fail("no games played yet this season; standings start after week 1.")
     by_id = {r.roster_id: r for r in rosters}
     settings = league.get("settings") or {}
+    is_lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery" or any(
+        p.later_draft_slot is not None for p in sim
+    )
     t = Table(title=f"{cfg.name} - standings and outlook")
-    for c in ("#", "team", "record", "pts for", "exp wins", "playoffs", "draft slot"):
+    cols = (
+        ("#", "team", "record", "pts for", "exp wins", "playoffs", "r1 slot", "1.01 %", "r2-4 slot")
+        if is_lottery
+        else ("#", "team", "record", "pts for", "exp wins", "playoffs", "draft slot")
+    )
+    for c in cols:
         t.add_column(c, justify="left" if c in ("team", "record") else "right")
     for i, p in enumerate(sim, 1):
         r = by_id[p.roster_id]
         mine = r.owner_id == cfg.user_id
-        t.add_row(str(i), f"[bold]{p.team_name}[/]" if mine else p.team_name,
-                  f"{r.wins}-{r.losses}" + (f"-{r.ties}" if r.ties else ""),
-                  f"{r.points_for:.0f}", f"{p.exp_wins:.1f}",
-                  f"{p.playoff_odds:.0%}", f"{p.draft_slot:.1f}")
+        base_cells = [
+            str(i),
+            f"[bold]{p.team_name}[/]" if mine else p.team_name,
+            f"{r.wins}-{r.losses}" + (f"-{r.ties}" if r.ties else ""),
+            f"{r.points_for:.0f}",
+            f"{p.exp_wins:.1f}",
+            f"{p.playoff_odds:.0%}",
+        ]
+        if is_lottery:
+            odds_101_cell = f"{p.lottery_odds_101:.1%}" if p.lottery_odds_101 is not None else "-"
+            later_cell = f"{p.later_draft_slot:.1f}" if p.later_draft_slot is not None else f"{p.draft_slot:.1f}"
+            base_cells.extend([f"{p.draft_slot:.1f}", odds_101_cell, later_cell])
+        else:
+            base_cells.append(f"{p.draft_slot:.1f}")
+        t.add_row(*base_cells)
     console.print(t)
-    console.print(f"[dim]4,000 simulated finishes of the regular season (playoffs start week "
-                  f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
-                  "each team scores around its points per game, regressed toward the league "
-                  "average. Draft slot assumes reverse order of standings, playoff teams last; "
-                  "it sets early/mid/late pick prices in `ff picks`.[/]")
+    if is_lottery:
+        weights_txt = "/".join(str(w) for w in cfg.draft_order.lottery_weights)
+        adv_txt = (
+            "winner advances" if cfg.draft_order.toilet_bowl_advances == "winner" else "loser advances"
+        )
+        if live_bracket_used:
+            bracket_note = (
+                "Live Sleeper `losers_bracket` results are locked in "
+                "(remaining bracket games, if any, simulated from PPG)."
+            )
+        elif regular_done:
+            bracket_note = (
+                "Live `losers_bracket` unavailable or incomplete; toilet bowl projected from PPG."
+            )
+        else:
+            bracket_note = "Toilet bowl projected from simulated regular-season finishes and PPG."
+        console.print(
+            f"[dim]4,000 simulated finishes of the regular season (playoffs start week "
+            f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
+            f"Round 1 uses toilet-bowl lottery ({adv_txt}; weights {weights_txt}) for non-playoff teams; "
+            f"Rounds 2-4 use strictly reverse regular-season standings (playoff teams last). "
+            f"{bracket_note} Pick tiers in `ff picks` track Round 1 vs Rounds 2-4.[/]"
+        )
+    else:
+        console.print(f"[dim]4,000 simulated finishes of the regular season (playoffs start week "
+                      f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
+                      "each team scores around its points per game, regressed toward the league "
+                      "average. Draft slot assumes reverse order of standings, playoff teams last; "
+                      "it sets early/mid/late pick prices in `ff picks`.[/]")
+    qa_rep = run_qa("standings", projections=sim, rosters=rosters)
+    render_qa_footer(qa_rep, console)
 
 
 # --- plan ----------------------------------------------------------------
@@ -972,25 +1181,63 @@ def plan() -> None:
     mine = next(v for v in valuations if v.roster_id == me.roster_id)
     sim = ctx["season_sim"]
     outlook = next((p for p in sim if p.roster_id == me.roster_id), None)
-    ledger = pick_ledger(rosters, ctx["traded_picks"], book, _finish_ranks(sim, valuations)[0],
-                         seasons=_pick_window(sc, cfg, league, 3)[0], rounds=ctx["rounds"])
+    later_ranks, r1_ranks, _ = _finish_ranks_by_round(sim, valuations)
+    seasons, _ = _pick_window(sc, cfg, league, 3)
+    ledger = pick_ledger(
+        rosters,
+        ctx["traded_picks"],
+        book,
+        later_ranks,
+        seasons=seasons,
+        rounds=ctx["rounds"],
+        round1_ranks=r1_ranks,
+    )
     pick_rank = next(i for i, tp in enumerate(ledger, 1) if tp.roster_id == me.roster_id)
     my_picks_value = ledger[pick_rank - 1].total_value
-    stance = trade_stance(mine.power_rank, len(rosters), outlook.playoff_odds if outlook else None)
+    my_tb = assess_toilet_bowl_incentive(
+        me.roster_id, rosters, sim, ledger, cfg.draft_order, next_season=seasons[0]
+    )
+    winner_adv = cfg.draft_order.toilet_bowl_advances == "winner"
+    my_tb_signal = my_tb.signal if (my_tb is not None and winner_adv) else None
+    stance = trade_stance(
+        mine.power_rank,
+        len(rosters),
+        outlook.playoff_odds if outlook else None,
+        toilet_bowl_signal=my_tb_signal,
+    )
     week = ctx["week"]
     deadline = int(settings.get("trade_deadline") or 0)
     budget = int(settings.get("waiver_budget") or 0)
 
     head = [f"[bold]{me.team_name}[/]   {me.wins}-{me.losses}" + (f"-{me.ties}" if me.ties else "")]
     if outlook:
-        head.append(f"playoff odds [bold]{outlook.playoff_odds:.0%}[/]   expected wins "
-                    f"{outlook.exp_wins:.1f}   projected draft slot [bold]{outlook.draft_slot:.1f}[/]")
+        if outlook.later_draft_slot is not None:
+            odds_101_txt = (
+                f" (1.01: {outlook.lottery_odds_101:.1%})"
+                if outlook.lottery_odds_101 is not None
+                else ""
+            )
+            head.append(
+                f"playoff odds [bold]{outlook.playoff_odds:.0%}[/]   expected wins "
+                f"{outlook.exp_wins:.1f}   R1 slot [bold]{outlook.draft_slot:.1f}[/]{odds_101_txt} | "
+                f"R2-4 slot [bold]{outlook.later_draft_slot:.1f}[/]"
+            )
+        else:
+            head.append(f"playoff odds [bold]{outlook.playoff_odds:.0%}[/]   expected wins "
+                        f"{outlook.exp_wins:.1f}   projected draft slot [bold]{outlook.draft_slot:.1f}[/]")
     head.append(f"players {mine.total_value:,} (#{mine.power_rank}/{len(rosters)})   "
                 f"picks {my_picks_value:,} (#{pick_rank}/{len(rosters)})")
+    if my_tb is not None and my_tb.other_non_playoff_firsts:
+        head.append(f"non-playoff {seasons[0]} 1sts held: {', '.join(my_tb.other_non_playoff_firsts)}")
     head.append(f"stance: [bold cyan]{stance}[/] - " + {
         "seller": "this season will not end in a title; turn points you cannot use into future value",
         "buyer": "you are in the hunt; turn future value into points now",
-        "hold": "neither clearly in nor out; do not pay for either direction yet"}[stance])
+        "hold": "neither clearly in nor out; do not pay for either direction yet",
+        "toilet_bowl": (
+            "out of playoffs with own 1st; hold playable points through Weeks 15-17 "
+            "for 1.01 lottery odds, then shop vets"
+        ),
+    }[stance])
     console.print(Panel.fit("\n".join(head), title=f"plan - week {week}"))
 
     console.print("[bold]this week[/]")
@@ -1033,12 +1280,32 @@ def plan() -> None:
     # Deal with teams going the other way: a seller's partners are the buyers.
     odds = {p.roster_id: p.playoff_odds for p in sim}
     other = {"seller": "buyer", "buyer": "seller"}.get(stance)
-    partners = [r for v in valuations for r in rosters if r.roster_id == v.roster_id != me.roster_id
-                and trade_stance(v.power_rank, len(rosters), odds.get(v.roster_id)) == other]
+
+    def _partner_stance(v: RosterValuation) -> str:
+        rival_sig: Optional[str] = None
+        if winner_adv and cfg.draft_order.round1_mode == "toilet_bowl_lottery":
+            rival_tb = assess_toilet_bowl_incentive(
+                v.roster_id, rosters, sim, ledger, cfg.draft_order, next_season=seasons[0]
+            )
+            rival_sig = rival_tb.signal if rival_tb is not None else None
+        return trade_stance(
+            v.power_rank, len(rosters), odds.get(v.roster_id), toilet_bowl_signal=rival_sig
+        )
+
+    target_stances = {other} if other is not None else ({"buyer", "seller"} if stance == "toilet_bowl" else set())
+    partners = [
+        r for v in valuations for r in rosters
+        if r.roster_id == v.roster_id != me.roster_id and _partner_stance(v) in target_stances
+    ]
     partner_ids = {pid for r in (partners or [r for r in rosters if r is not me]) for pid in r.player_ids}
     buys = buy_candidates(book, {a.id for a in book.assets} - partner_ids, stance)
+    buy_title = (
+        f"target these (on {other} rosters)"
+        if other is not None
+        else "target these (future youth & toilet-bowl points)"
+    )
     for title, rows, col in (("shop these", sells, None),
-                             (f"target these (on {other} rosters)", buys, "owner")):
+                             (buy_title, buys, "owner")):
         if not rows:
             continue
         t = Table(title=title, title_justify="left")
@@ -1144,10 +1411,10 @@ def picks(
     seasons, rounds_n = _pick_window(sc, cfg, league, years, rounds)
 
     valuations = value_all_rosters(rosters, book, sc.players())
-    ranks, basis = _finish_ranks(_season_sim(cfg, sc, league, rosters), valuations)
+    ranks, r1_ranks, basis = _finish_ranks_by_round(_season_sim(cfg, sc, league, rosters), valuations)
     traded = sc.traded_picks(cfg.league_id)
     ledger = pick_ledger(rosters, traded, book, ranks,
-                         seasons=seasons, rounds=rounds_n)
+                         seasons=seasons, rounds=rounds_n, round1_ranks=r1_ranks)
 
     if team is None:
         span = seasons[0] if len(seasons) == 1 else f"{seasons[0]}-{seasons[-1][2:]}"
@@ -1309,6 +1576,7 @@ class _TradePickContext:
     traded_picks: Optional[List[Dict[str, Any]]] = None
     ledger: Optional[List[TeamPicks]] = None
     links: Optional[List[_TradePickLink]] = None
+    season_sim: Optional[List[StandingProjection]] = None
 
 
 def _match_partner_roster(partner: str, rosters: Sequence[Roster]) -> Optional[Roster]:
@@ -1405,7 +1673,8 @@ def _resolve_trade_pick_tokens(
         next_rookie_year = int(seasons_2yr[0])
         traded = sc.traded_picks(cfg.league_id)
         valuations = value_all_rosters(rosters, book, players_meta)
-        ranks, _ = _finish_ranks(_season_sim_safe(cfg, sc, league, rosters), valuations)
+        sim = _season_sim_safe(cfg, sc, league, rosters)
+        ranks, r1_ranks, _ = _finish_ranks_by_round(sim, valuations)
         ledger_seasons, ledger_rounds = _extract_pick_years_and_rounds(
             [*get_tokens, *give_tokens], seasons_2yr, default_rounds
         )
@@ -1416,6 +1685,7 @@ def _resolve_trade_pick_tokens(
             ranks,
             seasons=ledger_seasons,
             rounds=ledger_rounds,
+            round1_ranks=r1_ranks,
         )
     except requests.exceptions.RequestException:
         return give_tokens, get_tokens, _TradePickContext(
@@ -1481,6 +1751,7 @@ def _resolve_trade_pick_tokens(
                 tp = ledger_by_rid.get(target_roster.roster_id)
                 owned_matches: List[FuturePick] = []
                 if tp is not None:
+                    eff_ranks = r1_ranks if (parsed_round == 1 and r1_ranks is not None) else ranks
                     owned_matches = [
                         pk
                         for pk in tp.picks
@@ -1492,7 +1763,7 @@ def _resolve_trade_pick_tokens(
                             for pk in owned_matches
                             if (
                                 pk.tier
-                                or pick_tier(ranks.get(pk.original_roster_id), len(rosters))
+                                or pick_tier(eff_ranks.get(pk.original_roster_id), len(rosters))
                             ) == parsed_tier
                         ]
 
@@ -1518,17 +1789,18 @@ def _resolve_trade_pick_tokens(
                         )
                     continue
 
+                eff_ranks = r1_ranks if (parsed_round == 1 and r1_ranks is not None) else ranks
                 owned_matches.sort(
                     key=lambda pk: (
                         -pk.value,
-                        -(ranks.get(pk.original_roster_id) or 0),
+                        -(eff_ranks.get(pk.original_roster_id) or 0),
                         pk.original_roster_id,
                     )
                 )
                 chosen = owned_matches[0]
                 has_sec_tiers = f"{chosen.season} {chosen.round} early" in book.secondary_map
                 eff_tier = chosen.tier or (
-                    pick_tier(ranks.get(chosen.original_roster_id), len(rosters))
+                    pick_tier(eff_ranks.get(chosen.original_roster_id), len(rosters))
                     if has_sec_tiers
                     else None
                 )
@@ -1601,6 +1873,7 @@ def _resolve_trade_pick_tokens(
         traded_picks=traded,
         ledger=ledger,
         links=links,
+        season_sim=sim,
     )
 
 
@@ -1698,30 +1971,58 @@ def _render_upcoming_class_context(
                     league=pick_ctx.league,
                     players_meta=players_meta,
                     ledger=pick_ctx.ledger,
+                    season_sim=pick_ctx.season_sim,
+                    next_season=str(next_year),
                 )
             }
 
         settings = pick_ctx.league.get("settings") or {}
         playoff_teams = int(settings.get("playoff_teams") or 6)
         draft_orders: List[List[int]] = []
+        later_draft_orders: Optional[List[List[int]]] = None
+        use_lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery"
         if hasattr(sc, "matchups"):
             try:
                 scores, remaining, po_teams, median = _season_schedule_data(cfg, sc, pick_ctx.league, rosters)
                 playoff_teams = po_teams
-                draft_orders = simulate_draft_orders(
-                    rosters,
-                    scores,
-                    remaining,
+                if use_lottery:
+                    bracket, _ = _live_losers_bracket(cfg, sc, remaining)
+                    draft_orders, later_draft_orders = simulate_round_draft_orders(
+                        rosters,
+                        scores,
+                        remaining,
+                        playoff_teams=playoff_teams,
+                        median_game=median,
+                        sims=400,
+                        seed=0,
+                        draft_order=cfg.draft_order,
+                        losers_bracket=bracket,
+                    )
+                else:
+                    draft_orders = simulate_draft_orders(
+                        rosters,
+                        scores,
+                        remaining,
+                        playoff_teams=playoff_teams,
+                        median_game=median,
+                        sims=400,
+                        seed=0,
+                    )
+            except requests.exceptions.RequestException:
+                draft_orders = []
+                later_draft_orders = None
+        if not draft_orders:
+            power_ranks = {v.roster_id: v.power_rank for v in valuations}
+            if use_lottery:
+                draft_orders, later_draft_orders = power_rank_round_draft_orders(
+                    power_ranks,
                     playoff_teams=playoff_teams,
-                    median_game=median,
+                    draft_order=cfg.draft_order,
                     sims=400,
                     seed=0,
                 )
-            except requests.exceptions.RequestException:
-                draft_orders = []
-        if not draft_orders:
-            power_ranks = {v.roster_id: v.power_rank for v in valuations}
-            draft_orders = power_rank_draft_orders(power_ranks, sims=400, seed=0)
+            else:
+                draft_orders = power_rank_draft_orders(power_ranks, sims=400, seed=0)
 
         mock_res = simulate_rookie_mock(
             board,
@@ -1738,6 +2039,7 @@ def _render_upcoming_class_context(
             targets=targets,
             windows=windows_map,
             playoff_teams=playoff_teams,
+            later_draft_orders=later_draft_orders,
         )
     except Exception as exc:
         console.print(f"[dim]Upcoming class context unavailable for {next_year} ({exc}).[/]")
@@ -1996,8 +2298,14 @@ def trade(
         phase = detect_season_phase(sc.state())
     else:
         phase = detect_season_phase(None)
+    sim: List[StandingProjection] = list(pick_ctx.season_sim or [])
     if cfg.user_id and hasattr(sc, "rosters") and hasattr(sc, "league_users"):
         rosters = pick_ctx.rosters if pick_ctx.rosters is not None else _league_rosters(cfg, sc)
+        if not sim and pick_ctx.has_league_data and cfg.draft_order.round1_mode == "toilet_bowl_lottery":
+            league_for_sim = (
+                pick_ctx.league if pick_ctx.league is not None else (sc.league(cfg.league_id) or {})
+            )
+            sim = _season_sim_safe(cfg, sc, league_for_sim, rosters)
         mine = _pick_roster(rosters, None, cfg.user_id)
         if mine is not None:
             valuations = (
@@ -2014,9 +2322,39 @@ def trade(
                 window_mode=cfg.window_mode,
                 ledger=pick_ctx.ledger,
                 season_phase=phase,
+                season_sim=sim if pick_ctx.has_league_data else None,
+                next_season=str(pick_ctx.next_rookie_year),
             )
             my_window = next((w for w in windows if w.roster_id == mine.roster_id), None)
-    filters = evaluate_trade_filters(evaluation, my_window, phase)
+    give_first_origins: Set[int] = {
+        lk.original_roster_id
+        for lk in (pick_ctx.links or ())
+        if lk.side_label == "You give"
+        and lk.season == pick_ctx.next_rookie_year
+        and lk.round == 1
+        and lk.original_roster_id is not None
+    }
+    get_first_origins: Set[int] = {
+        lk.original_roster_id
+        for lk in (pick_ctx.links or ())
+        if lk.side_label == "You get"
+        and lk.season == pick_ctx.next_rookie_year
+        and lk.round == 1
+        and lk.original_roster_id is not None
+    }
+    non_playoff_ids: Optional[Set[int]] = (
+        {p.roster_id for p in sim if p.playoff_odds < 0.50} if sim else None
+    )
+    filters = evaluate_trade_filters(
+        evaluation,
+        my_window,
+        phase,
+        draft_order=cfg.draft_order,
+        non_playoff_roster_ids=non_playoff_ids,
+        next_season=str(pick_ctx.next_rookie_year),
+        give_first_origins=give_first_origins or None,
+        get_first_origins=get_first_origins or None,
+    )
     signal_styles = {
         "ALIGNED": "bold green",
         "TAILWIND": "bold green",
@@ -2089,10 +2427,11 @@ def _print_generic_pick_hints(cfg: Config, sc: SleeperClient, book: ValueBook,
     league = sc.league(cfg.league_id) or {}
     rosters = _league_rosters(cfg, sc)
     valuations = value_all_rosters(rosters, book, sc.players())
-    ranks, basis = _finish_ranks(_season_sim(cfg, sc, league, rosters), valuations)
+    ranks, r1_ranks, basis = _finish_ranks_by_round(_season_sim(cfg, sc, league, rosters), valuations)
     seasons = sorted({k.split()[0] for k in keys})
     ledger = pick_ledger(rosters, sc.traded_picks(cfg.league_id), book, ranks,
-                         seasons=seasons, rounds=max(int(k.split()[1]) for k in keys))
+                         seasons=seasons, rounds=max(int(k.split()[1]) for k in keys),
+                         round1_ranks=r1_ranks)
     mine = _pick_roster(rosters, None, cfg.user_id)
     for key in keys:
         season, rnd = key.split()
@@ -3358,9 +3697,14 @@ def qa_cmd(
     start = base + 1 if latest else base
     seasons = [str(start + i) for i in range(2)]
     rounds_n = int((league.get("settings") or {}).get("draft_rounds") or 4)
-    ranks, _ = _finish_ranks(_season_sim(cfg, sc, league, rosters), valuations)
+    sim = _season_sim(cfg, sc, league, rosters)
+    if sim:
+        reports.append(run_qa("standings", projections=sim, rosters=rosters))
+    ranks, r1_ranks, _ = _finish_ranks_by_round(sim, valuations)
     traded = sc.traded_picks(cfg.league_id)
-    ledger = pick_ledger(rosters, traded, book, ranks, seasons=seasons, rounds=rounds_n)
+    ledger = pick_ledger(
+        rosters, traded, book, ranks, seasons=seasons, rounds=rounds_n, round1_ranks=r1_ranks
+    )
     reports.append(run_qa("picks", ledger=ledger, rosters=rosters, traded_picks=traded))
 
     # 4. Values audit
@@ -3400,6 +3744,8 @@ def qa_cmd(
         target_roster_id=my_roster.roster_id if my_roster else None,
         window_mode=cfg.window_mode if my_roster else "auto",
         ledger=ledger,
+        season_sim=sim,
+        next_season=seasons[0],
     )
     reports.append(run_qa("window", windows=windows, rosters=rosters))
 

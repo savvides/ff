@@ -790,3 +790,81 @@ def test_class_import_malformed_json_pick_year_inference_and_single_sim(
     assert res_risers.exit_code == 0, res_risers.output
     assert "no prior 'espn' snapshots" in res_risers.output.lower()
 
+
+def test_league_draft_orders_threads_round_split_into_mock(class_env, monkeypatch):
+    import ff.class_cli as class_cli_mod
+    from ff.contracts import DraftOrderRules, ProspectTarget
+    from ff.core.config import load_config, save_config
+
+    cfg = load_config()
+    # class_env has 6 rosters with playoff_teams=4 -> 2 non-playoff teams -> 2 lottery weights.
+    cfg.draft_order = DraftOrderRules(
+        round1_mode="toilet_bowl_lottery",
+        lottery_weights=[20, 10],
+        toilet_bowl_advances="winner",
+    )
+    save_config(cfg)
+
+    seen_mock_kwargs = []
+    orig_sim_mock = class_cli_mod.simulate_rookie_mock
+
+    def _spy_sim_mock(*args, **kwargs):
+        seen_mock_kwargs.append(kwargs)
+        return orig_sim_mock(*args, **kwargs)
+
+    monkeypatch.setattr(class_cli_mod, "simulate_rookie_mock", _spy_sim_mock)
+
+    sc = cli_mod.SleeperClient()
+    league = sc.league(cfg.league_id)
+    rosters = class_env["rosters"]
+    book = class_env["book"]
+    players_meta = sc.players()
+    valuations = class_cli_mod.value_all_rosters(rosters, book, players_meta)
+    board = class_cli_mod.build_prospect_board(
+        fmt=cfg.format,
+        num_teams=len(rosters),
+        rounds=2,
+        source="espn",
+        espn_raw=class_env["bundle_state"]["espn"],
+    )
+    targets: list[ProspectTarget] = []
+
+    mock_res, _, basis = class_cli_mod._run_league_mock(
+        cfg=cfg,
+        sc=sc,
+        league=league,
+        rosters=rosters,
+        book=book,
+        players_meta=players_meta,
+        valuations=valuations,
+        traded_picks=class_env["traded"],
+        board=board,
+        targets=targets,
+        draft_year=2027,
+        rounds_n=2,
+        sims=60,
+    )
+    assert seen_mock_kwargs
+    assert seen_mock_kwargs[0].get("later_draft_orders") is not None
+    assert seen_mock_kwargs[0]["later_draft_orders"] != (
+        seen_mock_kwargs[0].get("draft_orders") if "draft_orders" in seen_mock_kwargs[0] else []
+    )
+    assert "toilet-bowl lottery" in basis
+    r1_slots = {po.original_roster_id: po.expected_slot for po in mock_res.pick_outlooks if po.round == 1}
+    r2_slots = {po.original_roster_id: po.expected_slot for po in mock_res.pick_outlooks if po.round == 2}
+    assert r1_slots != r2_slots
+
+    # ff class pick threads round1_ranks into pick_ledger when toilet_bowl_lottery is active
+    captured_ledger_calls = []
+    orig_ledger = class_cli_mod.pick_ledger
+
+    def _spy_ledger(*args, **kwargs):
+        captured_ledger_calls.append(kwargs.get("round1_ranks"))
+        return orig_ledger(*args, **kwargs)
+
+    monkeypatch.setattr(class_cli_mod, "pick_ledger", _spy_ledger)
+    res_pick = runner.invoke(app, ["class", "pick", "2027 1st", "--sims", "40"])
+    assert res_pick.exit_code == 0, res_pick.output
+    assert captured_ledger_calls and captured_ledger_calls[-1] is not None
+
+

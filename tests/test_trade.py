@@ -702,3 +702,64 @@ def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
     assert res_qa.exit_code != 0
     assert isinstance(res_qa.exception, QAInvariantError)
 
+
+def test_trade_toilet_bowl_first_origins_and_non_playoff_filter(monkeypatch):
+    from typer.testing import CliRunner
+    import ff.cli as cli_mod
+    from ff.cli import app
+    from ff.contracts import DraftOrderRules
+    from ff.core.config import load_config, save_config
+
+    _setup_trade_class_env(monkeypatch, complete_sleeper=True)
+    cfg = load_config()
+    cfg.draft_order = DraftOrderRules(
+        round1_mode="toilet_bowl_lottery",
+        lottery_weights=[20, 10],
+        toilet_bowl_advances="winner",
+    )
+    save_config(cfg)
+
+    seen_filter_kwargs = []
+    orig_eval_filters = cli_mod.evaluate_trade_filters
+
+    def _spy_eval_filters(*args, **kwargs):
+        seen_filter_kwargs.append(kwargs)
+        return orig_eval_filters(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "evaluate_trade_filters", _spy_eval_filters)
+    runner = CliRunner()
+
+    # In _setup_trade_class_env (6 teams, 4 playoff): Rebuild Crew (4) and Mid Pack (5) miss playoffs.
+    # Gridiron Kings (3) owns Rebuild Crew's (4) 2027 1st, while Alice (1, playoff team) gives Trey McBride.
+    res = runner.invoke(
+        app,
+        ["trade", "--give", "Trey McBride", "--get", "Gridiron Kings 2027 1st", "--no-prospects"],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen_filter_kwargs
+    kw = seen_filter_kwargs[-1]
+    assert kw["draft_order"] == cfg.draft_order
+    assert kw["next_season"] == "2027"
+    assert kw["get_first_origins"] == {4}
+    assert kw["give_first_origins"] is None
+    assert kw["non_playoff_roster_ids"] is not None and 4 in kw["non_playoff_roster_ids"]
+    assert "Toilet Bowl" in res.output
+
+    # With Upcoming Class Context enabled (default), simulate_rookie_mock receives non-None later_draft_orders
+    seen_mock_later = []
+    orig_sim_mock = cli_mod.simulate_rookie_mock
+
+    def _spy_sim_mock(*args, **kwargs):
+        seen_mock_later.append(kwargs.get("later_draft_orders"))
+        return orig_sim_mock(*args, **kwargs)
+
+    monkeypatch.setattr(cli_mod, "simulate_rookie_mock", _spy_sim_mock)
+    res_ctx = runner.invoke(
+        app,
+        ["trade", "--give", "Trey McBride", "--get", "Gridiron Kings 2027 1st"],
+    )
+    assert res_ctx.exit_code == 0, res_ctx.output
+    assert seen_mock_later and seen_mock_later[-1] is not None
+    assert "Upcoming Class Context" in res_ctx.output
+
+

@@ -1054,3 +1054,342 @@ def test_config_set_draft_order_preserves_defaults_and_validates(ff_home, monkey
 
     rev = runner.invoke(app, ["config", "set-draft-order", "reverse-standings"])
     assert rev.exit_code == 0 and load_config().draft_order.round1_mode == "reverse_standings"
+
+
+def test_finish_ranks_by_round_breaks_tied_r1_slots_deterministically():
+    from ff.cli import _finish_ranks, _finish_ranks_by_round
+    from ff.contracts import RosterValuation, StandingProjection
+
+    tied_sim = [
+        StandingProjection(
+            roster_id=1, team_name="T1", exp_wins=11.0, playoff_odds=1.0,
+            draft_slot=6.0, later_draft_slot=6.0, lottery_odds_101=0.0,
+        ),
+        StandingProjection(
+            roster_id=5, team_name="T5", exp_wins=8.0, playoff_odds=0.9,
+            draft_slot=4.0, later_draft_slot=4.0, lottery_odds_101=0.0,
+        ),
+        StandingProjection(
+            roster_id=6, team_name="T6", exp_wins=8.0, playoff_odds=0.9,
+            draft_slot=4.0, later_draft_slot=4.0, lottery_odds_101=0.0,
+        ),
+        StandingProjection(
+            roster_id=3, team_name="T3", exp_wins=4.0, playoff_odds=0.05,
+            draft_slot=2.5, later_draft_slot=3.0, lottery_odds_101=0.2,
+        ),
+        StandingProjection(
+            roster_id=4, team_name="T4", exp_wins=2.0, playoff_odds=0.0,
+            draft_slot=2.5, later_draft_slot=1.0, lottery_odds_101=0.2,
+        ),
+        StandingProjection(
+            roster_id=2, team_name="T2", exp_wins=5.0, playoff_odds=0.1,
+            draft_slot=2.0, later_draft_slot=2.0, lottery_odds_101=0.6,
+        ),
+    ]
+    valuations = [
+        RosterValuation(roster_id=i, team_name=f"T{i}", total_value=7000 - i * 500, power_rank=i)
+        for i in range(1, 7)
+    ]
+
+    later_r, r1_r, basis = _finish_ranks_by_round(tied_sim, valuations)
+    assert "toilet-bowl lottery" in basis
+    assert r1_r is not None and len(set(r1_r.values())) == len(tied_sim)
+    assert len(set(later_r.values())) == len(tied_sim)
+    # Tied draft_slot=2.5 breaks deterministically via later_draft_slot (3.0 > 1.0 -> earlier rank = later pick).
+    assert r1_r[3] < r1_r[4]
+    # Tied draft_slot=4.0 and later_draft_slot=4.0 breaks deterministically via roster_id (6 > 5).
+    assert r1_r[6] < r1_r[5]
+    assert _finish_ranks_by_round(tied_sim, valuations) == (later_r, r1_r, basis)
+    assert _finish_ranks(tied_sim, valuations) == (later_r, basis)
+
+    empty_later, empty_r1, empty_basis = _finish_ranks_by_round([], valuations)
+    assert empty_later == {i: i for i in range(1, 7)}
+    assert empty_r1 is None
+    assert empty_basis == "power rank"
+
+
+def test_live_losers_bracket_gates_on_mode_remaining_errors_and_skeleton():
+    import requests
+    from ff.cli import _live_losers_bracket
+    from ff.contracts import DraftOrderRules
+    from ff.core.config import Config
+
+    lotto_cfg = Config(
+        league_id="LG_TB",
+        season=2026,
+        draft_order=DraftOrderRules(round1_mode="toilet_bowl_lottery", lottery_weights=[20, 10]),
+    )
+    rev_cfg = Config(league_id="LG_TB", season=2026)
+
+    valid_bracket = [
+        {"m": 2, "r": 2, "p": 1, "t1": 3, "t2": 4, "w": 3, "l": 4},
+    ]
+
+    class _BracketClient:
+        def __init__(self, payload=None, exc=None):
+            self.payload = payload
+            self.exc = exc
+            self.calls = 0
+
+        def losers_bracket(self, lid):
+            self.calls += 1
+            if self.exc is not None:
+                raise self.exc
+            return self.payload
+
+    class _MinimalClient:
+        pass
+
+    c_rev = _BracketClient(valid_bracket)
+    assert _live_losers_bracket(rev_cfg, c_rev, []) == (None, False)
+    assert c_rev.calls == 0
+
+    c_rem = _BracketClient(valid_bracket)
+    assert _live_losers_bracket(lotto_cfg, c_rem, [[(1, 2)]]) == (None, False)
+    assert c_rem.calls == 0
+
+    assert _live_losers_bracket(lotto_cfg, _MinimalClient(), []) == (None, False)
+
+    c_err = _BracketClient(exc=requests.exceptions.RequestException("down"))
+    assert _live_losers_bracket(lotto_cfg, c_err, []) == (None, False)
+    assert c_err.calls == 1
+
+    c_skel = _BracketClient([{"m": 1, "r": 1, "t1": None, "t2": None, "w": None, "l": None}])
+    assert _live_losers_bracket(lotto_cfg, c_skel, []) == (None, False)
+
+    c_ok = _BracketClient(valid_bracket)
+    rows, ok = _live_losers_bracket(lotto_cfg, c_ok, [])
+    assert ok is True and rows == valid_bracket and c_ok.calls == 1
+
+
+def test_standings_window_plan_picks_and_trade_toilet_bowl_cli(ff_home, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    import requests
+    from rich.console import Console
+    from ff.contracts import Asset, DraftOrderRules, Format
+    from ff.contracts.models import WeeklyContext, WeeklyPlayer
+    from ff.values import ValueBook
+
+    league = {
+        "league_id": "LG_TB",
+        "name": "Toilet Bowl League",
+        "season": "2026",
+        "total_rosters": 12,
+        "roster_positions": ["QB", "RB", "WR", "TE", "FLEX", "SUPER_FLEX", "BN", "BN"],
+        "scoring_settings": {"rec": 1.0, "bonus_rec_te": 0.5},
+        "settings": {
+            "type": 2,
+            "draft_rounds": 3,
+            "playoff_teams": 6,
+            "start_week": 1,
+            "playoff_week_start": 3,
+            "taxi_slots": 2,
+            "reserve_slots": 1,
+        },
+    }
+    users_raw = [
+        {"user_id": f"u{i}", "display_name": f"user{i}", "metadata": {"team_name": f"Team {i}"}}
+        for i in range(1, 13)
+    ]
+
+    rosters_raw = []
+    players_meta = {
+        "p_rud": {"full_name": "Mason Rudolph", "position": "QB", "team": "TEN", "age": 29, "years_exp": 7},
+    }
+    assets = [
+        Asset(id="p_rud", name="Mason Rudolph", position="QB", team="TEN", age=29.0, value=350, secondary_value=350, redraft_value=950),
+        Asset(id="2027 1 early", name="2027 1st (Early)", kind="pick", position="PICK", value=6400, secondary_value=6400),
+        Asset(id="2027 1 mid", name="2027 1st (Mid)", kind="pick", position="PICK", value=5300, secondary_value=5300),
+        Asset(id="2027 1 late", name="2027 1st (Late)", kind="pick", position="PICK", value=3900, secondary_value=3900),
+        Asset(id="2027 2 early", name="2027 2nd (Early)", kind="pick", position="PICK", value=2500, secondary_value=2500),
+        Asset(id="2027 2 mid", name="2027 2nd (Mid)", kind="pick", position="PICK", value=2000, secondary_value=2000),
+        Asset(id="2027 2 late", name="2027 2nd (Late)", kind="pick", position="PICK", value=1500, secondary_value=1500),
+        Asset(id="2027 3 early", name="2027 3rd (Early)", kind="pick", position="PICK", value=900, secondary_value=900),
+        Asset(id="2027 3 mid", name="2027 3rd (Mid)", kind="pick", position="PICK", value=600, secondary_value=600),
+        Asset(id="2027 3 late", name="2027 3rd (Late)", kind="pick", position="PICK", value=350, secondary_value=350),
+        Asset(id="2027 3", name="2027 3rd", kind="pick", position="PICK", value=600, secondary_value=600),
+        Asset(id="2028 1", name="2028 1st", kind="pick", position="PICK", value=4500, secondary_value=4500),
+        Asset(id="2028 2", name="2028 2nd", kind="pick", position="PICK", value=1800, secondary_value=1800),
+        Asset(id="2028 3", name="2028 3rd", kind="pick", position="PICK", value=550, secondary_value=550),
+    ]
+    for i in range(1, 13):
+        qb_id = f"qb_{i}"
+        wr_id = f"wr_{i}"
+        players_meta[qb_id] = {"full_name": f"QB Player {i}", "position": "QB", "team": "BUF", "age": 25, "years_exp": 3}
+        players_meta[wr_id] = {
+            "full_name": f"WR Player {i}", "position": "WR", "team": "CIN",
+            "age": 29 if i == 10 else 24, "years_exp": 6 if i == 10 else 2,
+        }
+        qb_val = 9000 - i * 400
+        wr_val = 2200 if i == 10 else 6500 - i * 350
+        wr_redraft = 3500 if i == 10 else wr_val
+        assets.append(Asset(id=qb_id, name=f"QB Player {i}", position="QB", team="BUF", age=25.0, value=qb_val, secondary_value=qb_val, redraft_value=qb_val))
+        assets.append(Asset(id=wr_id, name=f"WR Player {i}", position="WR", team="CIN", age=29.0 if i == 10 else 24.0, value=wr_val, secondary_value=wr_val, redraft_value=wr_redraft))
+        wins = 2 if i <= 6 else 0
+        pf = 300.0 - i * 10.0 if i <= 6 else 120.0 + (i - 7) * 15.0
+        rosters_raw.append({
+            "roster_id": i,
+            "owner_id": f"u{i}",
+            "players": [qb_id, wr_id],
+            "starters": [qb_id, wr_id],
+            "settings": {
+                "wins": wins,
+                "losses": 2 - wins,
+                "ties": 0,
+                "fpts": int(pf),
+                "fpts_decimal": 0,
+                "ppts": int(pf),
+            },
+        })
+
+    sec_map = {a.id: a.secondary_value for a in assets if a.secondary_value is not None}
+    book = ValueBook(
+        assets,
+        fmt=Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=12, ppr=1.0, tep=0.5),
+        secondary_source="dp",
+        secondary_label="DynastyProcess",
+        secondary_map=sec_map,
+    )
+
+    matchup_rows = {
+        1: [
+            {"roster_id": i, "matchup_id": (i - 1) % 6 + 1, "points": 150.0 - i * 5.0 if i <= 6 else 60.0 + (i - 7) * 8.0}
+            for i in range(1, 13)
+        ],
+        2: [
+            {"roster_id": i, "matchup_id": (i - 1) % 6 + 1, "points": 155.0 - i * 5.0 if i <= 6 else 65.0 + (i - 7) * 8.0}
+            for i in range(1, 13)
+        ],
+    }
+
+    # Completed 6-team bracket where Team 10 finishes 1st in toilet bowl (highest 1.01 odds).
+    completed_bracket = [
+        {"m": 1, "r": 1, "t1": 9, "t2": 10, "w": 10, "l": 9},
+        {"m": 2, "r": 1, "t1": 8, "t2": 11, "w": 11, "l": 8},
+        {"m": 3, "r": 2, "t1": 12, "t2": 10, "t2_from": {"w": 1}, "w": 10, "l": 12},
+        {"m": 4, "r": 2, "t1": 7, "t2": 11, "t2_from": {"w": 2}, "w": 11, "l": 7},
+        {"m": 5, "p": 5, "r": 2, "t1": 9, "t2": 8, "t1_from": {"l": 1}, "t2_from": {"l": 2}, "w": 9, "l": 8},
+        {"m": 6, "p": 1, "r": 3, "t1": 10, "t2": 11, "t1_from": {"w": 3}, "t2_from": {"w": 4}, "w": 10, "l": 11},
+        {"m": 7, "p": 3, "r": 3, "t1": 12, "t2": 7, "t1_from": {"l": 3}, "t2_from": {"l": 4}, "w": 12, "l": 7},
+    ]
+    bracket_state = {"mode": "live"}
+
+    class _ToiletBowlSleeper:
+        def state(self, sport="nfl", *, fresh=False):
+            return {"season": "2026", "previous_season": "2025", "season_type": "regular", "week": 15, "display_week": 15}
+
+        def league(self, lid, *, fresh=False):
+            return league
+
+        def rosters(self, lid, *, fresh=False):
+            return rosters_raw
+
+        def league_users(self, lid):
+            return users_raw
+
+        def players(self, sport="nfl", *, fresh=False):
+            return players_meta
+
+        def trending(self, sport="nfl", kind="add", lookback_hours=24, limit=25):
+            return []
+
+        def traded_picks(self, lid):
+            return []
+
+        def matchups(self, lid, week, *, ttl=0):
+            return matchup_rows.get(week, [])
+
+        def drafts(self, lid):
+            return [{"draft_id": "DR_TB", "status": "complete", "type": "linear", "season": "2026", "settings": {"teams": 12, "rounds": 3}}]
+
+        def losers_bracket(self, lid):
+            if bracket_state["mode"] == "error":
+                raise requests.exceptions.RequestException("bracket timeout")
+            if bracket_state["mode"] == "skeleton":
+                return [{"m": 1, "r": 1, "t1": None, "t2": None, "w": None, "l": None}]
+            return completed_bracket
+
+    class _Values:
+        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
+            return book
+
+    class _Projections:
+        def week(self, season, week, positions=None, *, fresh=False):
+            return {"qb_10": {"pass_yd": 250, "pass_td": 2}, "wr_10": {"rec": 6, "rec_yd": 80}}
+
+    def _fake_weekly(sc, league_id, roster, season, week, league_data, meta, candidate_meta=None):
+        now = datetime(2026, 12, 12, tzinfo=timezone.utc)
+        ctx = WeeklyContext(as_of=now, players={
+            p: WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(days=1), source="fixture")
+            for p in set(roster.player_ids) | set(candidate_meta or {})
+        })
+        return ctx, {**meta, **(candidate_meta or {})}
+
+    save_config(
+        Config(
+            league_id="LG_TB",
+            season=2026,
+            name="Toilet Bowl League",
+            format=detect_format(league),
+            username="user10",
+            user_id="u10",
+            draft_order=DraftOrderRules(
+                round1_mode="toilet_bowl_lottery",
+                lottery_weights=[20, 17, 14, 11, 8, 5],
+                toilet_bowl_advances="winner",
+            ),
+        )
+    )
+    monkeypatch.setattr("ff.cli.console", Console(width=200))
+    monkeypatch.setenv("COLUMNS", "200")
+    monkeypatch.setenv("FF_QA", "summary")
+    monkeypatch.setattr("ff.cli.SleeperClient", lambda *a, **k: _ToiletBowlSleeper())
+    monkeypatch.setattr("ff.cli.ValuesClient", lambda *a, **k: _Values())
+    monkeypatch.setattr("ff.cli.ProjectionsClient", lambda *a, **k: _Projections())
+    monkeypatch.setattr("ff.cli.load_weekly", _fake_weekly)
+
+    res_st = runner.invoke(app, ["standings"])
+    assert res_st.exit_code == 0, res_st.output
+    assert all(col in res_st.stdout for col in ("r1 slot", "1.01 %", "r2-4 slot"))
+    assert "20/17/14/11/8/5" in res_st.stdout
+    assert "losers_bracket" in res_st.stdout
+    assert "QA:" in res_st.stdout
+
+    # Fallback footer when live bracket is unreachable or skeleton
+    bracket_state["mode"] = "error"
+    res_st_err = runner.invoke(app, ["standings"])
+    assert res_st_err.exit_code == 0, res_st_err.output
+    assert "ppg" in res_st_err.stdout.lower()
+
+    bracket_state["mode"] = "live"
+    res_pk = runner.invoke(app, ["picks"])
+    assert res_pk.exit_code == 0, res_pk.output
+    assert "R1 toilet-bowl lottery, R2-4 reverse standings" in res_pk.stdout
+
+    res_pk_team = runner.invoke(app, ["picks", "Team 10"])
+    assert res_pk_team.exit_code == 0, res_pk_team.output
+    assert "early" in res_pk_team.stdout and "mid" in res_pk_team.stdout
+
+    res_pw = runner.invoke(app, ["power"])
+    assert res_pw.exit_code == 0, res_pw.output
+    assert "QA:" in res_pw.stdout
+
+    res_wn = runner.invoke(app, ["window"])
+    assert res_wn.exit_code == 0, res_wn.output
+    assert "Toilet Bowl" in res_wn.stdout
+    assert "WIN_TOILET_BOWL" in res_wn.stdout
+
+    res_pl = runner.invoke(app, ["plan"])
+    assert res_pl.exit_code == 0, res_pl.output
+    assert "toilet_bowl" in res_pl.stdout and "R1 slot" in res_pl.stdout and "R2-4 slot" in res_pl.stdout
+    assert "on None rosters" not in res_pl.stdout
+
+    res_tr = runner.invoke(app, ["trade", "--give", "2027 late 3rd", "--get", "Mason Rudolph"])
+    assert res_tr.exit_code == 0, res_tr.output
+    assert "Toilet Bowl" in res_tr.stdout and "TAILWIND" in res_tr.stdout
+
+    res_qa = runner.invoke(app, ["qa", "--verbose"])
+    assert res_qa.exit_code == 0, res_qa.output
+    assert "standings" in res_qa.stdout
+    assert "ALL INVARIANTS PASSED" in res_qa.stdout
+

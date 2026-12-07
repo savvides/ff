@@ -27,6 +27,7 @@ passed off as a target.
 from __future__ import annotations
 
 import argparse
+import inspect
 import itertools
 import sys
 from pathlib import Path
@@ -35,7 +36,14 @@ from typing import AbstractSet, Callable, Dict, List, Optional, Sequence, Set, T
 from ff import cli
 from ff.analysis import apply_site_adjustments, offer_verdict, pick_ledger, pick_tier, value_all_rosters
 from ff.analysis.fit import positional_standing, startable_value, starting_assets
-from ff.cli import _finish_ranks, _has_secondary, _pick_window, _season_sim, _secondary_short, render_news_review
+from ff.cli import (
+    _finish_ranks_by_round,
+    _has_secondary,
+    _pick_window,
+    _season_sim,
+    _secondary_short,
+    render_news_review,
+)
 from ff.contracts import Asset, FuturePick, OfferVerdict, Roster, TradeEvaluation, TradeSide
 from ff.core.config import load_config
 from ff.news import review_players
@@ -204,7 +212,7 @@ def _roster_assets(
     book: ValueBook,
     players: Sequence[Asset],
     picks: Sequence[FuturePick],
-    tier_of: Callable[[int], str],
+    tier_of: Callable[..., str],
     origin_of: Callable[[int], str],
     origins: Dict[str, str],
     *,
@@ -217,9 +225,11 @@ def _roster_assets(
     for non-KTC markets when tiered picks are absent).
     A second pick at the same tier is named "#2" (and so on); `origins` records
     whose pick each name is, so an offer says which one to ask for."""
+    takes_round = len(inspect.signature(tier_of).parameters) >= 2
     assets = list(players)
     for p in picks:
-        pick = book.pick_at_tier(p.season, p.round, tier_of(p.original_roster_id))
+        tier = tier_of(p.original_roster_id, p.round) if takes_round else tier_of(p.original_roster_id)
+        pick = book.pick_at_tier(p.season, p.round, tier)
         if pick is None:
             continue
         if not fc_only and pick.secondary_value is None:
@@ -294,15 +304,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     meta = sc.players()
     valuations = value_all_rosters(rosters, book, meta)  # players priced, with injury/depth status
     val_of = {v.roster_id: v for v in valuations}
-    ranks, _ = _finish_ranks(_season_sim(cfg, sc, league, rosters), valuations)
+    ranks, r1_ranks, basis = _finish_ranks_by_round(_season_sim(cfg, sc, league, rosters), valuations)
     roster_positions = league.get("roster_positions") or []
     seasons, rounds = _pick_window(sc, cfg, league, years=args.years)
-    ledger = {tp.roster_id: tp.picks for tp in pick_ledger(rosters, sc.traded_picks(cfg.league_id), book,
-                                                           ranks, seasons=seasons, rounds=rounds)}
+    ledger = {
+        tp.roster_id: tp.picks
+        for tp in pick_ledger(
+            rosters,
+            sc.traded_picks(cfg.league_id),
+            book,
+            ranks,
+            seasons=seasons,
+            rounds=rounds,
+            round1_ranks=r1_ranks,
+        )
+    }
     team_of = {r.roster_id: r.team_name for r in rosters}
 
-    def tier_of(original_roster_id: int) -> str:
-        return pick_tier(ranks.get(original_roster_id), len(rosters))
+    def tier_of(original_roster_id: int, rnd: int = 2) -> str:
+        ranks_for_round = r1_ranks if (rnd == 1 and r1_ranks is not None) else ranks
+        return pick_tier(ranks_for_round.get(original_roster_id), len(rosters))
 
     mine = next(r for r in rosters if r.owner_id == cfg.user_id)
     my_val = val_of[mine.roster_id]
@@ -471,7 +492,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             picks = [f"{n} = {my_origins[n]}" for n in r["give"] if n in my_origins]
             picks += [f"{n} = {their_origins[n]}" for n in r["get"] if n in their_origins]
             if picks:
-                print("      picks: " + "; ".join(picks) + " (tier from the original team's projected finish)")
+                print("      picks: " + "; ".join(picks) + f" (tier from the original team's {basis})")
     if offer_player_ids:
         news_rev = review_players(offer_player_ids, meta, "trade")
         render_news_review(news_rev, cli.console)
