@@ -286,3 +286,38 @@ def test_analysis_exports_round_draft_orders():
     assert exported_pr is power_rank_round_draft_orders
     assert exported_sim is simulate_round_draft_orders
 
+
+def test_toilet_bowl_live_bracket_respects_loser_advances():
+    rosters, scores = _twelve_team_league()
+    # Loser-advances 6-team bracket: losers of p=1, p=3, p=5 place ahead of winners.
+    # Finishes [1st..6th]: [7, 8, 12, 11, 9, 10].
+    loser_bracket = [
+        {"m": 1, "r": 1, "t1": 9, "t2": 12, "w": 9, "l": 12},
+        {"m": 2, "r": 1, "t1": 10, "t2": 11, "w": 10, "l": 11},
+        {"m": 3, "r": 2, "t1": 7, "t2": 12, "t2_from": {"l": 1}, "w": 12, "l": 7},
+        {"m": 4, "r": 2, "t1": 8, "t2": 11, "t2_from": {"l": 2}, "w": 11, "l": 8},
+        {"m": 5, "p": 5, "r": 2, "t1": 9, "t2": 10, "t1_from": {"w": 1}, "t2_from": {"w": 2}, "w": 10, "l": 9},
+        {"m": 6, "p": 1, "r": 3, "t1": 7, "t2": 8, "t1_from": {"l": 3}, "t2_from": {"l": 4}, "w": 8, "l": 7},
+        {"m": 7, "p": 3, "r": 3, "t1": 12, "t2": 11, "t1_from": {"w": 3}, "t2_from": {"w": 4}, "w": 11, "l": 12},
+    ]
+    rules = DraftOrderRules(
+        round1_mode="toilet_bowl_lottery",
+        lottery_weights=[20, 17, 14, 11, 8, 5],
+        toilet_bowl_advances="loser",
+    )
+    sim = simulate_season(
+        rosters,
+        scores,
+        [],
+        playoff_teams=6,
+        sims=12000,
+        seed=0,
+        draft_order=rules,
+        losers_bracket=loser_bracket,
+    )
+    by = {p.roster_id: p for p in sim}
+    expected_101 = {7: 20 / 75, 8: 17 / 75, 12: 14 / 75, 11: 11 / 75, 9: 8 / 75, 10: 5 / 75}
+    for rid, exp in expected_101.items():
+        assert abs((by[rid].lottery_odds_101 or 0.0) - exp) < 0.015
+
+

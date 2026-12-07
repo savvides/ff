@@ -182,6 +182,7 @@ def _resolve_live_bracket(
     rng: random.Random,
     seed_rank: Dict[int, int],
     *,
+    advances: str,
     fallback_mean: float,
 ) -> Optional[List[int]]:
     """Resolve a structurally valid live `losers_bracket` into `[1st..Kth]` finish order."""
@@ -232,7 +233,7 @@ def _resolve_live_bracket(
     placed: List[int] = []
     for _, m in placement_rows:
         winner, loser = outcomes[m]
-        placed.extend((winner, loser))
+        placed.extend((winner, loser) if advances == "winner" else (loser, winner))
     if len(placed) != len(non_playoff_set) or set(placed) != non_playoff_set:
         return None
     return placed
@@ -338,6 +339,7 @@ def _simulate_toilet_bowl(
             sd,
             rng,
             seed_rank,
+            advances=advances,
             fallback_mean=fallback_mean,
         )
         if placed is not None:
