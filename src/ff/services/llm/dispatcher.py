@@ -1187,7 +1187,7 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         value_book = ctx.get("value_book")
         players_meta = ctx.get("players_meta")
         valuations = roster.value_all_rosters(rosters, value_book, players_meta) if (rosters and value_book) else []
-        sim = ctx.get("season_sim") or []
+        sim = _optional_season_sim(ctx)
         later_ranks, round1_ranks = _ranks_from_sim(sim, valuations)
         seasons = ctx.get("seasons", ["2026", "2027", "2028"])
         rounds = ctx.get("rounds", 4)

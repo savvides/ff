@@ -1023,3 +1023,73 @@ def test_dispatcher_class_strategy_uses_round_split_mock_and_lazy_context_losers
 
     std_cfg = Config(league_id="LG_STD", season=2026, format=cfg.format, user_id="u3")
     assert _LazyContext(std_cfg, DoneSleeper()).get("losers_bracket") is None
+
+    week0_calls = 0
+
+    class Week0Sleeper(DoneSleeper):
+        def rosters(self, lid):
+            return [
+                {"roster_id": i, "owner_id": f"u{i}", "players": [], "settings": {"wins": 0, "losses": 0}}
+                for i in range(1, 7)
+            ]
+
+        def losers_bracket(self, lid):
+            nonlocal week0_calls
+            week0_calls += 1
+            return super().losers_bracket(lid)
+
+    assert _LazyContext(cfg, Week0Sleeper()).get("losers_bracket") is None
+    assert week0_calls == 0
+
+
+def test_dispatcher_get_picks_degrades_gracefully_on_missing_or_failing_matchups(
+    ff_home, monkeypatch
+) -> None:
+    import requests
+    from ff.cli import _LazyContext
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    cfg, lottery_ctx = _make_lottery_test_bundle(ff_home, monkeypatch)
+    book = lottery_ctx["value_book"]
+    rosters = lottery_ctx["rosters"]
+
+    class BasePicksSleeper:
+        def league(self, lid):
+            return {"league_id": lid, "settings": {"playoff_teams": 2, "draft_rounds": 2}}
+
+        def rosters(self, lid):
+            return [
+                {
+                    "roster_id": r.roster_id,
+                    "owner_id": r.owner_id,
+                    "players": list(r.player_ids),
+                    "settings": {"wins": r.wins, "losses": r.losses, "fpts": 0},
+                }
+                for r in rosters
+            ]
+
+        def league_users(self, lid):
+            return [
+                {"user_id": r.owner_id, "display_name": r.team_name, "metadata": {"team_name": r.team_name}}
+                for r in rosters
+            ]
+
+        def players(self):
+            return {}
+
+        def traded_picks(self, lid):
+            return []
+
+        def drafts(self, lid):
+            return [{"draft_id": "D1", "season": "2026", "status": "complete", "settings": {"rounds": 2}}]
+
+    class FailingMatchupsSleeper(BasePicksSleeper):
+        def matchups(self, lid, week, *, ttl=0):
+            raise requests.ConnectionError("matchups down")
+
+    for client in (BasePicksSleeper(), FailingMatchupsSleeper()):
+        lazy = _LazyContext(cfg, client)
+        lazy["value_book"] = book
+        picks_out = dispatch_tool("get_picks", {"team": "T1"}, lazy)
+        assert picks_out[0]["roster_id"] == 1
+        assert all(p["tier"] == "late" for p in picks_out[0]["picks"] if p["season"] == "2027")

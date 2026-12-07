@@ -573,7 +573,10 @@ class _LazyContext(dict):
                 sched = self["season_schedule"]
             except requests.exceptions.RequestException:
                 return None
-            remaining = sched[1] if isinstance(sched, tuple) and len(sched) >= 2 else []
+            scores = sched[0] if isinstance(sched, tuple) and len(sched) >= 2 else {}
+            if not scores:
+                return None
+            remaining = sched[1]
             return _live_losers_bracket(self._cfg, self._sc, remaining)[0]
         elif key == "season_schedule":
             if hasattr(self._sc, "matchups"):
