@@ -194,3 +194,16 @@ def test_build_rosters_parses_max_pf():
     assert rosters[0].max_pf == 1620.35
     assert rosters[1].max_pf == 0.0
 
+
+@responses.activate
+def test_losers_bracket_fetches_endpoint():
+    from ff.sleeper.client import BASE
+
+    responses.add(
+        responses.GET,
+        f"{BASE}/league/L1/losers_bracket",
+        json=[{"m": 1, "r": 1, "t1": 3, "t2": 4}],
+    )
+    assert SleeperClient().losers_bracket("L1") == [{"m": 1, "r": 1, "t1": 3, "t2": 4}]
+
+

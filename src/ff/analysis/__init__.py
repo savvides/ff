@@ -24,7 +24,11 @@ from ff.analysis.lineup import (
 )
 from ff.analysis.movers import find_arbitrage_movers, top_movers, value_redraft_gap
 from ff.analysis.picks import pick_ledger, pick_tier, price_pick, resolve_pick_query
-from ff.analysis.standings import simulate_season
+from ff.analysis.standings import (
+    power_rank_round_draft_orders,
+    simulate_round_draft_orders,
+    simulate_season,
+)
 from ff.analysis.roster import value_all_rosters, value_roster
 from ff.analysis.trade import (
     analyze_trade,
@@ -70,6 +74,8 @@ __all__ = [
     "available",
     "pick_ledger",
     "simulate_season",
+    "simulate_round_draft_orders",
+    "power_rank_round_draft_orders",
     "pick_tier",
     "price_pick",
     "resolve_pick_query",

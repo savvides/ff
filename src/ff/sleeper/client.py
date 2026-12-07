@@ -67,6 +67,9 @@ class SleeperClient:
     def traded_picks(self, league_id: str) -> List[Dict[str, Any]]:
         return self._get(f"league/{league_id}/traded_picks", ttl=LEAGUE_TTL) or []
 
+    def losers_bracket(self, league_id: str) -> List[Dict[str, Any]]:
+        return self._get(f"league/{league_id}/losers_bracket", ttl=LEAGUE_TTL) or []
+
     # --- draft -----------------------------------------------------------
     # A live draft board changes pick to pick, so these never serve from cache
     # (ttl=0); the payloads are small and infrequent, well within Sleeper limits.
