@@ -8,8 +8,9 @@ roster 2 (Gridiron Kings) is #1, roster 1 (Dynasty Warriors) is #2, roster 3
 import pytest
 
 from ff.analysis import pick_ledger, pick_tier, price_pick
-from ff.contracts import FuturePick
+from ff.contracts import Asset, FuturePick
 from ff.sleeper import build_rosters
+from ff.values import ValueBook
 
 RANKS = {1: 2, 2: 1, 3: 3}
 
@@ -123,3 +124,29 @@ def test_traded_round_beyond_rounds_extends_ledger(rosters, book):
     assert {("2027", 3, rid) for rid in (1, 2, 3)} <= all_keys
     # ...but a traded pick OUTSIDE the season window must not stretch the board.
     assert not any(p.round > 3 for t in ledger for p in t.picks)
+
+
+def test_pick_ledger_uses_round1_ranks_for_firsts_only(rosters, book):
+    tiered_book = ValueBook(
+        list(book.assets)
+        + [
+            Asset(id="2027 2 early", name="2027 2nd (Early)", kind="pick", position="PICK", value=1800),
+            Asset(id="2027 2 mid", name="2027 2nd (Mid)", kind="pick", position="PICK", value=1400),
+            Asset(id="2027 2 late", name="2027 2nd (Late)", kind="pick", position="PICK", value=1000),
+        ]
+    )
+    # Roster 2 is rank 1 (late) in Rounds 2+, but rank 3 (early) in Round 1 lottery.
+    r1_ranks = {1: 2, 2: 3, 3: 1}
+    ledger = pick_ledger(
+        rosters, [], tiered_book, RANKS, seasons=["2027"], rounds=2, round1_ranks=r1_ranks
+    )
+    r2_picks = {p.round: p.tier for p in _team(ledger, 2).picks}
+    r3_picks = {p.round: p.tier for p in _team(ledger, 3).picks}
+    assert r2_picks == {1: "early", 2: "late"}
+    assert r3_picks == {1: "late", 2: "early"}
+
+    # Backward compatibility: round1_ranks=None uses power_ranks for all rounds.
+    default_ledger = pick_ledger(rosters, [], tiered_book, RANKS, seasons=["2027"], rounds=2)
+    assert {p.round: p.tier for p in _team(default_ledger, 2).picks} == {1: "late", 2: "late"}
+    assert {p.round: p.tier for p in _team(default_ledger, 3).picks} == {1: "early", 2: "early"}
+

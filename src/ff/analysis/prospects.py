@@ -682,6 +682,46 @@ def _pick_rationale(mode: str, pos: str, hole: float, bpa_flipped: bool) -> str:
     return "Balanced BPA"
 
 
+def _compute_slot_stats(
+    orders: Sequence[Sequence[int]],
+    roster_ids: Sequence[int],
+    n_sims: int,
+) -> Tuple[Dict[int, Dict[int, int]], Dict[int, float], int]:
+    """Count per-roster slot appearances across `orders` and compute expected slots."""
+    slot_denom = n_sims if n_sims > 0 else len(orders)
+    slot_counts: Dict[int, Dict[int, int]] = {rid: {} for rid in roster_ids}
+    for t in range(slot_denom):
+        order = orders[t % len(orders)]
+        for slot, orig_rid in enumerate(order, start=1):
+            counts = slot_counts[orig_rid]
+            counts[slot] = counts.get(slot, 0) + 1
+    expected_slot_by_orig: Dict[int, float] = {
+        orig_rid: round(sum(s * c for s, c in slot_counts[orig_rid].items()) / slot_denom, 2)
+        for orig_rid in roster_ids
+    }
+    return slot_counts, expected_slot_by_orig, slot_denom
+
+
+def _build_orig_meta(
+    roster_ids: Sequence[int],
+    slot_counts: Dict[int, Dict[int, int]],
+    slot_denom: int,
+    num_teams: int,
+    playoff_teams: int,
+) -> Dict[int, Tuple[int, int, Dict[int, float], Optional[str]]]:
+    """Summarize min/max slot, slot odds, and bubble note per original roster."""
+    return {
+        orig_rid: (
+            min(sc),
+            max(sc),
+            {s: round(c / slot_denom, 4) for s, c in sorted(sc.items())},
+            _compute_bubble_note(sc, slot_denom, num_teams, playoff_teams),
+        )
+        for orig_rid in roster_ids
+        for sc in (slot_counts[orig_rid],)
+    }
+
+
 def _build_pick_outlooks(
     *,
     draft_year: int,
@@ -690,9 +730,12 @@ def _build_pick_outlooks(
     roster_ids: Sequence[int],
     team_names: Dict[int, str],
     current_owner: Dict[Tuple[int, int], int],
-    slot_counts: Dict[int, Dict[int, int]],
-    expected_slot_by_orig: Dict[int, float],
-    slot_denom: int,
+    r1_slot_counts: Dict[int, Dict[int, int]],
+    r1_expected_slot: Dict[int, float],
+    r1_slot_denom: int,
+    later_slot_counts: Dict[int, Dict[int, int]],
+    later_expected_slot: Dict[int, float],
+    later_slot_denom: int,
     playoff_teams: int,
     prospects: Sequence[Prospect],
     avail_counts: Optional[Dict[Tuple[int, int], List[int]]] = None,
@@ -700,19 +743,20 @@ def _build_pick_outlooks(
     priority_by_key: Optional[Dict[str, str]] = None,
     n_sims: int = 0,
 ) -> List[PickOutlook]:
-    orig_meta: Dict[int, Tuple[int, int, Dict[int, float], Optional[str]]] = {}
-    for orig_rid in roster_ids:
-        sc = slot_counts[orig_rid]
-        orig_meta[orig_rid] = (
-            min(sc),
-            max(sc),
-            {s: round(c / slot_denom, 4) for s, c in sorted(sc.items())},
-            _compute_bubble_note(sc, slot_denom, num_teams, playoff_teams),
+    r1_meta = _build_orig_meta(roster_ids, r1_slot_counts, r1_slot_denom, num_teams, playoff_teams)
+    later_meta = (
+        r1_meta
+        if later_slot_counts is r1_slot_counts and later_slot_denom == r1_slot_denom
+        else _build_orig_meta(
+            roster_ids, later_slot_counts, later_slot_denom, num_teams, playoff_teams
         )
+    )
 
     prio = priority_by_key or {}
     outlooks: List[PickOutlook] = []
     for rnd in range(1, rounds + 1):
+        orig_meta = r1_meta if rnd == 1 else later_meta
+        expected_slot_by_orig = r1_expected_slot if rnd == 1 else later_expected_slot
         for orig_rid in roster_ids:
             slot_low, slot_high, slot_odds, bubble_note = orig_meta[orig_rid]
             owner_rid = current_owner.get((rnd, orig_rid), orig_rid)
@@ -777,7 +821,8 @@ def _build_illustrative_mock(
     prospects: Sequence[Prospect],
     base_scores: Sequence[float],
     positions: Sequence[str],
-    expected_order: Sequence[int],
+    expected_r1_order: Sequence[int],
+    expected_later_order: Sequence[int],
     rounds: int,
     total_picks: int,
     current_owner: Dict[Tuple[int, int], int],
@@ -799,6 +844,7 @@ def _build_illustrative_mock(
     for rnd in range(1, rounds + 1):
         if overall_ill >= total_picks:
             break
+        expected_order = expected_r1_order if rnd == 1 else expected_later_order
         for slot, orig_rid in enumerate(expected_order, start=1):
             if overall_ill >= total_picks:
                 break
@@ -859,6 +905,7 @@ def simulate_rookie_mock(
     targets: Optional[Sequence[ProspectTarget]] = (),
     windows: Optional[Dict[int, TeamWindow]] = None,
     playoff_teams: int = 6,
+    later_draft_orders: Optional[Sequence[Sequence[int]]] = None,
 ) -> MockDraftResult:
     """Run a seeded league-aware Monte Carlo rookie mock draft simulation."""
     del fmt  # format is already encoded in `board` scores and `roster_positions`
@@ -904,20 +951,25 @@ def simulate_rookie_mock(
             team_names[r.roster_id] = r.team_name or f"Team {r.roster_id}"
 
     current_owner = _traded_owner_map(traded_picks, draft_year, valid_rids)
-    orders = _normalize_draft_orders(draft_orders, roster_ids, val_by_id)
-    slot_denom = n_sims if n_sims > 0 else len(orders)
-
-    slot_counts: Dict[int, Dict[int, int]] = {rid: {} for rid in roster_ids}
-    for t in range(slot_denom):
-        order = orders[t % len(orders)]
-        for slot, orig_rid in enumerate(order, start=1):
-            counts = slot_counts[orig_rid]
-            counts[slot] = counts.get(slot, 0) + 1
-
-    expected_slot_by_orig: Dict[int, float] = {
-        orig_rid: round(sum(s * c for s, c in slot_counts[orig_rid].items()) / slot_denom, 2)
-        for orig_rid in roster_ids
-    }
+    r1_orders = _normalize_draft_orders(draft_orders, roster_ids, val_by_id)
+    later_orders = (
+        r1_orders
+        if later_draft_orders is None
+        else _normalize_draft_orders(later_draft_orders, roster_ids, val_by_id)
+    )
+    r1_slot_counts, r1_expected_slot, r1_slot_denom = _compute_slot_stats(
+        r1_orders, roster_ids, n_sims
+    )
+    if later_orders is r1_orders:
+        later_slot_counts, later_expected_slot, later_slot_denom = (
+            r1_slot_counts,
+            r1_expected_slot,
+            r1_slot_denom,
+        )
+    else:
+        later_slot_counts, later_expected_slot, later_slot_denom = _compute_slot_stats(
+            later_orders, roster_ids, n_sims
+        )
 
     max_picks = rounds_clean * num_teams
     total_picks = min(max_picks, len(prospects))
@@ -931,9 +983,12 @@ def simulate_rookie_mock(
             roster_ids=roster_ids,
             team_names=team_names,
             current_owner=current_owner,
-            slot_counts=slot_counts,
-            expected_slot_by_orig=expected_slot_by_orig,
-            slot_denom=slot_denom,
+            r1_slot_counts=r1_slot_counts,
+            r1_expected_slot=r1_expected_slot,
+            r1_slot_denom=r1_slot_denom,
+            later_slot_counts=later_slot_counts,
+            later_expected_slot=later_expected_slot,
+            later_slot_denom=later_slot_denom,
             playoff_teams=playoff_teams,
             prospects=prospects,
         )
@@ -983,7 +1038,8 @@ def simulate_rookie_mock(
 
     rng = random.Random(seed)
     for t in range(n_sims):
-        order = orders[t % len(orders)]
+        r1_order = r1_orders[t % len(r1_orders)]
+        later_order = later_orders[t % len(later_orders)]
         trial_scores = [
             base_scores[i] * math.exp(rng.gauss(0.0, _MOCK_SIGMA))
             for i in range(num_prospects)
@@ -993,6 +1049,7 @@ def simulate_rookie_mock(
         for rnd in range(1, rounds_clean + 1):
             if overall_pick >= total_picks:
                 break
+            order = r1_order if rnd == 1 else later_order
             for orig_rid in order:
                 if overall_pick >= total_picks:
                     break
@@ -1026,9 +1083,12 @@ def simulate_rookie_mock(
         roster_ids=roster_ids,
         team_names=team_names,
         current_owner=current_owner,
-        slot_counts=slot_counts,
-        expected_slot_by_orig=expected_slot_by_orig,
-        slot_denom=n_sims,
+        r1_slot_counts=r1_slot_counts,
+        r1_expected_slot=r1_expected_slot,
+        r1_slot_denom=r1_slot_denom,
+        later_slot_counts=later_slot_counts,
+        later_expected_slot=later_expected_slot,
+        later_slot_denom=later_slot_denom,
         playoff_teams=playoff_teams,
         prospects=prospects,
         avail_counts=avail_counts,
@@ -1060,12 +1120,14 @@ def simulate_rookie_mock(
             ],
         )
 
-    expected_order = sorted(roster_ids, key=lambda rid: (expected_slot_by_orig[rid], rid))
+    expected_r1_order = sorted(roster_ids, key=lambda rid: (r1_expected_slot[rid], rid))
+    expected_later_order = sorted(roster_ids, key=lambda rid: (later_expected_slot[rid], rid))
     illustrative = _build_illustrative_mock(
         prospects=prospects,
         base_scores=base_scores,
         positions=positions,
-        expected_order=expected_order,
+        expected_r1_order=expected_r1_order,
+        expected_later_order=expected_later_order,
         rounds=rounds_clean,
         total_picks=total_picks,
         current_owner=current_owner,

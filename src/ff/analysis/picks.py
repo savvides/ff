@@ -49,12 +49,15 @@ def price_pick(book: ValueBook, season: str, round_: int,
 
 def pick_ledger(rosters: List[Roster], traded_picks: List[Dict[str, Any]],
                 book: ValueBook, power_ranks: Dict[int, Optional[int]], *,
-                seasons: List[str], rounds: int) -> List[TeamPicks]:
+                seasons: List[str], rounds: int,
+                round1_ranks: Optional[Dict[int, Optional[int]]] = None) -> List[TeamPicks]:
     """Every team's future picks, reconciled and valued, best capital first.
 
     `rounds` is the caller's best guess at the rookie-draft round count; a traded
     pick in a deeper round proves the draft has at least that many, so the ledger
-    extends itself rather than silently dropping owned capital."""
+    extends itself rather than silently dropping owned capital. When `round1_ranks`
+    is provided, Round 1 picks use those ranks while Rounds 2+ continue using
+    `power_ranks`."""
     season_set = set(str(s) for s in seasons)
     rounds = max([rounds] + [t["round"] for t in traded_picks
                              if str(t["season"]) in season_set])
@@ -67,10 +70,17 @@ def pick_ledger(rosters: List[Roster], traded_picks: List[Dict[str, Any]],
     owned: Dict[int, List[FuturePick]] = {r.roster_id: [] for r in rosters}
     for season in seasons:
         for rnd in range(1, rounds + 1):
+            ranks_for_round = (
+                round1_ranks if rnd == 1 and round1_ranks is not None else power_ranks
+            )
             for r in rosters:
                 owner = current.get((season, rnd, r.roster_id), r.roster_id)
                 value, tier_used = price_pick(
-                    book, season, rnd, pick_tier(power_ranks.get(r.roster_id), len(rosters)))
+                    book,
+                    season,
+                    rnd,
+                    pick_tier(ranks_for_round.get(r.roster_id), len(rosters)),
+                )
                 owned.setdefault(owner, []).append(FuturePick(
                     season=season, round=rnd,
                     original_roster_id=r.roster_id,

@@ -1065,3 +1065,106 @@ def test_prospects_enrichment_secondary_fallback_and_bool_traded_pick_guard():
     )
     assert owners == {}
 
+
+def test_simulate_rookie_mock_splits_round1_and_later_round_orders():
+    fmt6 = Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=6, ppr=1.0)
+    rosters6 = [Roster(roster_id=i, owner_id=str(i), team_name=f"T{i}") for i in range(1, 7)]
+    vals6 = [_valuation(i, f"T{i}", [], power_rank=7 - i) for i in range(1, 7)]
+    board = [
+        _mock_prospect(f"Prospect {i}", "WR", i, 120.0 - i * 5.0, tier=1, pos_rank=i)
+        for i in range(1, 13)
+    ]
+
+    # Team 1 picks 1st in R1 (lottery) and 6th in R2 (reverse standings); Team 6 does the opposite.
+    r1_orders = [[1, 2, 3, 4, 5, 6]] * 20
+    later_orders = [[6, 5, 4, 3, 2, 1]] * 20
+    res = simulate_rookie_mock(
+        board,
+        rosters6,
+        vals6,
+        [],
+        r1_orders,
+        ["QB", "RB", "WR", "TE"],
+        fmt6,
+        draft_year=2027,
+        rounds=2,
+        sims=20,
+        seed=0,
+        later_draft_orders=later_orders,
+    )
+    by_key = {(po.round, po.original_roster_id): po for po in res.pick_outlooks}
+    assert by_key[(1, 1)].expected_slot == 1.0 and by_key[(2, 1)].expected_slot == 6.0
+    assert by_key[(1, 6)].expected_slot == 6.0 and by_key[(2, 6)].expected_slot == 1.0
+    assert by_key[(1, 1)].slot_odds == {1: 1.0} and by_key[(2, 1)].slot_odds == {6: 1.0}
+    assert by_key[(1, 6)].slot_odds == {6: 1.0} and by_key[(2, 6)].slot_odds == {1: 1.0}
+
+    # Illustrative mock picks match R1 vs R2 slot ownership.
+    ill = {(mp.round, mp.slot): mp.owner_roster_id for mp in res.illustrative}
+    assert ill[(1, 1)] == 1 and ill[(2, 1)] == 6
+    assert ill[(1, 6)] == 6 and ill[(2, 6)] == 1
+
+    # Deterministic across calls and when expected slots tie in R2 (teams 2 & 3 average slot 2.5).
+    tied_later = [[6, 2, 3, 4, 5, 1], [6, 3, 2, 4, 5, 1]] * 10
+    tied_res_a = simulate_rookie_mock(
+        board,
+        rosters6,
+        vals6,
+        [],
+        r1_orders,
+        ["QB", "RB", "WR", "TE"],
+        fmt6,
+        draft_year=2027,
+        rounds=2,
+        sims=20,
+        seed=0,
+        later_draft_orders=tied_later,
+    )
+    tied_res_b = simulate_rookie_mock(
+        board,
+        rosters6,
+        vals6,
+        [],
+        r1_orders,
+        ["QB", "RB", "WR", "TE"],
+        fmt6,
+        draft_year=2027,
+        rounds=2,
+        sims=20,
+        seed=0,
+        later_draft_orders=tied_later,
+    )
+    assert tied_res_a == tied_res_b
+    tied_ill = {(mp.round, mp.slot): mp.owner_roster_id for mp in tied_res_a.illustrative}
+    assert tied_ill[(2, 2)] == 2 and tied_ill[(2, 3)] == 3
+
+    # Backward compatibility: later_draft_orders=None matches passing r1_orders for both.
+    default_res = simulate_rookie_mock(
+        board,
+        rosters6,
+        vals6,
+        [],
+        r1_orders,
+        ["QB", "RB", "WR", "TE"],
+        fmt6,
+        draft_year=2027,
+        rounds=2,
+        sims=20,
+        seed=0,
+    )
+    same_res = simulate_rookie_mock(
+        board,
+        rosters6,
+        vals6,
+        [],
+        r1_orders,
+        ["QB", "RB", "WR", "TE"],
+        fmt6,
+        draft_year=2027,
+        rounds=2,
+        sims=20,
+        seed=0,
+        later_draft_orders=r1_orders,
+    )
+    assert default_res == same_res
+
+
