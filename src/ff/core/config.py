@@ -10,9 +10,9 @@ import os
 from pathlib import Path
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from ff.contracts import Format
+from ff.contracts import DraftOrderRules, Format
 
 
 def home() -> Path:
@@ -46,6 +46,7 @@ class Config(BaseModel):
     llm_backend: str = "auto"  # "auto" | "agy" | "gemini" | "claude" | "ollama"
     ollama_model: str = "llama3.2"
     window_mode: str = "auto"  # "auto" | "contend" | "rebuild"
+    draft_order: DraftOrderRules = Field(default_factory=DraftOrderRules)
 
 
 def load_config(path: Optional[Path] = None) -> Config:

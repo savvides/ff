@@ -1,5 +1,7 @@
 """Contracts test: multi-market extensions to Asset, TradeSide, TradeEvaluation, and ArbitrageMover."""
 
+import pytest
+
 from ff.contracts import (
     ArbitrageMover,
     Asset,
@@ -395,3 +397,53 @@ def test_prospect_contracts_defaults_and_standing_slot_odds():
         tier_cliffs=["WR tier drop at 1.03"],
     )
     assert strategy.draft_year == 2027
+
+
+def test_draft_order_rules_defaults_and_validation():
+    from ff.contracts import (
+        DraftOrderRules,
+        SeasonPhase,
+        StandingProjection,
+        TeamWindow,
+        ToiletBowlIncentive,
+    )
+
+    rules = DraftOrderRules()
+    assert rules.round1_mode == "reverse_standings"
+    assert rules.later_rounds_mode == "reverse_standings"
+    assert rules.lottery_weights == [20, 17, 14, 11, 8, 5]
+    assert rules.toilet_bowl_advances == "winner"
+
+    with pytest.raises(ValueError, match="lottery_weights"):
+        DraftOrderRules(round1_mode="toilet_bowl_lottery", lottery_weights=[20, 0, 5])
+    with pytest.raises(ValueError, match="lottery_weights"):
+        DraftOrderRules(round1_mode="toilet_bowl_lottery", lottery_weights=[])
+
+    sp = StandingProjection(roster_id=1, team_name="T1", exp_wins=5.0, playoff_odds=0.2, draft_slot=3.2)
+    assert sp.later_draft_slot is None and sp.later_slot_odds == {} and sp.lottery_odds_101 is None
+
+    inc = ToiletBowlIncentive(
+        active=True, owns_own_first=True, signal="WIN_TOILET_BOWL",
+        expected_r1_slot=2.8, odds_101=0.22, expected_later_slot=5.0, summary="Win toilet bowl",
+    )
+    assert inc.other_non_playoff_firsts == [] and inc.own_first_owner is None
+
+    tw = TeamWindow(
+        roster_id=1,
+        team_name="T1",
+        diagnosed="REBUILD",
+        effective_target="rebuild",
+        target_source="auto",
+        win_now_score=100.0,
+        win_now_rank=10,
+        future_score=200.0,
+        future_rank=2,
+        starter_win_now_value=1000,
+        season_phase=SeasonPhase(
+            phase="in_season_peak",
+            label="In-Season Peak",
+            liquidity_bias="win_now",
+            summary="Mid-season",
+        ),
+    )
+    assert tw.toilet_bowl is None

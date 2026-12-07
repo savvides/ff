@@ -1025,3 +1025,32 @@ def test_cli_offers_forwards_market_ktc_file_and_fc_only(fake_clients, league, t
     bad = runner.invoke(app, ["offers", "--sell", "Ja'Marr Chase", "--market", "invalid"])
     assert bad.exit_code == 1
     assert "--market must be dp or ktc" in bad.output
+
+
+def test_config_set_draft_order_preserves_defaults_and_validates(ff_home, monkeypatch):
+    from rich.console import Console
+    from ff.core.config import Config, load_config, save_config
+
+    save_config(Config(league_id="1", season=2026))
+    monkeypatch.setattr("ff.cli.console", Console(width=200))
+
+    res = runner.invoke(app, ["config", "set-draft-order", "toilet-bowl-lottery"])
+    assert res.exit_code == 0, res.output
+    cfg = load_config()
+    assert cfg.draft_order.round1_mode == "toilet_bowl_lottery"
+    assert cfg.draft_order.lottery_weights == [20, 17, 14, 11, 8, 5]
+
+    res2 = runner.invoke(
+        app,
+        ["config", "set-draft-order", "toilet-bowl-lottery", "--weights", "10,8,6,4", "--advances", "loser"],
+    )
+    assert res2.exit_code == 0, res2.output
+    cfg2 = load_config()
+    assert cfg2.draft_order.lottery_weights == [10, 8, 6, 4]
+    assert cfg2.draft_order.toilet_bowl_advances == "loser"
+
+    bad = runner.invoke(app, ["config", "set-draft-order", "toilet-bowl-lottery", "--weights", "10,0"])
+    assert bad.exit_code != 0
+
+    rev = runner.invoke(app, ["config", "set-draft-order", "reverse-standings"])
+    assert rev.exit_code == 0 and load_config().draft_order.round1_mode == "reverse_standings"

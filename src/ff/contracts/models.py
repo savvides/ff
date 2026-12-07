@@ -266,6 +266,26 @@ class Roster(BaseModel):
     fab_used: int = 0  # waiver budget spent this season
 
 
+class DraftOrderRules(BaseModel):
+    """Per-league rookie draft-order rules for Round 1 and later rounds."""
+
+    round1_mode: Literal["reverse_standings", "toilet_bowl_lottery"] = "reverse_standings"
+    later_rounds_mode: Literal["reverse_standings"] = "reverse_standings"
+    # Ball weights ordered 1st -> last place in the toilet bowl.
+    lottery_weights: List[int] = Field(default_factory=lambda: [20, 17, 14, 11, 8, 5])
+    toilet_bowl_advances: Literal["winner", "loser"] = "winner"
+
+    @model_validator(mode="after")
+    def _validate_lottery_weights(self) -> DraftOrderRules:
+        if self.round1_mode == "toilet_bowl_lottery":
+            if not self.lottery_weights or any(w <= 0 for w in self.lottery_weights):
+                raise ValueError(
+                    "lottery_weights must be a non-empty list of positive integers "
+                    "when round1_mode is 'toilet_bowl_lottery'"
+                )
+        return self
+
+
 class StandingProjection(BaseModel):
     """One team's simulated rest-of-season outlook."""
 
@@ -275,6 +295,9 @@ class StandingProjection(BaseModel):
     playoff_odds: float  # 0..1
     draft_slot: float  # expected pick slot in next year's rookie draft (1 = first)
     slot_odds: Dict[int, float] = Field(default_factory=dict)
+    later_draft_slot: Optional[float] = None
+    later_slot_odds: Dict[int, float] = Field(default_factory=dict)
+    lottery_odds_101: Optional[float] = None
 
 
 class FabClaim(BaseModel):
@@ -1009,6 +1032,20 @@ class DecisionFilter(BaseModel):
     details: List[str] = Field(default_factory=list)
 
 
+class ToiletBowlIncentive(BaseModel):
+    """Toilet-bowl draft-lottery incentive and Round 1 vs later-round outlook."""
+
+    active: bool
+    owns_own_first: bool
+    own_first_owner: Optional[str] = None
+    other_non_playoff_firsts: List[str] = Field(default_factory=list)
+    signal: Literal["WIN_TOILET_BOWL", "NO_OWN_FIRST", "PLAYOFF_BOUND"]
+    expected_r1_slot: Optional[float] = None
+    odds_101: Optional[float] = None
+    expected_later_slot: Optional[float] = None
+    summary: str
+
+
 class TeamWindow(BaseModel):
     """A team's competitive window diagnosis, equity scores, and asset flags."""
 
@@ -1029,6 +1066,7 @@ class TeamWindow(BaseModel):
     pick_value: int = 0
     season_phase: SeasonPhase
     flags: List[AssetDurationFlag] = Field(default_factory=list)
+    toilet_bowl: Optional[ToiletBowlIncentive] = None
 
 
 class Prospect(BaseModel):

@@ -80,3 +80,11 @@ def test_window_mode_config_default_round_trip_and_legacy(tmp_path: Path) -> Non
     cfg_file.write_text('{"league_id": "123456", "season": 2026}', encoding="utf-8")
     assert load_config(path=cfg_file).window_mode == "auto"
 
+
+def test_legacy_config_without_draft_order_defaults_cleanly(tmp_path: Path) -> None:
+    p = tmp_path / "config.json"
+    p.write_text('{"league_id": "123", "season": 2026}', encoding="utf-8")
+    cfg = load_config(p)
+    assert cfg.draft_order.round1_mode == "reverse_standings"
+    assert cfg.draft_order.lottery_weights == [20, 17, 14, 11, 8, 5]
+

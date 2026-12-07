@@ -36,7 +36,7 @@ import sys
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, NoReturn, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Literal, NoReturn, Optional, Sequence, Set, Tuple
 
 import requests
 import typer
@@ -88,6 +88,7 @@ from ff.analysis import (
 from ff.class_cli import TAG_STYLES, class_app
 from ff.contracts import (
     Asset,
+    DraftOrderRules,
     FuturePick,
     Lineup,
     MockDraftResult,
@@ -3233,6 +3234,97 @@ def set_window(
     cfg.window_mode = mode_clean
     path = save_config(cfg)
     console.print(f"[bold green]Updated window mode[/] to [cyan]{mode_clean}[/]\nconfig: {path}")
+
+
+_DRAFT_ORDER_MODES: Dict[str, Literal["reverse_standings", "toilet_bowl_lottery"]] = {
+    "reverse-standings": "reverse_standings",
+    "reverse_standings": "reverse_standings",
+    "toilet-bowl-lottery": "toilet_bowl_lottery",
+    "toilet_bowl_lottery": "toilet_bowl_lottery",
+}
+_TOILET_BOWL_ADVANCES: Dict[str, Literal["winner", "loser"]] = {
+    "winner": "winner",
+    "loser": "loser",
+}
+
+
+@config_app.command(name="set-draft-order")
+@_guard
+def set_draft_order(
+    mode: str = typer.Argument(
+        ..., help="Round 1 draft order mode: reverse-standings or toilet-bowl-lottery"
+    ),
+    weights: Optional[str] = typer.Option(
+        None,
+        "--weights",
+        "-w",
+        help="Comma-separated lottery weights ordered 1st..last in toilet bowl (e.g. '20,17,14,11,8,5')",
+    ),
+    advances: Optional[str] = typer.Option(
+        None,
+        "--advances",
+        "-a",
+        help="Toilet-bowl bracket advancement rule: winner or loser",
+    ),
+) -> None:
+    """Configure Round 1 vs later-round rookie draft order rules."""
+    if not config_exists():
+        _fail("No league configured. Run 'ff setup <username>' first.")
+    try:
+        cfg = load_config()
+    except FileNotFoundError:
+        _fail("No league configured. Run 'ff setup <username>' first.")
+
+    mode_clean = _DRAFT_ORDER_MODES.get(mode.strip().lower())
+    if mode_clean is None:
+        _fail(
+            f"Invalid draft order mode '{mode}'. Must be one of: reverse-standings, toilet-bowl-lottery"
+        )
+
+    if weights is not None:
+        raw_parts = [p.strip() for p in weights.split(",")]
+        if any(not p for p in raw_parts):
+            _fail(
+                f"Invalid lottery weights '{weights}'. Expected comma-separated positive integers (e.g. '20,17,14,11,8,5')."
+            )
+        try:
+            parsed_weights = [int(p) for p in raw_parts]
+        except ValueError:
+            _fail(
+                f"Invalid lottery weights '{weights}'. Expected comma-separated positive integers (e.g. '20,17,14,11,8,5')."
+            )
+    else:
+        parsed_weights = list(cfg.draft_order.lottery_weights)
+
+    if advances is not None:
+        advances_clean = _TOILET_BOWL_ADVANCES.get(advances.strip().lower())
+        if advances_clean is None:
+            _fail(
+                f"Invalid --advances '{advances}'. Must be one of: {', '.join(_TOILET_BOWL_ADVANCES)}"
+            )
+    else:
+        advances_clean = cfg.draft_order.toilet_bowl_advances
+
+    try:
+        rules = DraftOrderRules(
+            round1_mode=mode_clean,
+            later_rounds_mode=cfg.draft_order.later_rounds_mode,
+            lottery_weights=parsed_weights,
+            toilet_bowl_advances=advances_clean,
+        )
+    except ValidationError as e:
+        _fail(f"Invalid draft order rules: {e}")
+
+    cfg.draft_order = rules
+    path = save_config(cfg)
+    weights_str = ", ".join(str(w) for w in rules.lottery_weights)
+    console.print(
+        f"[bold green]Updated draft order[/] Round 1: [cyan]{rules.round1_mode}[/] | "
+        f"Rounds 2+: [cyan]{rules.later_rounds_mode}[/] | "
+        f"advances: [cyan]{rules.toilet_bowl_advances}[/] | "
+        f"weights: [cyan][{weights_str}][/] ({sum(rules.lottery_weights)} balls)\n"
+        f"config: {path}"
+    )
 
 
 @app.command(name="qa")
