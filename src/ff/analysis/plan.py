@@ -26,6 +26,7 @@ DECLINE_AGE = {"RB": 27, "WR": 29, "TE": 30, "QB": 33}
 _GAP = 15.0  # % dynasty-vs-redraft gap that counts as a real premium
 _FUTURE_SHARE = 0.25  # share of dynasty value not backed by this season's production
 _YOUNG = {"QB": 26}  # default 24
+_TOILET_BOWL_MIN_COST = 250
 _TOILET_BOWL_MAX_COST = 2500
 
 
@@ -79,13 +80,15 @@ def buy_candidates(book: ValueBook, exclude: Set[str], stance: str, *,
     players whose price is mostly future value (a contender gives up few points
     by moving them); a buyer wants production priced below its points; a
     toilet-bowl team wants young future value plus affordable short-term points."""
+    floor = min(min_value, _TOILET_BOWL_MIN_COST) if stance == "toilet_bowl" else min_value
     out: List[Tuple[Asset, float, str]] = []
     for a in book.assets:
-        if a.is_pick or a.id in exclude or a.value < min_value or a.redraft_value is None:
+        if a.is_pick or a.id in exclude or a.value < floor or a.value <= 0 or a.redraft_value is None:
             continue
-        gap = value_redraft_gap(a, min_value)
+        gap = value_redraft_gap(a, floor)
         future = (a.value - a.redraft_value) / a.value
-        if stance in ("seller", "toilet_bowl") and future >= _FUTURE_SHARE and a.age is not None \
+        if stance in ("seller", "toilet_bowl") and a.value >= min_value \
+                and future >= _FUTURE_SHARE and a.age is not None \
                 and a.age <= _YOUNG.get(a.position or "", 24):
             out.append((a, float(a.value), f"age {a.age:.0f}, {future:.0%} of his price is future value"))
         elif stance == "toilet_bowl" and a.value <= _TOILET_BOWL_MAX_COST \

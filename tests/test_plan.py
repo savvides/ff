@@ -12,7 +12,8 @@ PRIME_WR = _a("prime_wr", "WR", 25, 6000, 6000)
 YOUNG_WR = _a("young_wr", "WR", 22, 4000, 2000)   # priced for the future
 OLD_QB = _a("old_qb", "QB", 38, 2000, 2100)
 CHEAP = _a("cheap", "RB", 30, 500, 900)
-ASSETS = [OLD_RB, PRIME_WR, YOUNG_WR, OLD_QB, CHEAP]
+RUDOLPH = _a("rudolph", "QB", 29, 350, 950)
+ASSETS = [OLD_RB, PRIME_WR, YOUNG_WR, OLD_QB, CHEAP, RUDOLPH]
 
 
 def test_stance_prefers_playoff_odds_over_roster_strength():
@@ -49,8 +50,31 @@ def test_toilet_bowl_stance_and_candidates():
     sells = sell_candidates([OLD_RB], "toilet_bowl")
     assert sells and "worth" not in sells[0][1] and "toilet bowl" in sells[0][1].lower()
 
-    buys = buy_candidates(book, set(), "toilet_bowl", min_value=500)
+    buys = buy_candidates(book, set(), "toilet_bowl")
     buy_ids = [a.id for a, _ in buys]
     assert "young_wr" in buy_ids
     assert "cheap" in buy_ids
+    assert "rudolph" in buy_ids
     assert "old_rb" not in buy_ids
+
+
+def test_toilet_bowl_buy_candidates_respects_floors_and_other_stances():
+    cheap_young = _a("cheap_young", "WR", 22, 1000, 400)
+    sub_floor = _a("sub_floor", "RB", 30, 200, 600)
+    mid_rental = _a("mid_rental", "QB", 30, 900, 1800)
+    book = ValueBook([*ASSETS, cheap_young, sub_floor, mid_rental])
+
+    tb_ids = [a.id for a, _ in buy_candidates(book, set(), "toilet_bowl")]
+    assert "young_wr" in tb_ids
+    assert "rudolph" in tb_ids
+    assert "mid_rental" in tb_ids
+    assert "cheap_young" not in tb_ids   # young-future branch still requires min_value=1500
+    assert "sub_floor" not in tb_ids     # below _TOILET_BOWL_MIN_COST=250
+
+    # Explicit min_value lower than _TOILET_BOWL_MIN_COST still works as an override
+    low_ids = [a.id for a, _ in buy_candidates(book, set(), "toilet_bowl", min_value=150)]
+    assert "sub_floor" in low_ids
+
+    # Seller and buyer keep min_value=1500 floor
+    assert [a.id for a, _ in buy_candidates(book, set(), "seller")] == ["young_wr"]
+    assert [a.id for a, _ in buy_candidates(book, set(), "buyer")] == ["old_rb"]

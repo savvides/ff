@@ -819,9 +819,9 @@ def _make_lottery_test_bundle(
         ),
     )
     rosters = [
-        Roster(roster_id=1, owner_id="u1", team_name="T1", player_ids=["p1"], wins=11, losses=3, max_pf=1700.0),
+        Roster(roster_id=1, owner_id="u1", team_name="T1", player_ids=["p1", "p3b"], wins=11, losses=3, max_pf=1700.0),
         Roster(roster_id=2, owner_id="u2", team_name="T2", player_ids=["p2"], wins=10, losses=4, max_pf=1600.0),
-        Roster(roster_id=3, owner_id="u3", team_name="T3", player_ids=["p3", "p3b"], wins=6, losses=8, max_pf=1250.0),
+        Roster(roster_id=3, owner_id="u3", team_name="T3", player_ids=["p3"], wins=6, losses=8, max_pf=1250.0),
         Roster(roster_id=4, owner_id="u4", team_name="T4", player_ids=["p4"], wins=5, losses=9, max_pf=1150.0),
         Roster(roster_id=5, owner_id="u5", team_name="T5", player_ids=["p5"], wins=3, losses=11, max_pf=1000.0),
         Roster(roster_id=6, owner_id="u6", team_name="T6", player_ids=["p6"], wins=2, losses=12, max_pf=900.0),
@@ -920,6 +920,7 @@ def test_dispatcher_threads_toilet_bowl_lottery_across_tools(ff_home, monkeypatc
     assert plan_out["stance"] == "toilet_bowl" and "r1_slot" in plan_out
     assert plan_out["lottery_odds_101"] == 0.50
     assert plan_out["later_slot"] == 4.0
+    assert "Mason Rudolph" in [t["player"] for t in plan_out["target"]]
 
     trade_out = dispatch_tool("evaluate_trade", {"give": ["2027 late 3rd"], "get": ["Mason Rudolph"]}, lottery_ctx)
     assert any(f["name"] == "Toilet Bowl" and f["signal"] == "TAILWIND" for f in trade_out["strategy_filters"])

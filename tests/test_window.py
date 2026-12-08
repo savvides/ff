@@ -1330,6 +1330,26 @@ def test_evaluate_trade_filters_toilet_bowl_scenarios() -> None:
     f_caut = _tb_filter(_trade([vet_pts], [pick_2nd]), win_tb_window, phase_wk13, lottery_rules, {3, 4}, "2027")
     assert f_caut is not None and f_caut.signal == "CAUTION"
 
+    # Giving up expensive non-pick dynasty core player (value >= 2000, no picks) for short-term points -> CAUTION
+    core_wr = _player("cwr", "Core Young WR", "WR", 6000, redraft=2000, age=22.0)
+    win_now_qb = _player("wnqb", "Win-Now QB", "QB", 4500, redraft=5500, age=31.0)
+    f_core = _tb_filter(_trade([win_now_qb], [core_wr]), win_tb_window, phase_wk13, lottery_rules, {3, 4}, "2027")
+    assert f_core is not None and f_core.signal == "CAUTION"
+    assert "equity" in f_core.summary.lower() and "1st/2nd" not in f_core.summary
+
+    # Giving up combined non-pick players >= 2500 (no single >= 2000) for points -> CAUTION
+    mid_a = _player("ma", "Mid Stash A", "WR", 1300, redraft=800, age=23.0)
+    mid_b = _player("mb", "Mid Stash B", "RB", 1300, redraft=800, age=23.0)
+    f_sum = _tb_filter(_trade([vet_pts], [mid_a, mid_b]), win_tb_window, phase_wk13, lottery_rules, {3, 4}, "2027")
+    assert f_sum is not None and f_sum.signal == "CAUTION"
+
+    # Giving up cheap non-pick stash (< 2000, < 2500 total) + 3rd for points still -> TAILWIND
+    cheap_stash = _player("cst", "Deep Stash", "WR", 800, redraft=200, age=22.0)
+    f_cheap_swap = _tb_filter(
+        _trade([rudolph], [cheap_stash, pick_312]), win_tb_window, phase_wk13, lottery_rules, {3, 4}, "2027"
+    )
+    assert f_cheap_swap is not None and f_cheap_swap.signal == "TAILWIND"
+
     # Trading away own 1st while WIN_TOILET_BOWL -> HEADWIND
     f_sell_own = _tb_filter(
         _trade([young_wr], [pick_1st_early]),

@@ -42,6 +42,8 @@ FilterSignal = Literal["ALIGNED", "TAILWIND", "NEUTRAL", "CAUTION", "HEADWIND", 
 
 _MEANINGFUL_SHIFT = 1000
 _SEASONAL_SHIFT = 1500
+_TOILET_BOWL_CORE_ASSET_VALUE = 2000
+_TOILET_BOWL_CORE_TOTAL_VALUE = 2500
 _SERIOUS_INJURY_STATUSES: FrozenSet[str] = frozenset(
     {"ir", "injured reserve", "pup", "physically unable to perform", "out", "doubtful"}
 )
@@ -1201,7 +1203,12 @@ def _toilet_bowl_filter(
     def _is_next_r1(parsed: Optional[Tuple[str, int]]) -> bool:
         return parsed is not None and parsed[1] == 1 and (next_season is None or parsed[0] == str(next_season))
 
+    give_players = [a for a in evaluation.side_b.assets if not a.is_pick]
     give_early_capital = any(p is not None and p[1] in (1, 2) for p in give_picks)
+    give_core_equity = (
+        any(a.value >= _TOILET_BOWL_CORE_ASSET_VALUE for a in give_players)
+        or sum(a.value for a in give_players) >= _TOILET_BOWL_CORE_TOTAL_VALUE
+    )
     give_next_r1 = any(_is_next_r1(p) for p in give_picks)
 
     if give_first_origins is not None and team_window is not None:
@@ -1242,11 +1249,17 @@ def _toilet_bowl_filter(
             signal = "HEADWIND"
             summary = f"Trading away your own {season_label} 1st removes your toilet-bowl lottery incentive."
         elif advances_winner and net_win_now > 0:
-            if give_early_capital:
+            if give_early_capital or give_core_equity:
                 signal = "CAUTION"
+                if give_early_capital and give_core_equity:
+                    cost_desc = "early draft capital and core dynasty equity"
+                elif give_early_capital:
+                    cost_desc = "a 1st/2nd"
+                else:
+                    cost_desc = "core dynasty equity"
                 summary = (
-                    "Adding short-term points improves toilet-bowl lottery odds, but surrendering a "
-                    "1st/2nd may outweigh the 1.01 gain."
+                    f"Adding short-term points improves toilet-bowl lottery odds, but surrendering {cost_desc} "
+                    "may outweigh the 1.01 lottery-odds upside."
                 )
             else:
                 signal = "TAILWIND"

@@ -1230,7 +1230,7 @@ def test_standings_window_plan_picks_and_trade_toilet_bowl_cli(ff_home, monkeypa
         rosters_raw.append({
             "roster_id": i,
             "owner_id": f"u{i}",
-            "players": [qb_id, wr_id],
+            "players": [qb_id, wr_id, "p_rud"] if i == 1 else [qb_id, wr_id],
             "starters": [qb_id, wr_id],
             "settings": {
                 "wins": wins,
@@ -1382,6 +1382,7 @@ def test_standings_window_plan_picks_and_trade_toilet_bowl_cli(ff_home, monkeypa
     res_pl = runner.invoke(app, ["plan"])
     assert res_pl.exit_code == 0, res_pl.output
     assert "toilet_bowl" in res_pl.stdout and "R1 slot" in res_pl.stdout and "R2-4 slot" in res_pl.stdout
+    assert "Mason Rudolph" in res_pl.stdout
     assert "on None rosters" not in res_pl.stdout
 
     res_tr = runner.invoke(app, ["trade", "--give", "2027 late 3rd", "--get", "Mason Rudolph"])
