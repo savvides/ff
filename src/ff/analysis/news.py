@@ -7,9 +7,19 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit
 
-from ff.contracts import FeedStatus, NewsFlag, NewsItem, NewsReview, PlayerNewsBrief
+from ff.contracts import (
+    FeedStatus,
+    NewsFlag,
+    NewsItem,
+    NewsReview,
+    PlayerNewsBrief,
+    SemanticNewsVerdict,
+)
 
 DecisionType = Literal["start", "trade", "drop", "waiver", "lookup"]
+
+SEMANTIC_CONFIDENCE_THRESHOLD = 0.70
+SEMANTIC_RELEVANCE_THRESHOLD = 0.50
 
 _STOPWORDS: Set[str] = {
     "a",
@@ -206,8 +216,8 @@ def _published_dt(item: NewsItem) -> Optional[datetime]:
     return datetime.fromtimestamp(item.published / 1000, tz=timezone.utc)
 
 
-def extract_flags(items: Sequence[NewsItem], as_of: datetime) -> List[NewsFlag]:
-    """Derive deterministic recency and content signal flags within the 14-day window."""
+def recent_news_items(items: Sequence[NewsItem], as_of: datetime) -> List[Tuple[NewsItem, datetime]]:
+    """Return items within the 14-day lookback window sorted newest-first."""
     as_of_utc = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
     cutoff = as_of_utc - timedelta(days=_LOOKBACK_DAYS)
     recent_items: List[Tuple[NewsItem, datetime]] = []
@@ -215,8 +225,142 @@ def extract_flags(items: Sequence[NewsItem], as_of: datetime) -> List[NewsFlag]:
         dt = _published_dt(item)
         if dt is not None and cutoff <= dt <= as_of_utc + timedelta(hours=1):
             recent_items.append((item, dt))
-
     recent_items.sort(key=lambda pair: pair[1], reverse=True)
+    return recent_items
+
+
+def _semantic_content_flags(
+    recent_items: Sequence[Tuple[NewsItem, datetime]],
+    verdict: SemanticNewsVerdict,
+) -> List[NewsFlag]:
+    idx = max(0, min(verdict.primary_item_index, len(recent_items) - 1))
+    cited = recent_items[idx][0]
+    conf = round(verdict.event_confidence, 3)
+    ev = verdict.primary_event
+
+    if ev in ("routine", "injury_cleared"):
+        return []
+    if ev == "injury_concern":
+        if verdict.availability_risk >= 2.5:
+            return [
+                NewsFlag(
+                    code="INJURY",
+                    severity="high",
+                    label="Injury (High)",
+                    reason=f"Semantic injury risk ({verdict.availability_risk:.1f}/4, {conf:.0%} conf)",
+                    headline=cited.title,
+                    published_date=cited.published_date,
+                    source="decisions",
+                    confidence=conf,
+                    direction="negative",
+                )
+            ]
+        if verdict.availability_risk >= 1.5:
+            return [
+                NewsFlag(
+                    code="INJURY",
+                    severity="medium",
+                    label="Injury (Monitor)",
+                    reason=f"Semantic injury monitor ({verdict.availability_risk:.1f}/4, {conf:.0%} conf)",
+                    headline=cited.title,
+                    published_date=cited.published_date,
+                    source="decisions",
+                    confidence=conf,
+                    direction="negative",
+                )
+            ]
+        return []
+    if ev == "discipline":
+        return [
+            NewsFlag(
+                code="DISCIPLINE",
+                severity="high",
+                label="Discipline",
+                reason=f"Semantic discipline signal ({conf:.0%} conf)",
+                headline=cited.title,
+                published_date=cited.published_date,
+                source="decisions",
+                confidence=conf,
+                direction="negative",
+            )
+        ]
+    if ev == "role_up":
+        return [
+            NewsFlag(
+                code="ROLE_CHANGE",
+                severity="high" if verdict.dynasty_impact >= 3.0 else "medium",
+                label="Role Up",
+                reason=f"Semantic positive role shift ({conf:.0%} conf)",
+                headline=cited.title,
+                published_date=cited.published_date,
+                source="decisions",
+                confidence=conf,
+                direction="positive",
+            )
+        ]
+    if ev == "role_down":
+        severe = verdict.availability_risk >= 2.0 or verdict.dynasty_impact <= 1.0
+        return [
+            NewsFlag(
+                code="ROLE_CHANGE",
+                severity="high" if severe else "medium",
+                label="Role Down",
+                reason=f"Semantic negative role shift ({conf:.0%} conf)",
+                headline=cited.title,
+                published_date=cited.published_date,
+                source="decisions",
+                confidence=conf,
+                direction="negative",
+            )
+        ]
+    if ev == "tx_positive":
+        return [
+            NewsFlag(
+                code="TRANSACTION",
+                severity="high",
+                label="Transaction (+)",
+                reason=f"Semantic positive transaction ({conf:.0%} conf)",
+                headline=cited.title,
+                published_date=cited.published_date,
+                source="decisions",
+                confidence=conf,
+                direction="positive",
+            )
+        ]
+    if ev == "tx_negative":
+        return [
+            NewsFlag(
+                code="TRANSACTION",
+                severity="high",
+                label="Transaction (-)",
+                reason=f"Semantic negative transaction ({conf:.0%} conf)",
+                headline=cited.title,
+                published_date=cited.published_date,
+                source="decisions",
+                confidence=conf,
+                direction="negative",
+            )
+        ]
+    return []
+
+
+def extract_flags(
+    items: Sequence[NewsItem],
+    as_of: datetime,
+    *,
+    verdict: Optional[SemanticNewsVerdict] = None,
+) -> List[NewsFlag]:
+    """Derive recency and content signal flags within the 14-day window."""
+    as_of_utc = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+    recent_items = recent_news_items(items, as_of_utc)
+    if (
+        verdict is not None
+        and recent_items
+        and verdict.relevant_confidence >= SEMANTIC_CONFIDENCE_THRESHOLD
+        and verdict.relevant_prob < SEMANTIC_RELEVANCE_THRESHOLD
+    ):
+        return []
+
     flags: List[NewsFlag] = []
 
     if recent_items:
@@ -244,6 +388,14 @@ def extract_flags(items: Sequence[NewsItem], as_of: datetime) -> List[NewsFlag]:
                     published_date=newest.published_date,
                 )
             )
+
+    if (
+        verdict is not None
+        and recent_items
+        and verdict.event_confidence >= SEMANTIC_CONFIDENCE_THRESHOLD
+    ):
+        flags.extend(_semantic_content_flags(recent_items, verdict))
+        return flags
 
     by_code: Dict[
         Literal["INJURY", "DISCIPLINE", "TRANSACTION", "ROLE_CHANGE"],
@@ -285,6 +437,8 @@ def build_player_brief(
     items: Sequence[NewsItem],
     feeds: Sequence[FeedStatus],
     as_of: datetime,
+    *,
+    verdict: Optional[SemanticNewsVerdict] = None,
 ) -> PlayerNewsBrief:
     """Build a deduplicated, flagged PlayerNewsBrief for one player."""
     first = player_meta.get("first_name") or ""
@@ -295,7 +449,7 @@ def build_player_brief(
         or player_id
     )
     deduped = dedupe_news(items)[:_MAX_ITEMS_PER_PLAYER]
-    flags = extract_flags(deduped, as_of)
+    flags = extract_flags(deduped, as_of, verdict=verdict)
     warnings: List[str] = []
     if feeds and all(not f.ok for f in feeds):
         warnings.append(f"{name}: news could not be verified (all feeds failed)")
@@ -327,6 +481,9 @@ def _flag_keywords(flag: NewsFlag) -> Set[str]:
 
 
 def _format_flag_reason(flag: NewsFlag, allowed_kws: Optional[Set[str]] = None) -> str:
+    if flag.source == "decisions":
+        conf = f" ({flag.confidence:.0%})" if flag.confidence is not None else ""
+        return f"{flag.code}: {flag.label.lower()}{conf}"
     kws = _flag_keywords_list(flag)
     if allowed_kws is not None:
         kws = [kw for kw in kws if kw.lower() in allowed_kws]
@@ -349,20 +506,36 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
 
     if decision == "start":
         role = codes.get("ROLE_CHANGE")
-        neg_role_kws = _flag_keywords(role) & _NEGATIVE_ROLE_KWS if role is not None else set()
-        neg_role = bool(neg_role_kws)
+        if role is not None and role.source == "decisions":
+            neg_role_kws: Set[str] = set()
+            neg_role = role.direction == "negative"
+        else:
+            neg_role_kws = _flag_keywords(role) & _NEGATIVE_ROLE_KWS if role is not None else set()
+            neg_role = bool(neg_role_kws)
         if any(c in codes for c in ("BREAKING", "INJURY", "DISCIPLINE")) or neg_role:
             trigger_flags = [
                 f for f in brief.flags
                 if f.code in {"BREAKING", "INJURY", "DISCIPLINE"} or (f.code == "ROLE_CHANGE" and neg_role)
             ]
             reasons = [
-                _format_flag_reason(f, _NEGATIVE_ROLE_KWS if f.code == "ROLE_CHANGE" else None)
+                _format_flag_reason(
+                    f,
+                    _NEGATIVE_ROLE_KWS if (f.code == "ROLE_CHANGE" and f.source == "rules") else None,
+                )
                 for f in trigger_flags
             ]
             headline = trigger_flags[0].headline if trigger_flags else ""
-            if neg_role and role is not None and not any(c in codes for c in ("BREAKING", "INJURY", "DISCIPLINE")):
+            if (
+                neg_role
+                and role is not None
+                and role.source == "rules"
+                and not any(c in codes for c in ("BREAKING", "INJURY", "DISCIPLINE"))
+            ):
                 headline = _headline_for_keywords(brief, neg_role_kws, headline)
+            elif neg_role and role is not None and role.source == "decisions" and not any(
+                c in codes for c in ("BREAKING", "INJURY", "DISCIPLINE")
+            ):
+                headline = role.headline
             out.append(f"Start check — {brief.player_name} ({', '.join(reasons)}): {headline}")
 
     elif decision == "trade":
@@ -380,10 +553,18 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
     elif decision == "drop":
         role = codes.get("ROLE_CHANGE")
         tx = codes.get("TRANSACTION")
-        pos_role_kws = _flag_keywords(role) & _POSITIVE_ROLE_KWS if role is not None else set()
-        pos_tx_kws = _flag_keywords(tx) & _POSITIVE_TX_KWS if tx is not None else set()
-        pos_role = bool(pos_role_kws)
-        pos_tx = bool(pos_tx_kws)
+        if role is not None and role.source == "decisions":
+            pos_role_kws: Set[str] = set()
+            pos_role = role.direction == "positive"
+        else:
+            pos_role_kws = _flag_keywords(role) & _POSITIVE_ROLE_KWS if role is not None else set()
+            pos_role = bool(pos_role_kws)
+        if tx is not None and tx.source == "decisions":
+            pos_tx_kws: Set[str] = set()
+            pos_tx = tx.direction == "positive"
+        else:
+            pos_tx_kws = _flag_keywords(tx) & _POSITIVE_TX_KWS if tx is not None else set()
+            pos_tx = bool(pos_tx_kws)
         if "BREAKING" in codes or pos_role or pos_tx:
             drop_flags = [
                 f for f in brief.flags
@@ -395,21 +576,31 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
                 _format_flag_reason(
                     f,
                     _POSITIVE_ROLE_KWS
-                    if f.code == "ROLE_CHANGE"
-                    else (_POSITIVE_TX_KWS if f.code == "TRANSACTION" else None),
+                    if (f.code == "ROLE_CHANGE" and f.source == "rules")
+                    else (_POSITIVE_TX_KWS if (f.code == "TRANSACTION" and f.source == "rules") else None),
                 )
                 for f in drop_flags
             ]
             headline = drop_flags[0].headline if drop_flags else ""
-            if (pos_role or pos_tx) and "BREAKING" not in codes:
+            if (pos_role or pos_tx) and "BREAKING" not in codes and (pos_role_kws or pos_tx_kws):
                 headline = _headline_for_keywords(brief, pos_role_kws | pos_tx_kws, headline)
             out.append(
                 f"Drop check — {brief.player_name} ({', '.join(drop_reasons)}): review before dropping — {headline}"
             )
 
     elif decision == "waiver":
-        opp_flags = [f for f in brief.flags if f.code in {"ROLE_CHANGE", "TRANSACTION"}]
-        caution_flags = [f for f in brief.flags if f.code in {"INJURY", "DISCIPLINE"}]
+        opp_flags = [
+            f
+            for f in brief.flags
+            if (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules")
+            or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "decisions" and f.direction == "positive")
+        ]
+        caution_flags = [
+            f
+            for f in brief.flags
+            if f.code in {"INJURY", "DISCIPLINE"}
+            or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "decisions" and f.direction == "negative")
+        ]
         if opp_flags:
             reasons = [_format_flag_reason(f) for f in opp_flags]
             headline = opp_flags[0].headline
@@ -428,6 +619,9 @@ def build_news_review(
     decision: DecisionType,
     briefs: Sequence[PlayerNewsBrief],
     as_of: datetime,
+    *,
+    semantic_status: Optional[Literal["ok", "fallback", "disabled"]] = None,
+    semantic_error: Optional[str] = None,
 ) -> NewsReview:
     """Aggregate player briefs, degraded feeds, and decision-contextual warnings."""
     degraded: List[str] = []
@@ -455,4 +649,6 @@ def build_news_review(
         briefs=list(briefs),
         degraded_feeds=degraded,
         warnings=warnings,
+        semantic_status=semantic_status,
+        semantic_error=semantic_error,
     )

@@ -759,6 +759,18 @@ def validate_news_review(review: NewsReview) -> List[QACheck]:
         message="" if degradation_consistent else "Failed news feed missing from degraded_feeds or warnings",
     ))
 
+    semantic_valid = all(
+        f.confidence is not None and 0.0 <= f.confidence <= 1.0
+        for brief in review.briefs
+        for f in brief.flags
+        if f.source == "decisions"
+    )
+    checks.append(QACheck(
+        name="Semantic Flags Validity",
+        passed=semantic_valid,
+        message="" if semantic_valid else "Semantic news flag missing valid confidence in [0, 1]",
+    ))
+
     return checks
 
 

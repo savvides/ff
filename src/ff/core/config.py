@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -46,6 +46,8 @@ class Config(BaseModel):
     llm_backend: str = "auto"  # "auto" | "agy" | "gemini" | "claude" | "ollama"
     ollama_model: str = "llama3.2"
     window_mode: str = "auto"  # "auto" | "contend" | "rebuild"
+    decisions_mode: Literal["auto", "off"] = "auto"
+    decisions_model: str = "gemini-decision-1"
     draft_order: DraftOrderRules = Field(default_factory=DraftOrderRules)
 
 

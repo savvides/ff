@@ -354,3 +354,61 @@ def test_live_espn_draft_athletes_shape():
 
     prospects = EspnDraftClient().fetch_prospects(next_year, fresh=True, max_athletes=10)
     assert isinstance(prospects, list)
+
+
+def test_live_decisions_api_news_triage(tmp_path, monkeypatch):
+    if not os.environ.get("GEMINI_API_KEY"):
+        pytest.skip("GEMINI_API_KEY not set")
+    monkeypatch.setenv("FF_HOME", str(tmp_path / ".ff"))
+
+    from datetime import datetime, timezone
+    from ff.contracts import NewsItem
+    from ff.services.decisions import DecisionsClient
+
+    now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    players = {
+        "cleared": (
+            {"full_name": "Justin Jefferson", "position": "WR", "team": "MIN"},
+            [
+                NewsItem(
+                    provider="espn",
+                    source="ESPN",
+                    title="Justin Jefferson cleared from concussion protocol, will play Sunday",
+                    description="Practiced in full Friday and carries no injury designation.",
+                    published=now_ms,
+                )
+            ],
+        ),
+        "injured": (
+            {"full_name": "Christian McCaffrey", "position": "RB", "team": "SF"},
+            [
+                NewsItem(
+                    provider="espn",
+                    source="ESPN",
+                    title="Christian McCaffrey suffers torn ACL, placed on season-ending IR",
+                    description="Will undergo surgery next week.",
+                    published=now_ms,
+                )
+            ],
+        ),
+        "roundup": (
+            {"full_name": "Bijan Robinson", "position": "RB", "team": "ATL"},
+            [
+                NewsItem(
+                    provider="espn",
+                    source="ESPN",
+                    title="Week 12 NFL injury roundup: Breece Hall ruled out, Chris Olave doubtful",
+                    description="Fantasy notes on AFC and NFC starters ahead of Sunday's slate.",
+                    published=now_ms,
+                )
+            ],
+        ),
+    }
+
+    verdicts, err = DecisionsClient(cache_ttl=0).classify_news(players)
+    assert err is None
+    assert set(verdicts) == {"cleared", "injured", "roundup"}
+    assert verdicts["cleared"].primary_event == "injury_cleared"
+    assert verdicts["injured"].primary_event == "injury_concern"
+    assert verdicts["injured"].availability_risk >= 2.5
+    assert verdicts["roundup"].relevant_prob < 0.5

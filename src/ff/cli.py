@@ -2547,7 +2547,8 @@ def render_news_review(
     if not review.briefs:
         return
 
-    t = Table(title="Latest News Review")
+    title = "Latest News Review (semantic)" if review.semantic_status == "ok" else "Latest News Review"
+    t = Table(title=title)
     for col in ("player", "flags", "date", "source", "headline"):
         t.add_column(col, justify="left")
 
@@ -2586,6 +2587,12 @@ def render_news_review(
                 f"{f.provider}:{'ok' if f.ok else 'FAILED'}" for f in brief.feeds
             )
             console.print(f"Feeds ({brief.player_name}): {feed_summary}", style="dim", markup=False)
+    if show_details and review.semantic_status == "fallback" and review.semantic_error:
+        console.print(
+            f"Semantic news triage unavailable ({review.semantic_error}); using keyword rules.",
+            style="dim",
+            markup=False,
+        )
     console.print(t)
 
 
@@ -2708,13 +2715,18 @@ def news(
     team: Optional[str] = typer.Argument(None, help="Team name; omit for the whole league."),
     limit: int = typer.Option(15, help="How many trending adds/drops to display."),
     player: Optional[str] = typer.Option(None, "--player", "-p", help="Show full merged news briefing for one player."),
+    semantic: Optional[bool] = typer.Option(
+        None,
+        "--semantic/--no-semantic",
+        help="Use Gemini Decisions API for semantic news triage (default: auto when GEMINI_API_KEY is set).",
+    ),
 ) -> None:
     """Player health, depth chart roles, injuries, and trending news across Sleeper."""
     cfg, sc = _load()
     players_meta = sc.players()
     if player:
         pid = resolve_player(player, players_meta or {})
-        news_rev = review_players([pid], players_meta or {}, "lookup")
+        news_rev = review_players([pid], players_meta or {}, "lookup", use_decisions=semantic)
         render_news_review(news_rev, console, max_items_per_player=5, show_details=True)
         qa_rep = run_qa("news_review", review=news_rev)
         render_qa_footer(qa_rep, console)
@@ -3568,6 +3580,29 @@ def set_llm(
     console.print(f"[bold green]Updated LLM backend[/] to [cyan]{backend_clean}[/]"
                   + (f" (model: [cyan]{model}[/])" if model else "")
                   + f"\nconfig: {path}")
+
+
+_DECISIONS_MODES = ("auto", "off")
+
+
+@config_app.command(name="set-decisions")
+@_guard
+def set_decisions(
+    mode: str = typer.Argument(..., help="Semantic news triage mode: auto or off"),
+) -> None:
+    """Configure Gemini Decisions API semantic news triage (auto when GEMINI_API_KEY is set, or off)."""
+    if not config_exists():
+        _fail("No league configured. Run 'ff setup <username>' first.")
+    try:
+        cfg = load_config()
+    except FileNotFoundError:
+        _fail("No league configured. Run 'ff setup <username>' first.")
+    mode_clean = mode.lower()
+    if mode_clean not in _DECISIONS_MODES:
+        _fail(f"Invalid decisions mode '{mode}'. Must be one of: {', '.join(_DECISIONS_MODES)}")
+    cfg.decisions_mode = mode_clean  # type: ignore[assignment]
+    path = save_config(cfg)
+    console.print(f"[bold green]Updated decisions mode[/] to [cyan]{mode_clean}[/]\nconfig: {path}")
 
 
 @config_app.command(name="set-window")

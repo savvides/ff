@@ -934,7 +934,7 @@ class NewsItem(BaseModel):
 
 
 class NewsFlag(BaseModel):
-    """Deterministic signal derived from a player's recent news."""
+    """Deterministic or semantic signal derived from a player's recent news."""
 
     code: Literal["BREAKING", "RECENT", "INJURY", "ROLE_CHANGE", "TRANSACTION", "DISCIPLINE"]
     severity: Literal["high", "medium", "info"]
@@ -943,6 +943,33 @@ class NewsFlag(BaseModel):
     headline: str
     published_date: str
     keywords: List[str] = Field(default_factory=list)
+    source: Literal["rules", "decisions"] = "rules"
+    confidence: Optional[float] = None
+    direction: Optional[Literal["positive", "negative", "neutral"]] = None
+
+
+class SemanticNewsVerdict(BaseModel):
+    """Calibrated classification verdict for one player's recent news batch."""
+
+    relevant_prob: float
+    relevant_confidence: float
+    primary_event: Literal[
+        "routine",
+        "injury_concern",
+        "injury_cleared",
+        "role_up",
+        "role_down",
+        "tx_positive",
+        "tx_negative",
+        "discipline",
+    ]
+    event_confidence: float
+    availability_risk: float
+    availability_confidence: float
+    dynasty_impact: float
+    dynasty_confidence: float
+    primary_item_index: int = 0
+    model: str = "gemini-decision-1"
 
 
 class FeedStatus(BaseModel):
@@ -976,6 +1003,8 @@ class NewsReview(BaseModel):
     briefs: List[PlayerNewsBrief] = Field(default_factory=list)
     degraded_feeds: List[str] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    semantic_status: Optional[Literal["ok", "fallback", "disabled"]] = None
+    semantic_error: Optional[str] = None
 
 
 class SeasonPhase(BaseModel):
