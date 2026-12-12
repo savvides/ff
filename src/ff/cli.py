@@ -61,11 +61,12 @@ from ff.analysis.picks import (
     parse_pick_query,
     resolve_pick_query,
 )
-from ff.analysis.plan import buy_candidates, sell_candidates, trade_stance
-from ff.analysis.prospects import build_prospect_board, simulate_rookie_mock
+from ff.analysis.plan import buy_candidates, sell_candidates, trade_partner_ids, trade_stance
+from ff.analysis.prospects import _PRIORITY_ORDER, build_prospect_board, simulate_rookie_mock
 from ff.analysis.compare import compare_players, resolve_player
 from ff.analysis.standings import (
     _valid_live_bracket_rows,
+    _validate_draft_order,
     finish_ranks_by_round as _finish_ranks_by_round,
     league_draft_orders,
 )
@@ -182,7 +183,6 @@ def _load() -> Tuple[Config, SleeperClient]:
 def _book(
     cfg: Config,
     include_secondary: bool = True,
-    include_ktc: bool = True,
     fresh: bool = False,
     sc: Optional[SleeperClient] = None,
     secondary: str = "dp",
@@ -196,11 +196,10 @@ def _book(
                 fmt = detect_format(league)
         except Exception:
             pass
-    should_include = include_secondary and include_ktc
     client = ValuesClient(secondary=secondary, ktc_file=ktc_file)
     return client.fetch(
         fmt,
-        include_secondary=should_include,
+        include_secondary=include_secondary,
         fresh=fresh,
         secondary=secondary,
         ktc_file=ktc_file,
@@ -347,7 +346,8 @@ def _season_schedule_data(
     remaining: List[List[Tuple[int, int]]] = []
     for week in range(start, end):
         final = week < start + done
-        rows = sc.matchups(cfg.league_id, week, ttl=24 * 3600 if final else 1800)
+        # one TTL for every week: a file cached while the week was live must not be reused as final
+        rows = sc.matchups(cfg.league_id, week, ttl=1800)
         games: Dict[int, List[int]] = {}
         for m in rows:
             if m.get("matchup_id") is None or m.get("roster_id") not in scores:
@@ -1159,7 +1159,8 @@ def plan() -> None:
     )
     week = ctx["week"]
     deadline = int(settings.get("trade_deadline") or 0)
-    budget = int(settings.get("waiver_budget") or 0)
+    # same FAB rule as `ff fab`: a budget counts only in FAAB (waiver_type 2) leagues
+    budget = int(settings.get("waiver_budget") or 0) if settings.get("waiver_type") == 2 else 0
 
     head = [f"[bold]{me.team_name}[/]   {me.wins}-{me.losses}" + (f"-{me.ties}" if me.ties else "")]
     if outlook:
@@ -1230,26 +1231,10 @@ def plan() -> None:
     owner = {pid: r.team_name for r in rosters for pid in r.player_ids}
     sells = sell_candidates(mine.assets, stance)
     # Deal with teams going the other way: a seller's partners are the buyers.
-    odds = {p.roster_id: p.playoff_odds for p in sim}
     other = {"seller": "buyer", "buyer": "seller"}.get(stance)
-
-    def _partner_stance(v: RosterValuation) -> str:
-        rival_sig: Optional[str] = None
-        if winner_adv and cfg.draft_order.round1_mode == "toilet_bowl_lottery":
-            rival_tb = assess_toilet_bowl_incentive(
-                v.roster_id, rosters, sim, ledger, cfg.draft_order, next_season=seasons[0]
-            )
-            rival_sig = rival_tb.signal if rival_tb is not None else None
-        return trade_stance(
-            v.power_rank, len(rosters), odds.get(v.roster_id), toilet_bowl_signal=rival_sig
-        )
-
-    target_stances = {other} if other is not None else ({"buyer", "seller"} if stance == "toilet_bowl" else set())
-    partners = [
-        r for v in valuations for r in rosters
-        if r.roster_id == v.roster_id != me.roster_id and _partner_stance(v) in target_stances
-    ]
-    partner_ids = {pid for r in (partners or [r for r in rosters if r is not me]) for pid in r.player_ids}
+    partner_ids = trade_partner_ids(
+        me.roster_id, stance, rosters, valuations, sim, ledger, cfg.draft_order, seasons[0]
+    )
     buys = buy_candidates(book, {a.id for a in book.assets} - partner_ids, stance)
     buy_title = (
         f"target these (on {other} rosters)"
@@ -1404,7 +1389,7 @@ def picks(
                   "1st is an early one; see `ff standings`); other picks use the flat round value; "
                   "0 = FantasyCalc does not price that round. This year's board: "
                   "`ff draft`.[/]")
-    qa_rep = run_qa("picks", ledger=ledger, rosters=rosters, traded_picks=traded)
+    qa_rep = run_qa("picks", ledger=ledger, rosters=rosters)
     render_qa_footer(qa_rep, console)
 
 
@@ -1463,15 +1448,14 @@ def values(
                       sec_str,
                       _signed(a.trend_30day) if a.trend_30day else "-")
     elif sec_only:
-        right = {sec_short, "30d", "age", "#", "posrk"}
-        for c in ("#", "player", "pos", "posrk", "team", "age", sec_short, "30d"):
+        # no posrk/30d here: both are FantasyCalc's and would contradict the secondary ordering
+        right = {sec_short, "age", "#"}
+        for c in ("#", "player", "pos", "team", "age", sec_short):
             t.add_column(c, justify="right" if c in right else "left")
         for i, a in enumerate(assets, 1):
-            posrk = f"{a.position}{a.position_rank}" if a.position_rank else "-"
             sec_str = f"{a.secondary_value:,}" if a.secondary_value is not None else "-"
-            t.add_row(str(i), a.name, a.position or "-", posrk, a.team or "-",
-                      f"{a.age:.0f}" if a.age else "-", sec_str,
-                      _signed(a.trend_30day) if a.trend_30day else "-")
+            t.add_row(str(i), a.name, a.position or "-", a.team or "-",
+                      f"{a.age:.0f}" if a.age else "-", sec_str)
     else:
         right = {"value", "30d", "age", "#", "posrk"}
         for c in ("#", "player", "pos", "posrk", "team", "age", "value", "30d"):
@@ -1491,9 +1475,6 @@ def values(
 
 
 # --- trade ---------------------------------------------------------------
-
-_CLASS_PRIORITY_ORDER = {"must": 0, "target": 1, "watch": 2, "fade": 3}
-
 
 @dataclass
 class _TradePickLink:
@@ -1996,7 +1977,7 @@ def _render_upcoming_class_context(
         ]
         reachable = sorted(
             (p for p in prospect_odds if p.priority in ("must", "target") and p.avail_pct >= 0.25),
-            key=lambda p: (_CLASS_PRIORITY_ORDER.get(p.priority or "", 9), -p.avail_pct, p.class_rank),
+            key=lambda p: (_PRIORITY_ORDER.get(p.priority or "", 9), -p.avail_pct, p.class_rank),
         )
         if reachable:
             block_lines.append("  Reachable targets (>=25%): " + ", ".join(_fmt_prospect(p) for p in reachable))
@@ -2077,34 +2058,27 @@ def trade(
     dual_market = (not fc_only) and market in ("dp", "ktc", "dealer", "both") and has_secondary
     sec_short = _secondary_short(book)
 
-    # Always show FantasyCalc columns so dual-market (--market dp|ktc|both) and
-    # single-market (--market fc|--fc-only) trades render the numbers judged below.
-    show_fc = True
     show_ktc = (not fc_only) and market != "fc" and has_secondary
     table = Table(title="trade")
     table.add_column("side")
     table.add_column("assets")
-    if show_fc:
-        table.add_column("FC", justify="right")
+    table.add_column("FC", justify="right")  # always: every market mode judges FC numbers below
     if show_ktc:
         table.add_column(sec_short, justify="right")
     for label, style, side in (("You get", "green", evaluation.side_a),
                                ("You give", "red", evaluation.side_b)):
         cells = [f"[{style}]{label}[/]", ", ".join(
-            _fmt_trade_asset(x, x.value if show_fc else x.secondary_value) for x in side.assets) or "-"]
-        if show_fc:
-            cells.append(f"{side.total:,}")
+            _fmt_trade_asset(x, x.value) for x in side.assets) or "-", f"{side.total:,}"]
         if show_ktc:
             cells.append(f"{side.secondary_total:,}" if side.secondary_total is not None else "-")
         table.add_row(*cells)
-        fc_adj = side.adjustment if show_fc else None
+        fc_adj = side.adjustment
         ktc_adj = side.secondary_adjustment if show_ktc else None
         if fc_adj or ktc_adj:
             adj = ["", "[dim]+ site package adjustment[/]"]
             tot = ["", "[bold]= site total[/]"]
-            if show_fc:
-                adj.append(f"+{fc_adj:,}" if fc_adj else "")
-                tot.append(f"[bold]{side.adjusted_total:,}[/]")
+            adj.append(f"+{fc_adj:,}" if fc_adj else "")
+            tot.append(f"[bold]{side.adjusted_total:,}[/]")
             if show_ktc:
                 adj.append(f"{ktc_adj:+,}" if ktc_adj else "")
                 sec_total = side.secondary_adjusted_total
@@ -3308,6 +3282,10 @@ def ask(
         return
 
     setup_call = next(((n, kw) for n, kw in raw_calls if n == "setup_league"), None)
+    if setup_call is not None and cfg:
+        # a model's tool choice must never switch leagues (and drop draft_order) under a saved config
+        console.print("Already configured; run `ff setup <username>` to switch leagues.")
+        return
     if setup_call is not None:
         _, setup_kwargs = setup_call
         username = setup_kwargs.get("username")
@@ -3567,6 +3545,17 @@ def set_draft_order(
         )
     except ValidationError as e:
         _fail(f"Invalid draft order rules: {e}")
+    if rules.round1_mode == "toilet_bowl_lottery":
+        # reject weights that don't match this league's non-playoff team count before saving
+        league = SleeperClient().league(cfg.league_id) or {}
+        try:
+            _validate_draft_order(
+                int(league.get("total_rosters") or cfg.format.num_teams),
+                int((league.get("settings") or {}).get("playoff_teams") or 6),
+                rules,
+            )
+        except ValueError as e:
+            _fail(str(e))
 
     cfg.draft_order = rules
     path = save_config(cfg)
@@ -3605,12 +3594,8 @@ def qa_cmd(
         reports.append(run_qa("roster", valuation=my_val, target_roster=my_roster))
 
     # 3. Draft picks ledger audit
-    latest = _active_draft(sc, cfg.league_id)
     league = sc.league(cfg.league_id) or {}
-    base = int((latest or {}).get("season") or league.get("season") or cfg.season)
-    start = base + 1 if latest else base
-    seasons = [str(start + i) for i in range(2)]
-    rounds_n = int((league.get("settings") or {}).get("draft_rounds") or 4)
+    seasons, rounds_n = _pick_window(sc, cfg, league)
     sim = _season_sim(cfg, sc, league, rosters)
     if sim:
         reports.append(run_qa("standings", projections=sim, rosters=rosters))
@@ -3619,7 +3604,7 @@ def qa_cmd(
     ledger = pick_ledger(
         rosters, traded, book, ranks, seasons=seasons, rounds=rounds_n, round1_ranks=r1_ranks
     )
-    reports.append(run_qa("picks", ledger=ledger, rosters=rosters, traded_picks=traded))
+    reports.append(run_qa("picks", ledger=ledger, rosters=rosters))
 
     # 4. Values audit
     top_assets = book.top(limit=20)

@@ -477,6 +477,17 @@ def compute_stock_moves(
     return moves
 
 
+def _target_sort_key(t: ProspectTarget, board_by_key: Dict[str, Prospect]) -> Tuple[int, int, int, str]:
+    """Watchlist order shared by `ff class target list` and `ff class strategy`."""
+    p = board_by_key.get(t.prospect_key)
+    return (
+        _PRIORITY_ORDER.get(t.priority, 99),
+        t.my_rank if t.my_rank is not None else sys.maxsize,
+        p.class_rank if p is not None and p.class_rank > 0 else sys.maxsize,
+        t.name.lower(),
+    )
+
+
 def _format_pick_label(overall_pick: int, num_teams: int) -> str:
     n = max(1, num_teams)
     rnd = ((overall_pick - 1) // n) + 1
@@ -1265,17 +1276,7 @@ def build_class_strategy(
         (_pick_overall(po, num_teams), po) for po in mock.pick_outlooks
     ]
 
-    ordered_targets = sorted(
-        targets,
-        key=lambda t: (
-            _PRIORITY_ORDER.get(t.priority, 99),
-            t.my_rank if t.my_rank is not None else sys.maxsize,
-            board_by_key[t.prospect_key].class_rank
-            if t.prospect_key in board_by_key and board_by_key[t.prospect_key].class_rank > 0
-            else sys.maxsize,
-            t.name.lower(),
-        ),
-    )
+    ordered_targets = sorted(targets, key=lambda t: _target_sort_key(t, board_by_key))
 
     reachability: List[TargetReachability] = []
     for target in ordered_targets:

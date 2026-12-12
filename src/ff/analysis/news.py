@@ -589,16 +589,18 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
             )
 
     elif decision == "waiver":
+        negative_kws = _NEGATIVE_ROLE_KWS | {"released", "waived", "cut"}
         opp_flags = [
             f
             for f in brief.flags
-            if (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules")
+            if (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules" and not _flag_keywords(f) & negative_kws)
             or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "decisions" and f.direction == "positive")
         ]
         caution_flags = [
             f
             for f in brief.flags
             if f.code in {"INJURY", "DISCIPLINE"}
+            or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules" and _flag_keywords(f) & negative_kws)
             or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "decisions" and f.direction == "negative")
         ]
         if opp_flags:

@@ -15,11 +15,12 @@ year before it.
 
 from __future__ import annotations
 
-from typing import Iterable, List, Optional, Set, Tuple
+from typing import Iterable, List, Optional, Sequence, Set, Tuple
 
 from ff.analysis.fit import detect_status
 from ff.analysis.movers import value_redraft_gap
-from ff.contracts import Asset
+from ff.analysis.window import assess_toilet_bowl_incentive
+from ff.contracts import Asset, DraftOrderRules, Roster, RosterValuation, StandingProjection, TeamPicks
 from ff.values import ValueBook
 
 DECLINE_AGE = {"RB": 27, "WR": 29, "TE": 30, "QB": 33}
@@ -45,6 +46,36 @@ def trade_stance(
             return "seller"
         return "buyer" if playoff_odds >= 0.50 else "hold"
     return {"rebuild": "seller", "contend": "buyer"}.get(detect_status(power_rank, num_teams), "hold")
+
+
+def trade_partner_ids(
+    me_roster_id: int,
+    stance: str,
+    rosters: Sequence[Roster],
+    valuations: Sequence[RosterValuation],
+    sim: Sequence[StandingProjection],
+    ledger: Optional[Sequence[TeamPicks]],
+    draft_order: Optional[DraftOrderRules],
+    next_season: str,
+) -> Set[str]:
+    """Player ids on rosters going the other way (a seller's partners are the
+    buyers); every other roster when no team qualifies. Free agents never count."""
+    odds = {p.roster_id: p.playoff_odds for p in sim}
+    winner_adv = draft_order is not None and draft_order.toilet_bowl_advances == "winner"
+    other = {"seller": "buyer", "buyer": "seller"}.get(stance)
+    wanted = {other} if other else ({"buyer", "seller"} if stance == "toilet_bowl" else set())
+
+    def _stance(v: RosterValuation) -> str:
+        tb = assess_toilet_bowl_incentive(
+            v.roster_id, rosters, sim, ledger, draft_order, next_season=next_season
+        ) if winner_adv else None
+        return trade_stance(v.power_rank, len(rosters), odds.get(v.roster_id),
+                            toilet_bowl_signal=tb.signal if tb is not None else None)
+
+    by_id = {r.roster_id: r for r in rosters}
+    partners = [by_id[v.roster_id] for v in valuations
+                if v.roster_id in by_id and v.roster_id != me_roster_id and _stance(v) in wanted]
+    return {pid for r in (partners or [r for r in rosters if r.roster_id != me_roster_id]) for pid in r.player_ids}
 
 
 def sell_candidates(assets: Iterable[Asset], stance: str, *,

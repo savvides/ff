@@ -5,6 +5,7 @@ on unknown timing; never substitute a stale full-player cache for fresh status.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -84,7 +85,7 @@ def build_weekly(roster: Roster, meta: Dict[str, Any], games: Dict[str, tuple],
         raise ValueError("Roster and matchup starters changed or disagree; rerun for a fresh snapshot")
     for pid, row in meta.items():
         team = _team(row.get("team") or "")
-        status, kickoff = games.get(team, ("bye", None)) if team else ("unknown", None)
+        status, kickoff = games.get(team, ("bye", None))
         injury = designation(row)
         context.players[pid] = WeeklyPlayer(
             game_status=status, kickoff=kickoff, injury_status=injury,
@@ -120,8 +121,9 @@ def load_weekly(sc: SleeperClient, league_id: str, roster: Roster, season: str,
     games = game_facts(schedule, scoreboard, season, week)
     fresh = dict(meta)
     fresh.update(candidate_meta or {})
-    for pid in roster.player_ids:
-        row = sc.player(pid)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        rows = dict(zip(roster.player_ids, pool.map(sc.player, roster.player_ids)))
+    for pid, row in rows.items():
         if not isinstance(row, dict) or str(row.get("player_id")) != pid or "injury_status" not in row:
             raise ValueError(f"Fresh availability unavailable for player {pid}")
         fresh[pid] = row

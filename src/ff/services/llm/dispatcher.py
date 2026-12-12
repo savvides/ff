@@ -54,42 +54,6 @@ def _find_roster(rosters: List[Any], team_query: Optional[str], ctx: Dict[str, A
     return None
 
 
-def _find_roster_valuation(all_vals: List[Any], team_query: Optional[str], ctx: Dict[str, Any]) -> Any:
-    if not all_vals:
-        return None
-    if team_query:
-        q = str(team_query).lower()
-        for v in all_vals:
-            team_name = (getattr(v, "team_name", "") or "").lower()
-            roster_id = str(getattr(v, "roster_id", "")).lower()
-            if q == team_name or q == roster_id:
-                return v
-        for v in all_vals:
-            team_name = (getattr(v, "team_name", "") or "").lower()
-            if q in team_name:
-                return v
-        return None
-    cfg = ctx.get("config")
-    if cfg:
-        mine = _find_roster(ctx.get("rosters") or [], None, ctx)
-        if mine is not None:
-            rid = getattr(mine, "roster_id", None)
-            for v in all_vals:
-                if getattr(v, "roster_id", None) == rid:
-                    return v
-        user_name = (getattr(cfg, "user_name", "") or getattr(cfg, "username", "") or "").lower()
-        if user_name:
-            for v in all_vals:
-                team_name = (getattr(v, "team_name", "") or "").lower()
-                if user_name == team_name:
-                    return v
-            for v in all_vals:
-                team_name = (getattr(v, "team_name", "") or "").lower()
-                if user_name in team_name:
-                    return v
-    return None
-
-
 def _require_roster(rosters: List[Any], team_query: Optional[str], ctx: Dict[str, Any]) -> Any:
     r = _find_roster(rosters, team_query, ctx)
     if r is None:
@@ -976,11 +940,18 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         cfg = ctx.get("config")
         draft_order = getattr(cfg, "draft_order", None) if cfg else None
         tb_signal: Optional[str] = None
+        ledger = None
+        next_season = None
         if (
             draft_order is not None
             and getattr(draft_order, "round1_mode", None) == "toilet_bowl_lottery"
             and value_book is not None
         ):
+            fmt = getattr(cfg, "format", None)
+            ledger = _optional_pick_ledger(
+                ctx, rosters, valuations, value_book, bool(fmt.is_dynasty) if fmt is not None else True
+            )
+            next_season = _resolve_next_season(ctx, cfg=cfg, ledger=ledger)
             sc = getattr(ctx, "_sc", None)
             raw_state = (
                 ctx.get("state")
@@ -1001,6 +972,8 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
                 target_roster_id=target_r.roster_id,
                 window_mode=cfg_mode if is_mine else "auto",
                 valuations=valuations,
+                ledger=ledger,
+                next_season=next_season,
             )
             tw = next((w for w in windows if w.roster_id == target_r.roster_id), None)
             if (
@@ -1022,7 +995,11 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
                      "win_now_value": a.redraft_value, "why": why} for a, why in found]
 
         sells = plan.sell_candidates(mine.assets, stance)
-        buys = plan.buy_candidates(value_book, set(target_r.player_ids), stance)
+        # same partner rule as `ff plan`: only players on opposite-stance rosters, never free agents
+        partner_ids = plan.trade_partner_ids(
+            target_r.roster_id, stance, rosters, valuations, sim, ledger, draft_order, next_season or ""
+        )
+        buys = plan.buy_candidates(value_book, {a.id for a in value_book.assets} - partner_ids, stance)
         pids = [a.id for a, _ in sells if not a.is_pick] + [a.id for a, _ in buys if not a.is_pick]
         outlook = next((p for p in sim if p.roster_id == target_r.roster_id), None)
         plan_out: Dict[str, Any] = {
@@ -1119,13 +1096,14 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         players_meta = ctx.get("players_meta")
         roster_positions = ctx.get("roster_positions", [])
         all_vals = roster.value_all_rosters(rosters, value_book, players_meta) if (rosters and value_book) else []
-        my_val = _find_roster_valuation(all_vals, team, ctx)
+        # one matcher for both the roster and its valuation, so an ambiguous query cannot mix two teams
+        target_r = _find_roster(rosters, team, ctx)
+        my_val: Any = next((v for v in all_vals if v.roster_id == target_r.roster_id), None) if target_r else None
         if all_vals and my_val is None:
             raise ValueError("could not find that team")
         cfg = ctx.get("config")
         wm = getattr(cfg, "window_mode", None) if cfg else None
         mode_override = _parse_mode_override(kwargs.get("mode"))
-        target_r = _find_roster(rosters, team, ctx) if rosters else None
         my_roster = _find_roster(rosters, None, ctx) if cfg else None
         is_mine = bool(my_roster is not None and target_r is not None and target_r.roster_id == my_roster.roster_id)
         if value_book is not None and rosters and all_vals and target_r is not None:

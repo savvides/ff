@@ -44,39 +44,12 @@ def resolve_player(text: str, players_meta: Dict[str, Any]) -> str:
             not_false = [pid for pid in matches if players_meta[pid].get("active") is not False]
             if len(not_false) == 1:
                 return not_false[0]
+        on_team = [pid for pid in (active_true or matches) if players_meta[pid].get("team")]
+        if len(on_team) == 1:
+            return on_team[0]
     if len(matches) != 1:
         raise ValueError(f"Player '{text}' is {'ambiguous' if matches else 'not found'}; use a full name or Sleeper player ID.")
     return matches[0]
-
-
-def comparison_players(query: str, players_meta: Dict[str, Any]) -> List[str]:
-    """Find exactly two names, preferring full-name spans over contained surnames."""
-    text = re.sub(r"\b(?:roster|team)\s*\d+\b", " ", _normalize(query))
-    words = text.split()
-    phrases = set()
-    for n in range(1, min(5, len(words) + 1)):
-        for i in range(len(words) - n + 1):
-            phrases.add(" ".join(words[i:i + n]))
-
-    matches = []
-    for pid, row in players_meta.items():
-        aliases = _aliases(pid, row)
-        hit = aliases & phrases
-        if hit:
-            for alias in hit:
-                for match in re.finditer(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", text):
-                    matches.append((match.start(), match.end(), pid))
-    spans = [(a, b, p) for a, b, p in matches if not any(
-        c <= a and d >= b and (c < a or d > b) for c, d, _ in matches)]
-    grouped: Dict[tuple, set] = {}
-    for a, b, pid in spans:
-        grouped.setdefault((a, b), set()).add(pid)
-    if any(len(pids) > 1 for pids in grouped.values()):
-        raise ValueError("A player name is ambiguous; use both full names or Sleeper IDs.")
-    ids = list(dict.fromkeys(next(iter(pids)) for _, pids in sorted(grouped.items())))
-    if len(ids) != 2:
-        raise ValueError("Name exactly two players for a start/sit comparison, using full names or Sleeper IDs.")
-    return ids
 
 
 def compare_players(player_ids: List[str], roster: Roster, projections: dict,

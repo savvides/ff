@@ -58,9 +58,6 @@ class SleeperClient:
     def player(self, player_id: str) -> Dict[str, Any]:
         return get_json(f"https://api.sleeper.com/players/nfl/{player_id}", ttl=0)
 
-    def player_news(self, player_id: str) -> List[Dict[str, Any]]:
-        return get_json(f"https://api.sleeper.com/players/nfl/{player_id}/news", ttl=300) or []
-
     def league_users(self, league_id: str) -> List[Dict[str, Any]]:
         return self._get(f"league/{league_id}/users", ttl=LEAGUE_TTL) or []
 

@@ -45,6 +45,8 @@ _IR_ORDER = {"ir": 0, "injured reserve": 0, "pup": 0, "physically unable to perf
 def designation(row: Dict[str, Any]) -> Optional[str]:
     """A player's current Sleeper designation: the roster status when that is a
     reserve list (IR, Suspended, PUP, Inactive), else the injury tag."""
+    if row.get("status") == "Inactive" and row.get("injury_status") == "IR":
+        return "IR"  # Sleeper marks real IR players status Inactive + injury_status IR
     if row.get("status") in _STATUS_DESIGNATIONS:
         return row["status"]
     return row.get("injury_status")

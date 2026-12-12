@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import inspect
-import sys
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tuple
@@ -23,6 +22,8 @@ from ff.analysis.picks import (
     resolve_pick_query,
 )
 from ff.analysis.prospects import (
+    _format_pick_label,
+    _target_sort_key,
     build_class_strategy,
     build_prospect_board,
     compute_stock_moves,
@@ -119,13 +120,6 @@ def _validate_tag(tag: str) -> Priority:
     if clean not in _VALID_TAGS:
         _fail("--tag must be must, target, watch, or fade.")
     return _VALID_TAGS[clean]
-
-
-def _format_pick_label(overall_pick: int, num_teams: int) -> str:
-    n = max(1, num_teams)
-    rnd = ((overall_pick - 1) // n) + 1
-    slot = ((overall_pick - 1) % n) + 1
-    return f"{rnd}.{slot:02d}"
 
 
 def _format_pick_range(low: int, high: int, num_teams: int) -> str:
@@ -286,27 +280,6 @@ def _league_draft_orders(
     return draft_orders, later_out, playoff_teams, basis
 
 
-def _ranks_from_draft_orders(
-    draft_orders: Sequence[Sequence[int]],
-    order_basis: str,
-    valuations: Sequence[RosterValuation],
-) -> Dict[int, Optional[int]]:
-    if order_basis.startswith("simulated standings") and draft_orders:
-        totals: Dict[int, int] = {}
-        counts: Dict[int, int] = {}
-        for order in draft_orders:
-            for slot, rid in enumerate(order, start=1):
-                totals[rid] = totals.get(rid, 0) + slot
-                counts[rid] = counts.get(rid, 0) + 1
-        power_by_rid = {v.roster_id: v.power_rank for v in valuations}
-        ordered_rids = sorted(
-            totals,
-            key=lambda rid: (-(totals[rid] / counts[rid]), power_by_rid.get(rid, sys.maxsize), rid),
-        )
-        return {rid: rank for rank, rid in enumerate(ordered_rids, start=1)}
-    return {v.roster_id: v.power_rank for v in valuations}
-
-
 def _run_league_mock(
     *,
     cfg: Config,
@@ -323,7 +296,7 @@ def _run_league_mock(
     rounds_n: int,
     sims: int,
     windows_map: Optional[Dict[int, TeamWindow]] = None,
-    precomputed_orders: Optional[Tuple[Any, ...]] = None,
+    precomputed_orders: Optional[Tuple[List[List[int]], Optional[List[List[int]]], int, str]] = None,
 ) -> Tuple[MockDraftResult, Dict[int, TeamWindow], str]:
     cli = _cli()
     if windows_map is None:
@@ -342,16 +315,11 @@ def _run_league_mock(
         )
         windows_map = {w.roster_id: w for w in windows}
 
-    later_draft_orders: Optional[List[List[int]]] = None
-    if precomputed_orders is not None:
-        if len(precomputed_orders) == 4:
-            draft_orders, later_draft_orders, playoff_teams, order_basis = precomputed_orders
-        else:
-            draft_orders, playoff_teams, order_basis = precomputed_orders
-    else:
-        draft_orders, later_draft_orders, playoff_teams, order_basis = _league_draft_orders(
-            cfg, sc, league, rosters, valuations, sims
-        )
+    draft_orders, later_draft_orders, playoff_teams, order_basis = (
+        precomputed_orders
+        if precomputed_orders is not None
+        else _league_draft_orders(cfg, sc, league, rosters, valuations, sims)
+    )
 
     mock = simulate_rookie_mock(
         board,
@@ -716,20 +684,10 @@ def pick(
     if year is None and parsed_year is not None:
         draft_year = parsed_year
 
+    cli = _cli()
     precomputed = _league_draft_orders(cfg, sc, league, rosters, valuations, sims)
-    r1_orders, later_orders, _, order_basis = precomputed
-    if later_orders is not None and order_basis.startswith("simulated standings"):
-        ranks = _ranks_from_draft_orders(later_orders, order_basis, valuations)
-        r1_ranks: Optional[Dict[int, Optional[int]]] = _ranks_from_draft_orders(
-            r1_orders, order_basis, valuations
-        )
-    else:
-        ranks = _ranks_from_draft_orders(r1_orders, order_basis, valuations)
-        r1_ranks = (
-            _ranks_from_draft_orders(r1_orders, "simulated standings", valuations)
-            if (cfg.draft_order.round1_mode == "toilet_bowl_lottery" and r1_orders)
-            else None
-        )
+    # Tier picks exactly as `ff picks`/`ff offers`/`ff ask` do.
+    ranks, r1_ranks, _ = cli._finish_ranks_by_round(cli._season_sim(cfg, sc, league, rosters), valuations)
     ledger = pick_ledger(
         rosters,
         traded_picks,
@@ -899,7 +857,9 @@ def _best_effort_board_for_target(draft_year: int) -> List[Prospect]:
 @_guard
 def target_add(
     name: str = typer.Argument(..., help="Prospect name (fuzzy-matched against active board)."),
-    tag: str = typer.Option("target", "--tag", "-t", help="Priority tag: must, target, watch, or fade."),
+    tag: Optional[str] = typer.Option(
+        None, "--tag", "-t", help="Priority tag: must, target, watch, or fade (omitting keeps it on update)."
+    ),
     rank: Optional[int] = typer.Option(None, "--rank", "-r", help="Optional personal rank override."),
     note: Optional[str] = typer.Option(
         None, "--note", "-n", help="Scouting note (omitting preserves existing note on update)."
@@ -909,7 +869,7 @@ def target_add(
 ) -> None:
     """Add or update a prospect on your draft-class watchlist."""
     con = _console()
-    priority = _validate_tag(tag)
+    priority = _validate_tag(tag) if tag is not None else None
     pos_clean = _validate_position(pos)
     if rank is not None and rank < 1:
         _fail("--rank must be >= 1.")
@@ -1038,17 +998,7 @@ def target_list(
     for col in ("Prospect", "Pos", "Tag", "MyRk", "Rk", "Move", "p10-p90", "Best Pick", "Reachable", "Note"):
         t.add_column(col, justify="right" if col in right_cols else "left")
 
-    ordered_targets = sorted(
-        targets,
-        key=lambda tgt: (
-            {"must": 0, "target": 1, "watch": 2, "fade": 3}.get(tgt.priority, 9),
-            tgt.my_rank if tgt.my_rank is not None else sys.maxsize,
-            board_by_key[tgt.prospect_key].class_rank
-            if tgt.prospect_key in board_by_key and board_by_key[tgt.prospect_key].class_rank > 0
-            else sys.maxsize,
-            tgt.name.lower(),
-        ),
-    )
+    ordered_targets = sorted(targets, key=lambda tgt: _target_sort_key(tgt, board_by_key))
 
     for tgt in ordered_targets:
         tr = reach_by_key.get(tgt.prospect_key)

@@ -12,7 +12,7 @@ import difflib
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set
 
 from ff.contracts import Asset, Format
 from ff.core.http import _cache_file, get_json
@@ -29,8 +29,6 @@ VALUES_TTL = 6 * 3600  # values drift slowly; refresh a few times a day
 def _asset_from_entry(
     entry: dict,
     secondary_map: Optional[Dict[str, int]] = None,
-    dealer_map: Optional[Dict[str, int]] = None,
-    ktc_map: Optional[Dict[str, int]] = None,
     approx_keys: Optional[Set[str]] = None,
 ) -> Asset:
     p = entry.get("player", {})
@@ -42,7 +40,7 @@ def _asset_from_entry(
     else:
         ident = str(p.get("sleeperId") or p.get("id"))
 
-    sec_map = secondary_map if secondary_map is not None else (dealer_map if dealer_map is not None else ktc_map)
+    sec_map = secondary_map
     sec_val: Optional[int] = None
     sec_key: Optional[str] = None
     if sec_map:
@@ -141,15 +139,6 @@ class ValueBook:
         self._name_keys = list(self.by_name.keys())
 
     # --- lookups ---------------------------------------------------------
-    def _flat_pick_fallback(self, pick: Asset, season: str, round_: str) -> Optional[Asset]:
-        """Fall back to a flat round key for non-KTC markets when a tiered pick is unpriced."""
-        if pick.secondary_value is not None or self.secondary_source in (None, "ktc"):
-            return None
-        flat = self.secondary_map.get(f"{season} {round_}")
-        if flat is None:
-            return None
-        return pick.model_copy(update={"secondary_value": flat, "secondary_approx": False})
-
     def pick_at_tier(self, season: str, round_: int, tier: str) -> Optional[Asset]:
         """The pick "<season> <round> <tier>" priced as each site prices it: the
         FantasyCalc tiered entry when it has one (else its flat round value), and
@@ -162,7 +151,9 @@ class ValueBook:
         ordinal = {1: "1st", 2: "2nd", 3: "3rd"}.get(round_, f"{round_}th")
         out = fc.model_copy()
         out.name = f"{season} {ordinal} ({tier.capitalize()})"
-        tiered = self.secondary_map.get(f"{season} {round_} {tier}")
+        key = f"{season} {round_} {tier}"
+        # The exact FC tier entry already carries that tier's secondary value.
+        tiered = self.secondary_map.get(key, fc.secondary_value if fc.id == key else None)
         if tiered is None and self.secondary_source not in (None, "ktc"):
             tiered = self.secondary_map.get(f"{season} {round_}")
         out.secondary_value = tiered
@@ -181,25 +172,21 @@ class ValueBook:
         # a draft pick?
         pk = normalize_pick(token)
         if pk:
+            # A tiered ask is the FantasyCalc tier (else its flat round) and the
+            # secondary market's tier (else, off KTC, its flat round).
+            m = re.match(r"(20\d{2}) ([1-9]) (early|mid|late)$", pk)
+            if m:
+                return self.pick_at_tier(m.group(1), int(m.group(2)), m.group(3))
             if pk in self.picks:
-                pick = self.picks[pk]
-                m = re.match(r"(20\d{2}) ([1-9]) (early|mid|late)$", pk)
-                if m:
-                    return self._flat_pick_fallback(pick, m.group(1), m.group(2)) or pick
-                return pick
+                return self.picks[pk]
             # round-level fallback for a slot pick we don't have ("2026 pick 1.05"
             # -> "2026 1") so traded future picks still get a value.
             m = re.match(r"(20\d{2}) pick (\d+)\.\d+", pk)
             if m and f"{m.group(1)} {m.group(2)}" in self.picks:
                 return self.picks[f"{m.group(1)} {m.group(2)}"]
-            # tier fallback both ways: a tiered ask without a tiered entry drops
-            # to the flat round value on FantasyCalc and is that exact tier on KTC;
-            # a flat ask with only tiered entries takes mid, the neutral assumption
+            # A flat ask with only tiered entries takes mid, the neutral assumption
             # when the slot is unknown. That Mid is a guess, so its KTC price is
             # flagged as a stand-in, never an exact match.
-            m = re.match(r"(20\d{2}) ([1-9]) (early|mid|late)$", pk)
-            if m:
-                return self.pick_at_tier(m.group(1), int(m.group(2)), m.group(3))
             if f"{pk} mid" in self.picks:
                 mid = self.picks[f"{pk} mid"]
                 if (
@@ -277,56 +264,20 @@ class ValuesClient:
         secondary: str = "dp",
         dp_client: Optional[DynastyProcessClient] = None,
         ktc_client: Optional[KtcClient] = None,
-        dealer_client: Optional[KtcClient] = None,
         ktc_file: Optional[Path] = None,
     ) -> None:
         self.url = url
         self.dp_client = dp_client or DynastyProcessClient()
         self.ktc_file = ktc_file
-        self.ktc_client = ktc_client or dealer_client or KtcClient(file_path=ktc_file)
+        self.ktc_client = ktc_client or KtcClient(file_path=ktc_file)
         norm_sec = _normalize_mode(secondary)
         if norm_sec == "dp" and (
             ktc_file is not None
-            or (dp_client is None and (ktc_client is not None or dealer_client is not None))
+            or (dp_client is None and ktc_client is not None)
         ):
             self.secondary = "ktc"
         else:
             self.secondary = norm_sec
-
-    @property
-    def dealer_client(self) -> KtcClient:
-        return self.ktc_client
-
-    @dealer_client.setter
-    def dealer_client(self, client: KtcClient) -> None:
-        self.ktc_client = client
-
-    @staticmethod
-    def _fetch_ktc_snapshot(client: Any, fmt: Format, fresh: bool) -> SecondarySnapshot:
-        """Fetch a SecondarySnapshot from KtcClient or a legacy fetch_values()-only mock."""
-        if hasattr(client, "fetch_snapshot"):
-            snap = client.fetch_snapshot(fmt, fresh=fresh)
-            if isinstance(snap, SecondarySnapshot):
-                return snap
-        raw_vals = client.fetch_values(fmt, fresh=fresh) or {}
-        values = raw_vals if isinstance(raw_vals, dict) else {}
-        top_v = getattr(client, "last_top", None)
-        fetched_v = getattr(client, "last_fetched_at", None)
-        approx_v = getattr(client, "last_approx_keys", None)
-        html_v = getattr(client, "last_html", None)
-        return SecondarySnapshot(
-            source="ktc",
-            label="KTC",
-            values=values,
-            top=top_v if isinstance(top_v, int) and not isinstance(top_v, bool) else None,
-            fetched_at=(
-                float(fetched_v)
-                if isinstance(fetched_v, (int, float)) and not isinstance(fetched_v, bool)
-                else None
-            ),
-            approx_keys=approx_v if isinstance(approx_v, set) else set(),
-            html=html_v if isinstance(html_v, str) else "",
-        )
 
     def _fetch_secondary(
         self,
@@ -348,7 +299,7 @@ class ValuesClient:
             return SecondarySnapshot(source="dp", label="DynastyProcess", values={})
         ktc = KtcClient(file_path=ktc_file) if ktc_file is not None else self.ktc_client
         try:
-            return self._fetch_ktc_snapshot(ktc, fmt, fresh)
+            return ktc.fetch_snapshot(fmt, fresh=fresh)
         except ValueError:
             raise
         except Exception:
@@ -358,7 +309,6 @@ class ValuesClient:
         self,
         fmt: Format,
         include_secondary: bool = True,
-        include_ktc: bool = True,
         fresh: bool = False,
         secondary: Optional[str] = None,
         ktc_file: Optional[Path] = None,
@@ -373,7 +323,7 @@ class ValuesClient:
         except OSError:
             fetched_at = time.time()
 
-        if not (include_secondary and include_ktc):
+        if not include_secondary:
             mode = "none"
         elif ktc_file is not None:
             mode = "ktc"

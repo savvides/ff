@@ -120,7 +120,7 @@ def test_offline_degradation_ktc_network_error():
         with patch("ff.values.client.get_json", return_value=fc_entries), \
              patch("ff.values.ktc.KtcClient.fetch_snapshot", side_effect=exception):
             client = ValuesClient(secondary="ktc")
-            book = client.fetch(Format(), include_ktc=True)
+            book = client.fetch(Format())
 
             chase = book.resolve("Ja'Marr Chase")
             assert chase is not None
@@ -151,15 +151,15 @@ def test_offline_degradation_ktc_malformed_payloads():
         with patch("ff.values.client.get_json", return_value=fc_entries), \
              patch.object(KtcClient, "_fetch_text", return_value=bad_resp):
             client = ValuesClient(secondary="ktc")
-            book = client.fetch(Format(), include_ktc=True)
+            book = client.fetch(Format())
             chase = book.resolve("Ja'Marr Chase")
             assert chase is not None
             assert chase.value == 9500
             assert chase.ktc_value is None
 
 
-def test_include_ktc_false_skips_secondary_market():
-    """When include_ktc=False, secondary market is not contacted and values are single-market."""
+def test_include_secondary_false_skips_secondary_market():
+    """When include_secondary=False, secondary market is not contacted and values are single-market."""
     fc_entries = [
         {"player": {"sleeperId": "7564", "name": "Ja'Marr Chase", "position": "WR"}, "value": 9500},
     ]
@@ -167,7 +167,7 @@ def test_include_ktc_false_skips_secondary_market():
          patch("ff.values.ktc.KtcClient.fetch_snapshot") as mock_ktc_fetch, \
          patch("ff.values.dp.DynastyProcessClient.fetch_snapshot") as mock_dp_fetch:
         client = ValuesClient(secondary="ktc")
-        book = client.fetch(Format(), include_ktc=False)
+        book = client.fetch(Format(), include_secondary=False)
         mock_ktc_fetch.assert_not_called()
         mock_dp_fetch.assert_not_called()
         chase = book.resolve("Ja'Marr Chase")
@@ -241,7 +241,7 @@ def test_unmapped_draft_picks_in_value_book():
     fc_entry = {"player": {"id": 200, "name": "2029 4th", "position": "PICK"}, "value": 300}
     ktc_map = {"2027 1": 3200}
 
-    asset = _asset_from_entry(fc_entry, ktc_map=ktc_map)
+    asset = _asset_from_entry(fc_entry, secondary_map=ktc_map)
     assert asset.id == "2029 4"
     assert asset.value == 300
     assert asset.ktc_value is None

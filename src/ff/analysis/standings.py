@@ -267,31 +267,6 @@ def _place_synthetic_bracket(
             fallback_mean=fallback_mean,
         )
         return [a, b]
-    if n == 6:
-        s1, s2, s3, s4, s5, s6 = seeds
-        adv1, oth1 = _play_game(
-            s4, s5, means, sd, rng, seed_rank, advances=advances, fallback_mean=fallback_mean
-        )
-        adv2, oth2 = _play_game(
-            s3, s6, means, sd, rng, seed_rank, advances=advances, fallback_mean=fallback_mean
-        )
-        adv3, oth3 = _play_game(
-            s1, adv1, means, sd, rng, seed_rank, advances=advances, fallback_mean=fallback_mean
-        )
-        adv4, oth4 = _play_game(
-            s2, adv2, means, sd, rng, seed_rank, advances=advances, fallback_mean=fallback_mean
-        )
-        adv5, oth5 = _play_game(
-            oth1, oth2, means, sd, rng, seed_rank, advances=advances, fallback_mean=fallback_mean
-        )
-        adv6, oth6 = _play_game(
-            adv3, adv4, means, sd, rng, seed_rank, advances=advances, fallback_mean=fallback_mean
-        )
-        adv7, oth7 = _play_game(
-            oth3, oth4, means, sd, rng, seed_rank, advances=advances, fallback_mean=fallback_mean
-        )
-        return [adv6, oth6, adv7, oth7, adv5, oth5]
-
     bracket_size = 1 << (n - 1).bit_length()
     byes = bracket_size - n
     advancers = list(seeds[:byes])
@@ -550,32 +525,6 @@ def simulate_round_draft_orders(
     return ([], []) if res is None else (res[2], res[3])
 
 
-def simulate_draft_orders(
-    rosters: Sequence[Roster],
-    scores: Dict[int, List[float]],
-    remaining: Sequence[Sequence[Tuple[int, int]]],
-    *,
-    playoff_teams: int,
-    median_game: bool = False,
-    sims: int = 1000,
-    seed: int = 0,
-    draft_order: Optional[DraftOrderRules] = None,
-    losers_bracket: Optional[Sequence[Dict[str, Any]]] = None,
-) -> List[List[int]]:
-    """Return each simulated trial's Round 1 rookie draft order (slot 1..N of original roster_ids)."""
-    return simulate_round_draft_orders(
-        rosters,
-        scores,
-        remaining,
-        playoff_teams=playoff_teams,
-        median_game=median_game,
-        sims=sims,
-        seed=seed,
-        draft_order=draft_order,
-        losers_bracket=losers_bracket,
-    )[0]
-
-
 def power_rank_round_draft_orders(
     power_ranks: Dict[int, Optional[int]],
     *,
@@ -625,24 +574,6 @@ def power_rank_round_draft_orders(
         else:
             r1_orders.append(list(later_order))
     return r1_orders, later_orders
-
-
-def power_rank_draft_orders(
-    power_ranks: Dict[int, Optional[int]],
-    *,
-    playoff_teams: int = 0,
-    draft_order: Optional[DraftOrderRules] = None,
-    sims: int = 1000,
-    seed: int = 0,
-) -> List[List[int]]:
-    """Generate seeded Round 1 draft orders from power ranks (1 = best) with Gaussian jitter."""
-    return power_rank_round_draft_orders(
-        power_ranks,
-        playoff_teams=playoff_teams,
-        draft_order=draft_order,
-        sims=sims,
-        seed=seed,
-    )[0]
 
 
 def finish_ranks_by_round(

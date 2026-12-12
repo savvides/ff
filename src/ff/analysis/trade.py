@@ -22,12 +22,10 @@ def _resolve_side(
     tokens: List[str],
     book: ValueBook,
     include_secondary: bool = True,
-    include_ktc: bool = True,
     players_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Asset], List[str]]:
     assets: List[Asset] = []
     unresolved: List[str] = []
-    should_include = include_secondary and include_ktc
     for tok in tokens:
         tok = tok.strip()
         if not tok:
@@ -37,7 +35,7 @@ def _resolve_side(
             unresolved.append(tok)
         else:
             asset = asset.model_copy()
-            if not should_include and asset.secondary_value is not None:
+            if not include_secondary and asset.secondary_value is not None:
                 asset.secondary_value = None
             if players_meta and not asset.is_pick:
                 asset.fill_from_meta(players_meta.get(asset.id))
@@ -53,7 +51,6 @@ def evaluate_trade(
     give: Optional[List[str]] = None,
     get: Optional[List[str]] = None,
     include_secondary: bool = True,
-    include_ktc: bool = True,
     players_meta: Optional[Dict[str, Any]] = None,
 ) -> TradeEvaluation:
     """Evaluate trade given assets to give and assets to receive."""
@@ -71,7 +68,6 @@ def evaluate_trade(
         book=book,
         labels=("You get", "You give"),
         include_secondary=include_secondary,
-        include_ktc=include_ktc,
         players_meta=players_meta,
     )
     return evaluation
@@ -83,7 +79,6 @@ def analyze_trade(
     book: ValueBook,
     labels: Tuple[str, str] = ("Side A", "Side B"),
     include_secondary: bool = True,
-    include_ktc: bool = True,
     players_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[TradeEvaluation, List[str]]:
     """Returns (evaluation, unresolved_tokens).
@@ -96,10 +91,10 @@ def analyze_trade(
     lopsided.
     """
     a_assets, a_missing = _resolve_side(
-        side_a_tokens, book, include_secondary=include_secondary, include_ktc=include_ktc, players_meta=players_meta
+        side_a_tokens, book, include_secondary=include_secondary, players_meta=players_meta
     )
     b_assets, b_missing = _resolve_side(
-        side_b_tokens, book, include_secondary=include_secondary, include_ktc=include_ktc, players_meta=players_meta
+        side_b_tokens, book, include_secondary=include_secondary, players_meta=players_meta
     )
     evaluation = TradeEvaluation(
         side_a=TradeSide(assets=a_assets),

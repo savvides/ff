@@ -102,12 +102,6 @@ def test_evaluate_trade_include_secondary_false():
     assert eval_sec.ktc_delta is None
     assert eval_sec.arbitrage_label() is None
 
-    eval_ktc = evaluate_trade(give=["Player B"], get=["Player A"], book=book, include_ktc=False)
-    assert eval_ktc.delta == 500
-    assert eval_ktc.secondary_delta is None
-    assert eval_ktc.ktc_delta is None
-    assert eval_ktc.arbitrage_label() is None
-
 
 def test_trade_arbitrage_classifications_in_evaluation():
     book = ValueBook([
@@ -498,7 +492,7 @@ def _setup_trade_class_env(monkeypatch, *, complete_sleeper: bool = True):
         sleeper_inst = MinimalSleeper()
 
     class StubValues:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
+        def fetch(self, fmt, include_secondary=True, **kwargs):
             return trade_book
 
     retries_seen = []

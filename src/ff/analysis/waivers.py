@@ -118,11 +118,6 @@ def waiver_targets(
             )
         )
 
-    if free_agents_only:
-        targets = [t for t in targets if not t.is_rostered]
-    if position:
-        targets = [t for t in targets if t.asset.position == position.upper()]
-
     # Highest opportunity score first (dynasty value x depth chart), with raw value
     # and add_count breaking ties.
     targets.sort(

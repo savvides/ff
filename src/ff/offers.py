@@ -27,7 +27,6 @@ passed off as a target.
 from __future__ import annotations
 
 import argparse
-import inspect
 import itertools
 import sys
 from pathlib import Path
@@ -213,7 +212,7 @@ def _roster_assets(
     book: ValueBook,
     players: Sequence[Asset],
     picks: Sequence[FuturePick],
-    tier_of: Callable[..., str],
+    tier_of: Callable[[int, int], str],
     origin_of: Callable[[int], str],
     origins: Dict[str, str],
     *,
@@ -226,10 +225,9 @@ def _roster_assets(
     for non-KTC markets when tiered picks are absent).
     A second pick at the same tier is named "#2" (and so on); `origins` records
     whose pick each name is, so an offer says which one to ask for."""
-    takes_round = len(inspect.signature(tier_of).parameters) >= 2
     assets = list(players)
     for p in picks:
-        tier = tier_of(p.original_roster_id, p.round) if takes_round else tier_of(p.original_roster_id)
+        tier = tier_of(p.original_roster_id, p.round)
         pick = book.pick_at_tier(p.season, p.round, tier)
         if pick is None:
             continue
@@ -413,7 +411,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         prepared.append((query, roster, theirs, their_origins))
 
-    my_players = [a for a in my_assets if not a.is_pick]
+    # Lineup roles need FC prices only; a starter DP/KTC skips still starts.
+    my_players = [a for a in my_val.assets if a.value > 0]
     offer_player_ids: List[str] = [a.id for a in sale if not a.is_pick]
     needs_str = ", ".join(sorted(needs)) or "none below the league median"
     if args.fc_only:

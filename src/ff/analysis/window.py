@@ -326,7 +326,7 @@ def _asset_flags(
         gap = value_redraft_gap(a, 1000)
         rb_decay_flagged = False
 
-        if pos == "RB" and age is not None and age >= 26 and a.value >= 1500:
+        if _is_aging_expensive_rb(a):
             if is_offseason:
                 flags.append(
                     AssetDurationFlag(
@@ -383,7 +383,7 @@ def _asset_flags(
                 )
             )
 
-        if pos == "RB" and a.id not in (taxi_set | reserve_set) and a.depth_chart_order == 2 and a.value < 2000:
+        if _is_cheap_rb2(a) and a.id not in (taxi_set | reserve_set):
             flags.append(
                 AssetDurationFlag(
                     player_id=a.id,
@@ -503,13 +503,15 @@ def assess_toilet_bowl_incentive(
     sim_by_id = {p.roster_id: p for p in sim}
     if sim:
         non_playoff_ids = {p.roster_id for p in sim if p.playoff_odds < 0.50}
-    else:
+    elif any(r.wins + r.losses + r.ties for r in rosters):
         ordered = sorted(
             rosters,
             key=lambda r: (r.wins + 0.5 * r.ties, r.points_for, r.max_pf, -r.roster_id),
             reverse=True,
         )
         non_playoff_ids = {r.roster_id for r in ordered[len(ordered) // 2 :]}
+    else:
+        non_playoff_ids = set()  # pre-week-1: no record says who misses the playoffs
 
     other_non_playoff_firsts: List[str] = []
     if ledger:
