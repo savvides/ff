@@ -4,46 +4,26 @@ from __future__ import annotations
 
 import csv
 import io
-import math
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ff.contracts import Asset, Format, Prospect
-from ff.prospects.espn import clean_str, format_height_value, format_weight_value
+from ff.prospects.espn import (
+    SKILL_POSITIONS,
+    SkillPosition,
+    clean_str,
+    format_height_value,
+    format_weight_value,
+    parse_number,
+)
 from ff.values import ValueBook
 from ff.values.normalize import normalize_name
 
-SkillPosition = Literal["QB", "RB", "WR", "TE"]
-
-_POSITION_MAP: Dict[str, SkillPosition] = {
-    "QB": "QB",
-    "RB": "RB",
-    "WR": "WR",
-    "TE": "TE",
-}
-
 
 def _parse_year(val: Any) -> Optional[int]:
-    if val is None or isinstance(val, bool):
+    num = parse_number(val)
+    if num is None:
         return None
-    if isinstance(val, int):
-        yr = val
-    elif isinstance(val, float):
-        if not math.isfinite(val):
-            return None
-        yr = int(round(val))
-    elif isinstance(val, str):
-        s = val.strip()
-        if not s or s.upper() == "NA":
-            return None
-        try:
-            num = float(s)
-        except ValueError:
-            return None
-        if not math.isfinite(num):
-            return None
-        yr = int(round(num))
-    else:
-        return None
+    yr = int(round(num))
     return yr if 1900 <= yr <= 2100 else None
 
 
@@ -95,7 +75,7 @@ def _parse_dp_rows(
     val_col = "value_2qb" if is_superflex else "value_1qb"
     for row in csv.DictReader(io.StringIO(dp_csv_text)):
         pos_raw = (row.get("pos") or "").strip().upper()
-        position = _POSITION_MAP.get(pos_raw)
+        position = SKILL_POSITIONS.get(pos_raw)
         if position is None:
             continue
         name = clean_str(row.get("player")) or ""
@@ -109,15 +89,8 @@ def _parse_dp_rows(
         if yr != int(draft_year):
             continue
 
-        raw_val = (row.get(val_col) or "").strip()
-        dp_val: Optional[int] = None
-        if raw_val and raw_val.upper() != "NA":
-            try:
-                num = float(raw_val)
-                if math.isfinite(num):
-                    dp_val = max(0, int(round(num)))
-            except (ValueError, TypeError):
-                dp_val = None
+        num = parse_number(row.get(val_col) or "")
+        dp_val: Optional[int] = max(0, int(round(num))) if num is not None else None
 
         team = _clean_team(row.get("team"))
         prev = matching.get(key)
@@ -147,7 +120,7 @@ def _index_players_meta(
         pid_str = str(pid)
         by_id[pid_str] = meta
         pos = (meta.get("position") or "").strip().upper()
-        if pos not in _POSITION_MAP:
+        if pos not in SKILL_POSITIONS:
             continue
         key = normalize_name(_sleeper_name(meta))
         if not key:
@@ -280,7 +253,7 @@ def extract_market_rookies(
         for asset in book.assets:
             if asset.is_pick:
                 continue
-            position = _POSITION_MAP.get((asset.position or "").upper())
+            position = SKILL_POSITIONS.get((asset.position or "").upper())
             if position is None:
                 continue
             key = normalize_name(asset.name)

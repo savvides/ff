@@ -56,5 +56,5 @@ def bid_summary(bids: Sequence[int]) -> Optional[Dict[str, float]]:
     if not bids:
         return None
     xs = sorted(bids)
-    p75 = xs[min(len(xs) - 1, round(0.75 * (len(xs) - 1)))]
+    p75 = xs[int(0.75 * (len(xs) - 1) + 0.5)]  # half-up: round() is half-to-even, so 7 bids picked the 5th
     return {"n": len(xs), "median": statistics.median(xs), "p75": p75, "max": xs[-1]}

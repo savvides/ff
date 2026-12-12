@@ -1057,7 +1057,7 @@ def test_config_set_draft_order_preserves_defaults_and_validates(ff_home, monkey
 
 
 def test_finish_ranks_by_round_breaks_tied_r1_slots_deterministically():
-    from ff.cli import _finish_ranks, _finish_ranks_by_round
+    from ff.cli import _finish_ranks_by_round
     from ff.contracts import RosterValuation, StandingProjection
 
     tied_sim = [
@@ -1100,7 +1100,6 @@ def test_finish_ranks_by_round_breaks_tied_r1_slots_deterministically():
     # Tied draft_slot=4.0 and later_draft_slot=4.0 breaks deterministically via roster_id (6 > 5).
     assert r1_r[6] < r1_r[5]
     assert _finish_ranks_by_round(tied_sim, valuations) == (later_r, r1_r, basis)
-    assert _finish_ranks(tied_sim, valuations) == (later_r, basis)
 
     empty_later, empty_r1, empty_basis = _finish_ranks_by_round([], valuations)
     assert empty_later == {i: i for i in range(1, 7)}

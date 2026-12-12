@@ -242,6 +242,8 @@ class NewsClient:
         for source_name, url in RSS_FEEDS:
             try:
                 body = get_text(url, ttl=NEWS_TTL, timeout=NEWS_TIMEOUT)
+                if "<!ENTITY" in body:  # entity expansion can blow up memory on older expat
+                    raise ValueError("feed declares XML entities")
                 root = ET.fromstring(body)
                 label = "ESPN" if source_name == "espn_rss" else "ProFootballTalk"
                 for elem in root.findall(".//item"):

@@ -57,9 +57,6 @@ VALIDATOR_MAP: Dict[str, Callable[..., List[QACheck]]] = {
     "ask": validate_ask,
 }
 
-_LAST_REPORT: Optional[QAReport] = None
-
-
 def get_qa_mode() -> str:
     """Resolve the active QA mode from the FF_QA environment variable.
 
@@ -81,8 +78,6 @@ def get_qa_mode() -> str:
 
 def run_qa(command_name: str, **kwargs: Any) -> QAReport:
     """Execute domain invariants for the given command and generate a QAReport."""
-    global _LAST_REPORT
-
     start = time.perf_counter()
     validator = VALIDATOR_MAP.get(command_name)
 
@@ -96,7 +91,6 @@ def run_qa(command_name: str, **kwargs: Any) -> QAReport:
 
     duration_ms = (time.perf_counter() - start) * 1000.0
     report = QAReport.from_checks(command_name, checks, duration_ms=duration_ms)
-    _LAST_REPORT = report
 
     mode = get_qa_mode()
     if mode == "strict" and not report.passed:
@@ -104,10 +98,6 @@ def run_qa(command_name: str, **kwargs: Any) -> QAReport:
 
     return report
 
-
-def get_last_qa_report() -> Optional[QAReport]:
-    """Retrieve the most recent QA report from memory."""
-    return _LAST_REPORT
 
 
 def render_qa_footer(report: QAReport, console: Console, mode: Optional[str] = None) -> None:

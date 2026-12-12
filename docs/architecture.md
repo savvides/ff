@@ -61,9 +61,8 @@ Package-level `import` edges under `src/ff/` and `scripts/`, read from the AST: 
 - `services.weekly` is a data loader, yet it reuses two rules from `analysis.cleanup`: `designation` and `ir_eligible_statuses`
 - `news` fetches RSS/JSON feeds and calls `analysis.news.build_news_review`
 - `qa` re-runs `analysis.trade.apply_site_adjustments`, reuses lineup, window, and waiver rules (`SLOT_ELIGIBILITY`, `game_locked`, `unavailable`, `waiver_positions`), and reads the `services.llm.tools` allowlist
-- `ff/offers.py` imports `cli` helpers (`_pick_window`, `_season_sim`, `_finish_ranks`, `render_news_review`, and `cli.console`)
+- `ff/offers.py` imports `cli` helpers (`_pick_window`, `_season_sim`, `_finish_ranks_by_round`, `render_news_review`, and `cli.console`)
 
-`values/dealer.py` is a backward-compatibility shim that no command imports.
 
 <!-- edges:begin -->
 ```mermaid

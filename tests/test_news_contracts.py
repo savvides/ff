@@ -2,7 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from ff.contracts import FeedStatus, NewsFlag, NewsItem, NewsReview, PlayerNewsBrief
-from ff.core.http import _atomic_write
+from ff.core.config import atomic_write as _atomic_write
 
 
 def test_news_item_provider_default_and_from_payload():

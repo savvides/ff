@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from ff.qa.engine import (
-    get_last_qa_report,
     get_qa_mode,
     render_qa_footer,
     render_qa_full_report,
@@ -17,7 +16,6 @@ __all__ = [
     "QAInvariantError",
     "run_qa",
     "get_qa_mode",
-    "get_last_qa_report",
     "render_qa_footer",
     "render_qa_full_report",
 ]

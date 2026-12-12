@@ -14,9 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import subprocess
-import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -25,7 +23,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from ff.core.config import cache_dir
+from ff.core.config import atomic_write, cache_dir
 
 DEFAULT_TIMEOUT = 30  # seconds
 
@@ -70,14 +68,6 @@ def _fresh(path: Path, ttl: Optional[float]) -> bool:
     return (time.time() - path.stat().st_mtime) < ttl
 
 
-def _atomic_write(path: Path, text: str) -> None:
-    """Write via a temp file + os.replace so a crash mid-write never leaves a
-    truncated/corrupt cache entry behind."""
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
-
-
 def get_json(
     url: str,
     params: Optional[Dict[str, Any]] = None,
@@ -118,7 +108,7 @@ def get_json(
     data = resp.json()
 
     if use_cache:
-        _atomic_write(cache_path, json.dumps(data))
+        atomic_write(cache_path, json.dumps(data))
     return data
 
 
@@ -153,5 +143,5 @@ def get_text(url: str, *, ttl: Optional[float] = 3600.0, timeout: int = DEFAULT_
             raise requests.exceptions.RequestException(
                 f"Failed to fetch {url} via curl fallback after SSL error ({ssl_err}): {err}"
             ) from err
-    _atomic_write(cache_path, body)
+    atomic_write(cache_path, body)
     return body

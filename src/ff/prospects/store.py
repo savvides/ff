@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import difflib
 import json
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Literal, Optional, Sequence, Tuple
@@ -12,7 +11,7 @@ from typing import List, Literal, Optional, Sequence, Tuple
 from pydantic import ValidationError
 
 from ff.contracts import Prospect, ProspectSnapshot, ProspectTarget
-from ff.core.config import home
+from ff.core.config import atomic_write, home
 from ff.values.normalize import normalize_name
 
 Priority = Literal["must", "target", "watch", "fade"]
@@ -40,14 +39,6 @@ class ProspectStore:
     @property
     def _espn_cache_path(self) -> Path:
         return self.root / "espn_cache.json"
-
-    @staticmethod
-    def _atomic_write(path: Path, content: str) -> Path:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, path)
-        return path
 
     @staticmethod
     def _match_prospect(name: str, board: Sequence[Prospect]) -> Optional[Prospect]:
@@ -92,7 +83,7 @@ class ProspectStore:
 
     def save_targets(self, targets: Sequence[ProspectTarget]) -> Path:
         payload = json.dumps([t.model_dump() for t in targets], indent=2)
-        return self._atomic_write(self._targets_path, payload)
+        return atomic_write(self._targets_path, payload)
 
     def upsert_target(
         self,
@@ -193,7 +184,7 @@ class ProspectStore:
             {"label": label, "prospects": [p.model_dump() for p in prospects]},
             indent=2,
         )
-        return self._atomic_write(self._board_path, payload)
+        return atomic_write(self._board_path, payload)
 
     def clear_imported_board(self) -> bool:
         if not self._board_path.exists():
@@ -212,7 +203,7 @@ class ProspectStore:
             {"fetched_at": ts, "prospects": [p.model_dump() for p in prospects]},
             indent=2,
         )
-        return self._atomic_write(self._espn_cache_path, payload)
+        return atomic_write(self._espn_cache_path, payload)
 
     def load_espn_cache(self) -> Optional[Tuple[str, List[Prospect]]]:
         if not self._espn_cache_path.exists():
@@ -272,4 +263,4 @@ class ProspectStore:
                 out.append(line)
         if not replaced:
             out.append(snapshot.model_dump_json())
-        return self._atomic_write(self._snapshots_path, "\n".join(out) + "\n")
+        return atomic_write(self._snapshots_path, "\n".join(out) + "\n")

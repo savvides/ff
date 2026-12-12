@@ -98,7 +98,7 @@ class DynastyProcessClient:
                     continue
                 try:
                     val = max(0, int(round(float(raw_val))))
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):  # inf/nan rows: skip the row, keep the market
                     continue
 
                 name = (row.get("player") or "").strip()
