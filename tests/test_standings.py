@@ -1,10 +1,8 @@
 import pytest
 
 from ff.analysis.standings import (
-    power_rank_draft_orders,
     power_rank_round_draft_orders,
     scoring_model,
-    simulate_draft_orders,
     simulate_round_draft_orders,
     simulate_season,
 )
@@ -64,17 +62,17 @@ def test_slot_odds_and_simulate_draft_orders():
     proj = simulate_season(rosters, scores, remaining, playoff_teams=4, sims=200, seed=42)
     for sp in proj:
         assert abs(sum(sp.slot_odds.values()) - 1.0) < 1e-6
-    orders1 = simulate_draft_orders(rosters, scores, remaining, playoff_teams=4, sims=50, seed=7)
-    orders2 = simulate_draft_orders(rosters, scores, remaining, playoff_teams=4, sims=50, seed=7)
+    orders1 = simulate_round_draft_orders(rosters, scores, remaining, playoff_teams=4, sims=50, seed=7)[0]
+    orders2 = simulate_round_draft_orders(rosters, scores, remaining, playoff_teams=4, sims=50, seed=7)[0]
     assert orders1 == orders2
     assert len(orders1) == 50
     assert all(sorted(o) == [1, 2, 3, 4, 5, 6] for o in orders1)
-    assert simulate_draft_orders(rosters, {}, [], playoff_teams=4) == []
+    assert simulate_round_draft_orders(rosters, {}, [], playoff_teams=4)[0] == []
 
 
 def test_power_rank_draft_orders():
     ranks = {1: 1, 2: 2, 3: 3, 4: None}
-    orders = power_rank_draft_orders(ranks, sims=200, seed=11)
+    orders = power_rank_round_draft_orders(ranks, sims=200, seed=11)[0]
     assert len(orders) == 200
     avg_slot = {rid: sum(o.index(rid) + 1 for o in orders) / len(orders) for rid in ranks}
     assert avg_slot[3] < avg_slot[1]

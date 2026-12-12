@@ -1170,6 +1170,9 @@ def test_assess_toilet_bowl_incentive_signals_and_reacquired_first() -> None:
     # 2. Pre-Week-1 empty sim -> clean inactive ToiletBowlIncentive without crashing
     pre_inc = assess_toilet_bowl_incentive(3, rosters, [], ledger, lottery_rules, next_season="2027")
     assert pre_inc is not None and not pre_inc.active and pre_inc.owns_own_first
+    # Pre-week-1 records are all zero, so no held 1st (Alpha holds Delta's) is called non-playoff.
+    pre_po = assess_toilet_bowl_incentive(1, rosters, [], ledger, lottery_rules, next_season="2027")
+    assert pre_po is not None and pre_po.other_non_playoff_firsts == []
 
     # 3. WIN_TOILET_BOWL when playoff_odds < 0.50 and owns own 1st (even after re-acquiring via last trade row)
     inc = assess_toilet_bowl_incentive(3, rosters, sim, ledger, lottery_rules, next_season="2027")

@@ -308,17 +308,6 @@ def test_validate_draft_valid():
     assert all(c.passed for c in checks)
 
 
-def test_validate_news_valid():
-    item = NewsItem(
-        published=1725148800000,
-        source="RotoWire",
-        title="Active in practice",
-        description="Participated in team drills today.",
-    )
-    checks = validate_news(player_news=[item])
-    assert all(c.passed for c in checks)
-
-
 def test_validate_ask_valid():
     checks = validate_ask("evaluate_trade", {"delta": 500}, "Should I trade?")
     assert all(c.passed for c in checks)

@@ -2583,44 +2583,6 @@
       "notes": []
     },
     {
-      "id": "sleeper.player_news",
-      "direction": "outbound",
-      "provider": "Sleeper",
-      "method": "GET",
-      "url_template": "https://api.sleeper.com/players/nfl/{player_id}/news",
-      "source": "src/ff/sleeper/client.py",
-      "request": {
-        "path_parameters": {
-          "player_id": {
-            "type": "string"
-          }
-        },
-        "query_schema": {
-          "type": "object",
-          "properties": {}
-        },
-        "body_schema": null,
-        "auth": "none"
-      },
-      "response": {
-        "schema": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/SleeperNews"
-          }
-        },
-        "schema_scope": "partial consumed wire fields, not a complete provider schema",
-        "normalized_python": "List[Dict[str, Any]] -> NewsItem.from_payload; published epoch milliseconds"
-      },
-      "cache_ttl_seconds": 300,
-      "errors": [
-        "public_http"
-      ],
-      "notes": [
-        "Undocumented feed; missing metadata fields get defaults. Weekly reporting failure becomes a warning."
-      ]
-    },
-    {
       "id": "sleeper.projections",
       "direction": "outbound",
       "provider": "Sleeper",
@@ -3125,14 +3087,6 @@
       "python_parameters": "text: str, players_meta: Dict[str, Any]",
       "python_return": "str",
       "description": null
-    },
-    {
-      "name": "ff.analysis.compare.comparison_players",
-      "source": "src/ff/analysis/compare.py",
-      "line": 41,
-      "python_parameters": "query: str, players_meta: Dict[str, Any]",
-      "python_return": "List[str]",
-      "description": "Find exactly two names, preferring full-name spans over contained surnames."
     },
     {
       "name": "ff.analysis.compare.compare_players",

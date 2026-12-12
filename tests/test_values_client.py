@@ -167,25 +167,6 @@ def test_values_client_ktc_client_kwarg_keeps_ktc_backward_compat():
         assert asset.secondary_value == 2100
 
 
-def test_values_client_custom_mock_ktc_only_implementing_fetch_values():
-    fc_entry = [{"player": {"sleeperId": "123", "name": "Test Player", "position": "WR"}, "value": 1500}]
-
-    class LegacyKtcMock:
-        last_top = 8888
-
-        def fetch_values(self, fmt, fresh=False):
-            return {"123": 1900}
-
-    with patch("ff.values.client.get_json", return_value=fc_entry):
-        book = ValuesClient(ktc_client=LegacyKtcMock()).fetch(Format())  # type: ignore[arg-type]
-        assert book.secondary_source == "ktc"
-        assert book.secondary_label == "KTC"
-        assert book.secondary_top == 8888
-        asset = book.resolve("123")
-        assert asset is not None
-        assert asset.secondary_value == 1900
-
-
 def test_values_client_ktc_file_and_secondary_override(tmp_path):
     fc_entry = [{"player": {"sleeperId": "123", "name": "Test Player", "position": "WR"}, "value": 1500}]
     pool_file = tmp_path / "ktc_pool.json"

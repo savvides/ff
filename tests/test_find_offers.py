@@ -50,7 +50,7 @@ def test_ledger_picks_are_priced_at_their_projected_tier_and_labeled_by_origin()
     picks = [FuturePick(season="2028", round=4, original_roster_id=7),
              FuturePick(season="2028", round=4, original_roster_id=8)]  # both project Late
     origins = {}
-    assets = find_offers._roster_assets(book, [], picks, lambda rid: "late",
+    assets = find_offers._roster_assets(book, [], picks, lambda rid, rnd: "late",
                                         lambda rid: f"from roster {rid}", origins)
     assert [(a.name, a.value, a.secondary_value, a.secondary_approx) for a in assets] == [
         ("2028 4th (Late)", 800, 1300, False), ("2028 4th (Late) #2", 800, 1300, False)]

@@ -12,7 +12,6 @@ from ff.contracts import (
     DraftPickInfo,
     Lineup,
     MockDraftResult,
-    NewsItem,
     NewsReview,
     Prospect,
     Roster,
@@ -282,7 +281,7 @@ def validate_window(windows: List[TeamWindow], rosters: List[Roster]) -> List[QA
     return checks
 
 
-def validate_picks(ledger: List[TeamPicks], rosters: List[Roster], traded_picks: Optional[List[dict]] = None) -> List[QACheck]:
+def validate_picks(ledger: List[TeamPicks], rosters: List[Roster]) -> List[QACheck]:
     """Validate future draft capital ledger invariants."""
     checks: List[QACheck] = []
 
@@ -429,13 +428,6 @@ def validate_trade(
         name="Trade Pct Diff Non-Negative",
         passed=pct_diff_valid,
         message="" if pct_diff_valid else f"pct_diff ({evaluation.pct_diff}) cannot be negative",
-    ))
-
-    fairness_match = evaluation.is_fair() == (evaluation.pct_diff <= 5.0)
-    checks.append(QACheck(
-        name="Trade Fairness Threshold Check",
-        passed=fairness_match,
-        message="" if fairness_match else f"is_fair() inconsistent with pct_diff ({evaluation.pct_diff})",
     ))
 
     if evaluation.secondary_value_a is not None and evaluation.secondary_value_b is not None:
@@ -775,21 +767,11 @@ def validate_news_review(review: NewsReview) -> List[QACheck]:
 
 
 def validate_news(
-    player_news: Optional[List[NewsItem]] = None,
     injured_assets: Optional[List[Tuple[str, Asset]]] = None,
     trending: Optional[List[dict]] = None,
-    news_review: Optional[NewsReview] = None,
 ) -> List[QACheck]:
     """Validate news and injury tracking invariants."""
     checks: List[QACheck] = []
-
-    if player_news is not None:
-        items_valid = all(bool(n.title) and bool(n.source) and bool(n.published_date) for n in player_news)
-        checks.append(QACheck(
-            name="Player News Headlines Integrity",
-            passed=items_valid,
-            message="" if items_valid else "News item missing title, source, or published date",
-        ))
 
     if injured_assets is not None:
         inj_valid = all(bool(tname) and bool(a.name) and a.value >= 0 for tname, a in injured_assets)
@@ -806,9 +788,6 @@ def validate_news(
             passed=trend_valid,
             message="" if trend_valid else "Trending item missing player_id or negative count",
         ))
-
-    if news_review is not None:
-        checks.extend(validate_news_review(news_review))
 
     return checks
 
@@ -912,7 +891,7 @@ def validate_ask(
             message="" if batch_within_limit else f"Batch called {len(tool_names)} tools (max 3)",
         ))
 
-        unknown = [t for t in tool_names if t not in ALLOWED_TOOLS and t != "setup_league"]
+        unknown = [t for t in tool_names if t not in ALLOWED_TOOLS]
         batch_allowed = not unknown
         checks.append(QACheck(
             name="Ask Batch Tools in ALLOWED_TOOLS",
@@ -927,7 +906,7 @@ def validate_ask(
             message="" if result_valid else "Tool execution returned None",
         ))
     elif tool_name is not None:
-        tool_allowed = tool_name in ALLOWED_TOOLS or tool_name == "setup_league"
+        tool_allowed = tool_name in ALLOWED_TOOLS
         checks.append(QACheck(
             name=f"Ask Tool '{tool_name}' in ALLOWED_TOOLS",
             passed=tool_allowed,

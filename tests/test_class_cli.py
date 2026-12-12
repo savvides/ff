@@ -251,7 +251,7 @@ def class_env(monkeypatch, ff_home):
             ]
 
     class FakeValues:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
+        def fetch(self, fmt, include_secondary=True, **kwargs):
             return book
 
     bundle_state = {"espn": espn_raw, "warnings": []}
@@ -767,7 +767,7 @@ def test_class_import_malformed_json_pick_year_inference_and_single_sim(
     res_2028 = runner.invoke(app, ["class", "pick", "2028 1st mid", "--sims", "20"])
     assert res_2028.exit_code == 0, res_2028.output
     assert "2028 Round 1" in res_2028.output
-    assert sched_calls == 2  # one for the draft-order mock, one for windows' pick tiers
+    assert sched_calls == 3  # draft-order mock, pick-ledger tiers, windows' pick tiers
 
     res_conflict = runner.invoke(
         app, ["class", "pick", "2028 1st mid", "--year", "2027", "--sims", "20"]

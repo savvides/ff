@@ -110,7 +110,7 @@ def _parse_raw_players(
 
         try:
             val = max(0, int(round(float(raw_val)))) if raw_val is not None else 0
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             continue
         top = max(top, val)
 

@@ -303,7 +303,7 @@ def test_cli_trade_shows_site_adjustments_rule_and_provenance(fake_clients, leag
 def test_cli_trade_ktc_mode_without_ktc_shows_the_fantasycalc_numbers_it_judges(fake_clients, league,
                                                                               book, monkeypatch):
     class FantasyCalcOnly:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
+        def fetch(self, fmt, include_secondary=True, **kwargs):
             return book
 
     monkeypatch.setattr("ff.cli.ValuesClient", lambda *a, **k: FantasyCalcOnly())
@@ -823,8 +823,8 @@ def test_cli_trade_dp_default_and_fc_only_and_tep_note(fake_clients, league, boo
     )
 
     class DpValuesClient:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
-            return dp_book if (include_secondary and include_ktc) else book
+        def fetch(self, fmt, include_secondary=True, **kwargs):
+            return dp_book if include_secondary else book
 
     monkeypatch.setattr("ff.cli.ValuesClient", lambda *a, **k: DpValuesClient())
     _write_config(league)
@@ -941,7 +941,7 @@ def test_cli_movers_arbitrage_dp_label(fake_clients, league, book, monkeypatch):
     )
 
     class DpValuesClient:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
+        def fetch(self, fmt, include_secondary=True, **kwargs):
             return dp_book
 
     monkeypatch.setattr("ff.cli.ValuesClient", lambda *a, **k: DpValuesClient())
@@ -971,7 +971,7 @@ def test_cli_values_dp_and_ktc_file(fake_clients, league, fc_entries, tmp_path, 
     )
 
     class DpValuesClient:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
+        def fetch(self, fmt, include_secondary=True, **kwargs):
             return dp_book
 
     monkeypatch.setattr("ff.cli.ValuesClient", lambda *a, **k: DpValuesClient())
@@ -1033,6 +1033,8 @@ def test_config_set_draft_order_preserves_defaults_and_validates(ff_home, monkey
 
     save_config(Config(league_id="1", season=2026))
     monkeypatch.setattr("ff.cli.console", Console(width=200))
+    league = {"total_rosters": 12, "settings": {"playoff_teams": 6}}
+    monkeypatch.setattr("ff.cli.SleeperClient.league", lambda self, lid, **k: league)
 
     res = runner.invoke(app, ["config", "set-draft-order", "toilet-bowl-lottery"])
     assert res.exit_code == 0, res.output
@@ -1040,6 +1042,7 @@ def test_config_set_draft_order_preserves_defaults_and_validates(ff_home, monkey
     assert cfg.draft_order.round1_mode == "toilet_bowl_lottery"
     assert cfg.draft_order.lottery_weights == [20, 17, 14, 11, 8, 5]
 
+    league["settings"]["playoff_teams"] = 8
     res2 = runner.invoke(
         app,
         ["config", "set-draft-order", "toilet-bowl-lottery", "--weights", "10,8,6,4", "--advances", "loser"],
@@ -1309,7 +1312,7 @@ def test_standings_window_plan_picks_and_trade_toilet_bowl_cli(ff_home, monkeypa
             return completed_bracket
 
     class _Values:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
+        def fetch(self, fmt, include_secondary=True, **kwargs):
             return book
 
     class _Projections:

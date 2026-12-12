@@ -2,7 +2,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from ff.analysis.compare import compare_players, comparison_players, resolve_player
+from ff.analysis.compare import compare_players, resolve_player
 from ff.contracts import Roster
 from ff.contracts.models import WeeklyContext, WeeklyPlayer
 
@@ -23,19 +23,6 @@ def test_names_require_unique_alias_and_support_full_name_initials_ids():
 
 def test_id_lookup_survives_missing_name_metadata():
     assert resolve_player("9001", {"9001": {}}) == "9001"
-
-
-def test_question_name_spans_do_not_double_count_surnames():
-    assert comparison_players("Should I start Nico Collins or Cooper Kupp?", META) == ["a", "b"]
-    with pytest.raises(ValueError, match="ambiguous"):
-        comparison_players("Start Collins or Kupp?", META)
-    with pytest.raises(ValueError, match="exactly two"):
-        comparison_players("Start Nico Collins?", META)
-
-
-def test_roster_number_is_not_mistaken_for_player_id():
-    meta = {**META, "2": {"full_name": "Different Player"}}
-    assert comparison_players("Start Nico Collins or Cooper Kupp for roster 2?", meta) == ["a", "b"]
 
 
 def compare(slots=None, locked=False):

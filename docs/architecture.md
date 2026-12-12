@@ -305,7 +305,7 @@ flowchart TD
   lw["services.weekly<br/>load_weekly"]
   sched["Sleeper schedule<br/>api.sleeper.com"]
   espnn["ESPN scoreboard<br/>kickoff times, game status"]
-  status["fresh SleeperClient.player<br/>for each rostered player;<br/>player_news if questionable/doubtful"]
+  status["fresh SleeperClient.player<br/>for each rostered player"]
   match["league matchups<br/>roster and matchup starters must agree"]
   ctx["WeeklyContext<br/>game timing, availability, IR eligibility"]
   fail(["refuse with a one-line error"])

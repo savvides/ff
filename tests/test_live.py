@@ -205,7 +205,6 @@ def test_weekly_live_schedule_and_fresh_player_contracts():
     pid = next(iter(meta))
     player = sc.player(pid)
     assert player["player_id"] == pid and "injury_status" in player
-    assert isinstance(sc.player_news(pid), list)
 
 
 def test_weekly_live_roster_matchup_slot_alignment():

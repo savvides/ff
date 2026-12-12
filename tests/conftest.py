@@ -226,18 +226,6 @@ def fake_clients(monkeypatch, book, multi_market_book, league, rosters_raw, user
         def transactions(self, lid, week):
             return []
 
-        def player_news(self, pid):
-            return [{
-                "published": 1724800000000,
-                "source": "RotoWire",
-                "metadata": {
-                    "title": "Practicing in full",
-                    "description": "Participated in all drills.",
-                    "analysis": "Expected to start Sunday.",
-                    "url": "https://rotowire.com/example",
-                }
-            }]
-
         def drafts(self, lid):
             return [{"draft_id": "DR1", "status": "drafting", "type": "linear",
                      "season": "2026", "settings": {"teams": 3, "rounds": 2}}]
@@ -257,8 +245,8 @@ def fake_clients(monkeypatch, book, multi_market_book, league, rosters_raw, user
             return []
 
     class FakeValues:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True, **kwargs):
-            return multi_market_book if (include_secondary and include_ktc) else book
+        def fetch(self, fmt, include_secondary=True, **kwargs):
+            return multi_market_book if include_secondary else book
 
     class FakeProjections:
         def week(self, season, week, positions=None, *, fresh=False):

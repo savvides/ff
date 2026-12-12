@@ -128,7 +128,7 @@ def test_normalize_helpers():
     assert normalize_pick("2027 round 2 late") == "2027 2 late"
 
 
-def test_asset_from_entry_with_dealer_map():
+def test_asset_from_entry_with_secondary_map():
     from ff.values.client import _asset_from_entry
     player_entry = {
         "player": {"sleeperId": "9221", "name": "Jahmyr Gibbs", "position": "RB"},
@@ -138,25 +138,20 @@ def test_asset_from_entry_with_dealer_map():
         "player": {"id": 101, "name": "2027 1st (Early)", "position": "PICK"},
         "value": 4200,
     }
-    dealer_map = {
+    sec_map = {
         "9221": 9906,
         "2027 1 early": 5000,
     }
 
-    # Test via dealer_map parameter
-    a_player = _asset_from_entry(player_entry, dealer_map=dealer_map)
+    a_player = _asset_from_entry(player_entry, secondary_map=sec_map)
     assert a_player.secondary_value == 9906
     assert a_player.dealer_value == 9906
     assert a_player.ktc_value == 9906
 
-    a_pick = _asset_from_entry(pick_entry, dealer_map=dealer_map)
+    a_pick = _asset_from_entry(pick_entry, secondary_map=sec_map)
     assert a_pick.secondary_value == 5000
     assert a_pick.dealer_value == 5000
     assert a_pick.ktc_value == 5000
-
-    # Test via secondary_map parameter
-    a_player_sec = _asset_from_entry(player_entry, secondary_map=dealer_map)
-    assert a_player_sec.secondary_value == 9906
 
     # Test with no map
     a_player_none = _asset_from_entry(player_entry)
@@ -168,18 +163,19 @@ def test_values_client_fetch_dynasty_dealer():
     from ff.contracts import Format
     from ff.values.client import ValuesClient
     from ff.values import KtcClient
+    from ff.values.snapshot import SecondarySnapshot
 
     mock_dealer = MagicMock(spec=KtcClient)
-    mock_dealer.fetch_values.return_value = {"9221": 9906}
+    mock_dealer.fetch_snapshot.return_value = SecondarySnapshot(source="ktc", label="KTC", values={"9221": 9906})
 
     fc_data = [
         {"player": {"sleeperId": "9221", "name": "Jahmyr Gibbs", "position": "RB"}, "value": 8000}
     ]
 
     with patch("ff.values.client.get_json", return_value=fc_data):
-        client = ValuesClient(dealer_client=mock_dealer)
+        client = ValuesClient(ktc_client=mock_dealer)
         book = client.fetch(Format(), include_secondary=True)
-        assert mock_dealer.fetch_values.called
+        assert mock_dealer.fetch_snapshot.called
         asset = book.resolve("Jahmyr Gibbs")
         assert asset is not None
         assert asset.value == 8000
@@ -189,16 +185,9 @@ def test_values_client_fetch_dynasty_dealer():
         # include_secondary=False
         mock_dealer.reset_mock()
         book_no_sec = client.fetch(Format(), include_secondary=False)
-        assert not mock_dealer.fetch_values.called
+        assert not mock_dealer.fetch_snapshot.called
         asset_no_sec = book_no_sec.resolve("Jahmyr Gibbs")
         assert asset_no_sec.secondary_value is None
-
-        # include_ktc=False backward-compat parameter
-        mock_dealer.reset_mock()
-        book_no_ktc = client.fetch(Format(), include_ktc=False)
-        assert not mock_dealer.fetch_values.called
-        asset_no_ktc = book_no_ktc.resolve("Jahmyr Gibbs")
-        assert asset_no_ktc.secondary_value is None
 
 
 def test_values_client_type_hints_resolvable():
