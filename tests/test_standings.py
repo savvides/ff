@@ -362,3 +362,24 @@ def test_league_draft_orders_falls_back_to_power_rank_before_week_one():
     r1_sim, _, _, simulated = league_draft_orders(
         rosters, vals, (SCORES, [], 2, False), playoff_teams=6, draft_order=DraftOrderRules(), sims=5)
     assert simulated and r1_sim[0] == [4, 2, 3, 1]  # same as the finished-season draft slots
+
+
+def test_title_odds_play_a_bracket_with_byes():
+    sim = simulate_season(_league(), SCORES, [], playoff_teams=3, sims=2000)
+    by = {p.roster_id: p for p in sim}
+    assert sum(p.title_odds for p in sim) == pytest.approx(1.0)
+    assert by[4].title_odds == 0.0  # missed the playoffs
+    # Seed 1 (team 1) has a bye and the best PPG, so it is the clear favorite.
+    assert by[1].title_odds > by[2].title_odds > 0
+    assert by[1].title_odds > by[3].title_odds
+
+
+def test_bracket_champion_six_team_layout():
+    import random
+
+    from ff.analysis.standings import _bracket_champion
+    # Seed 6 is far stronger than everyone; it must win from the 3v6 game every time.
+    means = {1: 100.0, 2: 100.0, 3: 100.0, 4: 100.0, 5: 100.0, 6: 1000.0}
+    rng = random.Random(0)
+    assert {_bracket_champion([1, 2, 3, 4, 5, 6], means, 1.0, rng, 100.0) for _ in range(50)} == {6}
+    assert _bracket_champion([], means, 1.0, rng, 100.0) is None

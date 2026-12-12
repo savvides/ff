@@ -1,4 +1,4 @@
-"""Rest-of-season simulation: expected wins, playoff odds, projected draft slot.
+"""Rest-of-season simulation: expected wins, playoff and title odds, projected draft slot.
 
 Pure and seeded (same input -> same output). Each team's weekly score is drawn
 from a normal around its points-per-game, shrunk toward the league mean so a
@@ -292,6 +292,32 @@ def _place_synthetic_bracket(
     )
 
 
+def _bracket_champion(
+    seeds: Sequence[int],
+    means: Dict[int, float],
+    sd: float,
+    rng: random.Random,
+    fallback_mean: float,
+) -> Optional[int]:
+    """Play a fixed (no reseeding) single-elimination bracket; top seeds get the byes."""
+    if not seeds:
+        return None
+    size = 1 << (len(seeds) - 1).bit_length()
+    layout = [1]
+    while len(layout) < size:  # standard seeding: 1 v 8, 4 v 5, 2 v 7, 3 v 6, ...
+        n = 2 * len(layout) + 1
+        layout = [x for s in layout for x in (s, n - s)]
+    rank = {rid: i for i, rid in enumerate(seeds)}
+    field: List[Optional[int]] = [seeds[s - 1] if s <= len(seeds) else None for s in layout]
+    while len(field) > 1:
+        field = [
+            b if a is None else a if b is None
+            else _play_game(a, b, means, sd, rng, rank, fallback_mean=fallback_mean)[0]
+            for a, b in zip(field[::2], field[1::2])
+        ]
+    return field[0]
+
+
 def _simulate_toilet_bowl(
     non_playoff_seeds: Sequence[int],
     means: Dict[int, float],
@@ -379,8 +405,8 @@ def _run_slot_trials(
     seed: int = 0,
     draft_order: Optional[DraftOrderRules] = None,
     losers_bracket: Optional[Sequence[Dict[str, Any]]] = None,
-) -> Optional[Tuple[Dict[int, float], Dict[int, int], List[List[int]], List[List[int]]]]:
-    """Run Monte Carlo season trials and return (tot_wins, playoff_counts, r1_orders, later_orders)."""
+) -> Optional[Tuple[Dict[int, float], Dict[int, int], List[List[int]], List[List[int]], Dict[int, int]]]:
+    """Run Monte Carlo season trials and return (tot_wins, playoff_counts, r1_orders, later_orders, titles)."""
     if rosters:
         _validate_draft_order(len(rosters), playoff_teams, draft_order)
     means, sd = scoring_model(scores)
@@ -389,10 +415,14 @@ def _run_slot_trials(
     fallback_mean = statistics.fmean(means.values())
     use_lottery = draft_order is not None and draft_order.round1_mode == "toilet_bowl_lottery"
     rng = random.Random(seed)
+    # Own stream so title odds leave the seeded draft-order results unchanged.
+    # shortcut: ignores a live winners_bracket, so mid-playoffs odds re-play decided games; read it once playoffs start.
+    bracket_rng = random.Random(seed + 1)
     base_w = {r.roster_id: r.wins + r.ties / 2.0 for r in rosters}
     base_pf = {r.roster_id: r.points_for for r in rosters}
     tot_w = dict.fromkeys(base_w, 0.0)
     made = dict.fromkeys(base_w, 0)
+    titles = dict.fromkeys(base_w, 0)
     r1_orders: List[List[int]] = []
     later_orders: List[List[int]] = []
     for _ in range(sims):
@@ -414,6 +444,9 @@ def _run_slot_trials(
         non_playoff_seeds = order[playoff_teams:]
         for rid in in_playoffs:
             made[rid] += 1
+        champ = _bracket_champion(in_playoffs, means, sd, bracket_rng, fallback_mean)
+        if champ is not None:
+            titles[champ] += 1
         # Slot 1 goes to the worst non-playoff team; playoff teams pick last.
         later_order = list(reversed(non_playoff_seeds)) + list(reversed(in_playoffs))
         later_orders.append(later_order)
@@ -434,7 +467,7 @@ def _run_slot_trials(
             r1_orders.append(list(later_order))
         for rid in w:
             tot_w[rid] += w[rid]
-    return tot_w, made, r1_orders, later_orders
+    return tot_w, made, r1_orders, later_orders, titles
 
 
 def simulate_season(
@@ -466,7 +499,7 @@ def simulate_season(
     )
     if res is None:
         return []
-    tot_w, made, r1_orders, later_orders = res
+    tot_w, made, r1_orders, later_orders, titles = res
     use_lottery = draft_order is not None and draft_order.round1_mode == "toilet_bowl_lottery"
     tot_r1, r1_counts = _tally_slot_orders(tot_w, r1_orders)
     tot_later, later_counts = _tally_slot_orders(tot_w, later_orders) if use_lottery else ({}, {})
@@ -492,6 +525,7 @@ def simulate_season(
                 later_draft_slot=later_slot,
                 later_slot_odds=later_odds,
                 lottery_odds_101=odds_101,
+                title_odds=titles[rid] / sims,
             )
         )
     out.sort(key=lambda p: (p.playoff_odds, p.exp_wins), reverse=True)

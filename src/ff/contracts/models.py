@@ -298,6 +298,7 @@ class StandingProjection(BaseModel):
     later_draft_slot: Optional[float] = None
     later_slot_odds: Dict[int, float] = Field(default_factory=dict)
     lottery_odds_101: Optional[float] = None
+    title_odds: Optional[float] = None  # 0..1, wins the playoff bracket
 
 
 class FabClaim(BaseModel):

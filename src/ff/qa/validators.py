@@ -1057,6 +1057,17 @@ def validate_standings(
         message="" if playoff_ok else "playoff_odds outside [0.0, 1.0]",
     ))
 
+    # Title odds: each <= playoff odds, and one champion per simulated season.
+    titles = [p.title_odds for p in projections if p.title_odds is not None]
+    title_ok = all(
+        p.title_odds is None or 0.0 <= p.title_odds <= p.playoff_odds + 1e-9 for p in projections
+    ) and (sum(titles) == 0 or abs(sum(titles) - 1.0) < 1e-6)
+    checks.append(QACheck(
+        name="Standings Title Odds Consistent",
+        passed=title_ok,
+        message="" if title_ok else "title_odds exceed playoff_odds or do not sum to 1",
+    ))
+
     checks.extend(_check_slot_odds_maps([p.slot_odds for p in projections], "Slot"))
     checks.extend(_check_slot_odds_maps([p.later_slot_odds for p in projections], "Later Slot"))
 

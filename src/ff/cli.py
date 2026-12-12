@@ -1055,9 +1055,9 @@ def standings() -> None:
     )
     t = Table(title=f"{cfg.name} - standings and outlook")
     cols = (
-        ("#", "team", "record", "pts for", "exp wins", "playoffs", "r1 slot", "1.01 %", "r2-4 slot")
+        ("#", "team", "record", "pts for", "exp wins", "playoffs", "title", "r1 slot", "1.01 %", "r2-4 slot")
         if is_lottery
-        else ("#", "team", "record", "pts for", "exp wins", "playoffs", "draft slot")
+        else ("#", "team", "record", "pts for", "exp wins", "playoffs", "title", "draft slot")
     )
     for c in cols:
         t.add_column(c, justify="left" if c in ("team", "record") else "right")
@@ -1071,6 +1071,7 @@ def standings() -> None:
             f"{r.points_for:.0f}",
             f"{p.exp_wins:.1f}",
             f"{p.playoff_odds:.0%}",
+            f"{p.title_odds:.1%}" if p.title_odds is not None else "-",
         ]
         if is_lottery:
             odds_101_cell = f"{p.lottery_odds_101:.1%}" if p.lottery_odds_101 is not None else "-"
@@ -1101,13 +1102,15 @@ def standings() -> None:
             f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
             f"Round 1 uses toilet-bowl lottery ({adv_txt}; weights {weights_txt}) for non-playoff teams; "
             f"Rounds 2-4 use strictly reverse regular-season standings (playoff teams last). "
-            f"{bracket_note} Pick tiers in `ff picks` track Round 1 vs Rounds 2-4.[/]"
+            f"{bracket_note} Title plays a fixed bracket from the seeds (top seeds get byes). "
+            f"Pick tiers in `ff picks` track Round 1 vs Rounds 2-4.[/]"
         )
     else:
         console.print(f"[dim]4,000 simulated finishes of the regular season (playoffs start week "
                       f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
                       "each team scores around its points per game, regressed toward the league "
-                      "average. Draft slot assumes reverse order of standings, playoff teams last; "
+                      "average. Title plays a fixed bracket from the seeds (top seeds get byes). "
+                      "Draft slot assumes reverse order of standings, playoff teams last; "
                       "it sets early/mid/late pick prices in `ff picks`.[/]")
     qa_rep = run_qa("standings", projections=sim, rosters=rosters)
     render_qa_footer(qa_rep, console)
