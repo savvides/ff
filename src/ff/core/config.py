@@ -60,6 +60,23 @@ def load_config(path: Optional[Path] = None) -> Config:
     return Config.model_validate_json(p.read_text(encoding="utf-8"))
 
 
+def keep_saved_settings(cfg: Config, path: Optional[Path] = None) -> Config:
+    """Carry user preferences (and the same league's draft-order rules) over from
+    the saved config, so re-running setup does not reset them."""
+    p = path or _config_path()
+    if not p.exists():
+        return cfg
+    try:
+        old = load_config(p)
+    except (ValueError, OSError):  # corrupt config is what setup is rebuilding
+        return cfg
+    keep = {k: getattr(old, k) for k in
+            ("llm_backend", "ollama_model", "window_mode", "decisions_mode", "decisions_model")}
+    if old.league_id == cfg.league_id:
+        keep["draft_order"] = old.draft_order
+    return cfg.model_copy(update=keep)
+
+
 def save_config(cfg: Config, path: Optional[Path] = None) -> Path:
     p = path or _config_path()
     p.parent.mkdir(parents=True, exist_ok=True)

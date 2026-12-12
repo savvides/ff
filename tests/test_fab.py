@@ -34,3 +34,12 @@ def test_malformed_rows_are_not_prices():
 def test_bid_summary():
     assert bid_summary([]) is None
     assert bid_summary([1, 2, 3, 10, 50]) == {"n": 5, "median": 3, "p75": 10, "max": 50}
+
+
+def test_winners_own_failed_bid_is_not_a_rival():
+    claims = winning_bids([
+        _row("p1", 1, 40),
+        _row("p1", 1, 35, "failed", note=OUTBID),  # winner's own backup claim
+        _row("p1", 2, 20, "failed", note=OUTBID),
+    ])
+    assert [(c.runner_up, c.bidders) for c in claims] == [(20, 2)]

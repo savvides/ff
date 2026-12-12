@@ -53,7 +53,7 @@ def detect_status(power_rank: Optional[int], num_teams: int) -> str:
     balanced. Unknown rank -> balanced."""
     if not power_rank or not num_teams:
         return "balanced"
-    third = num_teams / 3.0
+    third = num_teams // 3  # same cut as picks.pick_tier
     if power_rank <= third:
         return "contend"
     if power_rank > num_teams - third:

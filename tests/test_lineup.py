@@ -133,3 +133,23 @@ def test_optimal_lineup_does_not_start_taxi_or_ir():
     assert started == {"qb1"}
     leftover = {b.player_id for b in lu.bench}
     assert leftover == {"taxi_qb", "ir_qb"}
+
+
+def test_bye_and_non_playing_tags_never_start():
+    from datetime import datetime, timedelta, timezone
+
+    from ff.contracts.models import WeeklyContext, WeeklyPlayer
+
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    later = now + timedelta(days=1)
+    roster = Roster(roster_id=1, player_ids=["qb1", "bye", "na", "dnr", "cov"], starters=["qb1"])
+    proj = {"qb1": {"pass_yd": 100}, **{p: {"pass_yd": 400, "pass_td": 4} for p in ("bye", "na", "dnr", "cov")}}
+    weekly = WeeklyContext(as_of=now, players={
+        "qb1": WeeklyPlayer(game_status="scheduled", kickoff=later),
+        "bye": WeeklyPlayer(game_status="bye"),
+        **{p: WeeklyPlayer(game_status="scheduled", kickoff=later, injury_status=p.upper())
+           for p in ("na", "dnr", "cov")},
+    })
+    meta = _meta(qb1="QB", bye="QB", na="QB", dnr="QB", cov="QB")
+    lu = optimal_lineup(roster, proj, SCORING, ["QB", "BN"], meta, weekly=weekly)
+    assert {s.player_id for s in lu.slots} == {"qb1"}

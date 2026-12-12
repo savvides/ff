@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, cast
 
 import requests
 
@@ -264,7 +264,7 @@ def _parse_player_verdict(
     raw_event = str(evt.get("choice") or "routine")
     if raw_event not in _VALID_EVENTS:
         raise ValueError(f"Unexpected primary_event '{raw_event}' for {tag}")
-    primary_event: PrimaryEvent = raw_event  # type: ignore[assignment]
+    primary_event = cast(PrimaryEvent, raw_event)
 
     item_idx = 0
     if item_count >= 2:

@@ -280,12 +280,11 @@ class EspnDraftClient:
             except (requests.RequestException, ValueError, TypeError):
                 pass
 
-        try:
-            pos_dict = _resolve_ref_dict(
-                athlete.get("position"), ref_cache=ref_cache, ttl=ttl, retries=retries
-            )
-        except (requests.RequestException, ValueError, TypeError):
-            return None
+        # No except: a failed shared position ref would silently drop every player at
+        # that position; propagating lets fetch_raw warn and use the cached board.
+        pos_dict = _resolve_ref_dict(
+            athlete.get("position"), ref_cache=ref_cache, ttl=ttl, retries=retries
+        )
 
         pos_raw = str((pos_dict or {}).get("abbreviation") or "").strip().upper()
         position = _SKILL_POS_MAP.get(pos_raw)

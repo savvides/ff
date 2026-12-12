@@ -388,7 +388,7 @@ def test_cli_movers_arbitrage(fake_clients, league, multi_market_book, monkeypat
             a.secondary_value = 8300
 
     class SwappedKtc:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True):
+        def fetch(self, fmt, **kwargs):
             return ValueBook(assets)
 
     monkeypatch.setattr("ff.cli.ValuesClient", lambda *a, **k: SwappedKtc())
@@ -414,7 +414,7 @@ def test_ktc_outage_is_reported_not_silent(fake_clients, league, book, monkeypat
     """With no KTC values at all, the default dual-market views say so instead of
     quietly falling back to FantasyCalc (or claiming there is no arbitrage)."""
     class FantasyCalcOnly:
-        def fetch(self, fmt, include_secondary=True, include_ktc=True):
+        def fetch(self, fmt, **kwargs):
             return book
 
     monkeypatch.setattr("ff.cli.ValuesClient", lambda *a, **k: FantasyCalcOnly())

@@ -250,16 +250,26 @@ class ProspectStore:
         return snapshots
 
     def record_snapshot(self, snapshot: ProspectSnapshot) -> Path:
-        snapshots = self.load_snapshots()
         key = (snapshot.date, snapshot.source, snapshot.format_key)
+        try:
+            text = self._snapshots_path.read_text(encoding="utf-8") if self._snapshots_path.exists() else ""
+        except OSError as exc:
+            raise ValueError(f"Corrupt snapshots store {self._snapshots_path}: {exc}") from exc
+        out: List[str] = []
         replaced = False
-        for idx, existing in enumerate(snapshots):
-            if (existing.date, existing.source, existing.format_key) == key:
-                snapshots[idx] = snapshot
+        for line in (ln.strip() for ln in text.splitlines()):
+            if not line:
+                continue
+            try:
+                existing = ProspectSnapshot.model_validate_json(line)
+            except (json.JSONDecodeError, ValidationError, ValueError):
+                out.append(line)  # keep lines an older schema wrote; rewriting must not delete history
+                continue
+            if not replaced and (existing.date, existing.source, existing.format_key) == key:
+                out.append(snapshot.model_dump_json())
                 replaced = True
-                break
+            else:
+                out.append(line)
         if not replaced:
-            snapshots.append(snapshot)
-        lines = "\n".join(s.model_dump_json() for s in snapshots)
-        content = f"{lines}\n" if lines else ""
-        return self._atomic_write(self._snapshots_path, content)
+            out.append(snapshot.model_dump_json())
+        return self._atomic_write(self._snapshots_path, "\n".join(out) + "\n")

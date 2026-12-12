@@ -71,7 +71,7 @@ def test_ask_command_tool_execution_loop(
             return traded_picks
 
     class FakeValues:
-        def fetch(self, fmt, include_ktc=True):
+        def fetch(self, fmt, **kwargs):
             return book
 
     class FakeProj:

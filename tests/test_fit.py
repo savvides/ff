@@ -152,3 +152,13 @@ def test_detect_status_thirds():
     assert detect_status(12, 12) == "rebuild"
     assert detect_status(6, 12) == "balanced"
     assert detect_status(None, 12) == "balanced"
+
+
+def test_detect_status_thirds_match_pick_tiers():
+    from ff.analysis.fit import detect_status
+    from ff.analysis.picks import pick_tier
+
+    for n in (4, 8, 10, 12, 14):
+        for rank in range(1, n + 1):
+            status, tier = detect_status(rank, n), pick_tier(rank, n)
+            assert {"contend": "late", "rebuild": "early", "balanced": "mid"}[status] == tier, (n, rank)
