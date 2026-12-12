@@ -35,6 +35,7 @@ from typing import AbstractSet, Callable, Dict, List, Optional, Sequence, Set, T
 
 from ff import cli
 from ff.analysis import apply_site_adjustments, offer_verdict, pick_ledger, pick_tier, value_all_rosters
+from ff.analysis.picks import find_team
 from ff.analysis.fit import positional_standing, startable_value, starting_assets
 from ff.cli import (
     _finish_ranks_by_round,
@@ -273,15 +274,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     sec = "ktc" if (market_clean in ("ktc", "dealer") or args.ktc_file is not None) else "dp"
 
-    cfg = load_config()
+    try:
+        cfg = load_config()
+    except FileNotFoundError as err:
+        print(err)
+        return 1
     sc = SleeperClient()
     league = sc.league(cfg.league_id) or {}
     fmt = detect_format(league) if league else cfg.format
     try:
-        try:
-            client = ValuesClient(secondary=sec, ktc_file=args.ktc_file)
-        except TypeError:
-            client = ValuesClient()
+        client = ValuesClient(secondary=sec, ktc_file=args.ktc_file)
         book = client.fetch(fmt, include_secondary=not args.fc_only, fresh=True)
     except ValueError as err:
         print(f"error: {err}")
@@ -325,7 +327,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ranks_for_round = r1_ranks if (rnd == 1 and r1_ranks is not None) else ranks
         return pick_tier(ranks_for_round.get(original_roster_id), len(rosters))
 
-    mine = next(r for r in rosters if r.owner_id == cfg.user_id)
+    mine = next((r for r in rosters if r.owner_id == cfg.user_id), None)
+    if mine is None:
+        print("could not find your team in this league. Re-run `ff setup <sleeper-username>`.")
+        return 1
     my_val = val_of[mine.roster_id]
     needs = {s.position for s in positional_standing(my_val, valuations, roster_positions) if s.is_hole}
     dropped = {str(t.get("player_id")) for t in sc.trending(kind="drop", limit=50)}
@@ -386,7 +391,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     queries = list(args.to or [r.team_name for r in rosters if r is not mine])
     prepared: List[Tuple[str, Optional[Roster], List[Asset], Dict[str, str]]] = []
     for query in queries:
-        roster = next((r for r in rosters if r is not mine and query.lower() in r.team_name.lower()), None)
+        roster = find_team([r for r in rosters if r is not mine], query)
         if roster is None:
             prepared.append((query, None, [], {}))
             continue

@@ -239,6 +239,25 @@ def parse_pick_query(
     return parsed_year, slot_pair, parsed_round, parsed_tier, team_frag, explicit_roster
 
 
+def find_team(rosters: Sequence[Any], query: str) -> Optional[Any]:
+    """Team for a `--team` query: roster id, then exact team name or owner id, then
+    team-name substring (case-insensitive). Shared by the CLI and `ff ask`."""
+    q = str(query).strip().lower()
+
+    def name(r: Any) -> str:
+        return str(getattr(r, "team_name", "") or "").lower()
+
+    for hit in (
+        lambda r: q == str(getattr(r, "roster_id", "")).lower(),
+        lambda r: q in (name(r), str(getattr(r, "owner_id", "") or "").lower()),
+        lambda r: q in name(r),
+    ):
+        found = next((r for r in rosters if hit(r)), None)
+        if found is not None:
+            return found
+    return None
+
+
 def match_roster_by_query(team_frag: str, rosters: Sequence[Roster]) -> Optional[Roster]:
     if not team_frag:
         return None
@@ -440,3 +459,45 @@ def resolve_pick_query(
 
     ordered = _order_picks(candidates, rosters_by_id, outlook_order)
     return list(dict.fromkeys((pk.round, pk.original_roster_id) for pk in ordered))
+
+
+_ORDINAL_ROUNDS = {1: "1st", 2: "2nd", 3: "3rd"}
+
+
+def ordinal_round(rnd: int) -> str:
+    return _ORDINAL_ROUNDS.get(rnd, f"{rnd}th")
+
+
+def pick_label(season: Any, rnd: int, tier: Optional[str] = None) -> str:
+    """`2027 1st`, or `2027 1st (Early)` with a tier: the form ValueBook resolves."""
+    base = f"{season} {ordinal_round(rnd)}"
+    return f"{base} ({tier.capitalize()})" if tier else base
+
+
+def team_pick_matches(
+    tp: Optional[TeamPicks],
+    year: Any,
+    rnd: int,
+    tier: Optional[str],
+    ranks: Dict[int, Optional[int]],
+    round1_ranks: Optional[Dict[int, Optional[int]]],
+    num_teams: int,
+) -> Tuple[List[FuturePick], Dict[int, Optional[int]]]:
+    """A team's owned picks for `year`/`rnd` (and `tier`), best first, plus the rank
+    map that tiers them. Shared by `ff trade` and `ff ask` team-prefixed picks."""
+    eff = round1_ranks if (rnd == 1 and round1_ranks is not None) else ranks
+    matches = [pk for pk in (tp.picks if tp is not None else []) if str(pk.season) == str(year) and pk.round == rnd]
+    if tier is not None:
+        matches = [pk for pk in matches
+                   if (pk.tier or pick_tier(eff.get(pk.original_roster_id), num_teams)) == tier]
+    matches.sort(key=lambda pk: (-pk.value, -(eff.get(pk.original_roster_id) or 0), pk.original_roster_id))
+    return matches, eff
+
+
+def chosen_pick_label(
+    pk: FuturePick, eff_ranks: Dict[int, Optional[int]], num_teams: int, secondary_map: Any,
+) -> Tuple[str, Optional[str]]:
+    """(label, tier) for a resolved pick; tiers it only when the secondary market prices tiers."""
+    has_tiers = isinstance(secondary_map, dict) and f"{pk.season} {pk.round} early" in secondary_map
+    tier = pk.tier or (pick_tier(eff_ranks.get(pk.original_roster_id), num_teams) if has_tiers else None)
+    return pick_label(pk.season, pk.round, tier), tier

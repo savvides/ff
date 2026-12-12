@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Optional
 
 from ff.contracts import Format
-from ff.core.config import Config, save_config
+from ff.core.config import Config, keep_saved_settings, save_config
 from ff.sleeper import client as sleeper_client
 
 
@@ -54,5 +54,6 @@ def onboard_user(
         name=league.get("name", ""),
         format=fmt,
     )
+    cfg = keep_saved_settings(cfg, path=config_path)
     save_config(cfg, path=config_path)
     return cfg

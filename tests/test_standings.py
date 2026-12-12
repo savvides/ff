@@ -321,3 +321,46 @@ def test_toilet_bowl_live_bracket_respects_loser_advances():
         assert abs((by[rid].lottery_odds_101 or 0.0) - exp) < 0.015
 
 
+
+
+def test_ties_count_half_a_win():
+    rosters = _league()
+    rosters[1] = rosters[1].model_copy(update={"wins": 1, "ties": 1, "losses": 1})
+    by = {p.roster_id: p for p in simulate_season(rosters, SCORES, [], playoff_teams=2)}
+    assert by[2].exp_wins == 1.5
+
+
+def test_division_winners_beyond_playoff_spots_seed_by_record():
+    from ff.analysis.standings import _seed_order
+
+    rosters = [Roster(roster_id=i, team_name=f"T{i}", division=d) for i, d in ((1, 1), (2, 2), (3, 3), (4, 1))]
+    key = {1: (10, 0.0), 4: (9, 0.0), 2: (8, 0.0), 3: (2, 0.0)}
+    # Only two division winners get top seeds; weak winner 3 falls back to its record.
+    assert _seed_order(rosters, key, playoff_teams=2) == [1, 2, 4, 3]
+
+
+def test_six_team_toilet_bowl_placement_order():
+    import random
+
+    from ff.analysis.standings import _simulate_toilet_bowl
+
+    seeds = [1, 2, 3, 4, 5, 6]  # best to worst; the stronger team always wins here
+    means = {rid: 200.0 - 20 * rid for rid in seeds}
+    placed = _simulate_toilet_bowl(seeds, means, 0.001, random.Random(0), advances="winner")
+    assert placed == [1, 2, 3, 4, 5, 6]
+
+
+def test_league_draft_orders_falls_back_to_power_rank_before_week_one():
+    from ff.analysis.standings import league_draft_orders
+    from ff.contracts import RosterValuation
+
+    rosters = _league()
+    vals = [RosterValuation(roster_id=r.roster_id, team_name=r.team_name, power_rank=r.roster_id)
+            for r in rosters]
+    r1, later, playoff_teams, simulated = league_draft_orders(
+        rosters, vals, None, playoff_teams=2, draft_order=DraftOrderRules(), sims=5)
+    assert not simulated and later is None and playoff_teams == 2
+    assert len(r1) == 5 and sorted(r1[0]) == [1, 2, 3, 4]
+    r1_sim, _, _, simulated = league_draft_orders(
+        rosters, vals, (SCORES, [], 2, False), playoff_teams=6, draft_order=DraftOrderRules(), sims=5)
+    assert simulated and r1_sim[0] == [4, 2, 3, 1]  # same as the finished-season draft slots

@@ -599,7 +599,7 @@ def test_all_remaining_cli_decision_commands_invoke_news_review(
     )
     monkeypatch.setattr(offers_mod, "load_config", lambda: cfg)
     monkeypatch.setattr(offers_mod, "SleeperClient", lambda: _StubSleeper())
-    monkeypatch.setattr(offers_mod, "ValuesClient", lambda: type("_VC", (), {"fetch": lambda self, *a, **k: ktc_book})())
+    monkeypatch.setattr(offers_mod, "ValuesClient", lambda **_: type("_VC", (), {"fetch": lambda self, *a, **k: ktc_book})())
     monkeypatch.setattr(offers_mod, "check_calculators", lambda *a, **k: [])
     calls.clear()
     rc = offers_mod.main(["--sell", "Ja'Marr Chase"])

@@ -132,3 +132,9 @@ def test_draft_endpoints_hit_correct_urls():
     assert sc.draft("D1") == {"draft_id": "D1"}
     assert sc.draft_picks("D1") == [{"pick_no": 1}]
     assert sc.draft_traded_picks("D1") == [{"round": 1}]
+
+
+def test_last_made_pick_counts_as_used():
+    # Pick 13 is the 13th pick made: `used` must be inclusive of the made count.
+    picks = my_picks(3, SLOT_TO_ROSTER, TRADED, PICKS_MADE[:13], teams=12, rounds=4, snake=False)
+    assert {p.pick_no for p in picks if p.used} == {6, 7, 13}

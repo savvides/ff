@@ -29,7 +29,7 @@ from ff.analysis.prospects import (
     prospect_format_key,
     simulate_rookie_mock,
 )
-from ff.analysis.standings import power_rank_round_draft_orders, simulate_round_draft_orders
+from ff.analysis.standings import league_draft_orders
 from ff.contracts import (
     Format,
     MockDraftResult,
@@ -271,41 +271,19 @@ def _league_draft_orders(
     sims: int,
 ) -> Tuple[List[List[int]], Optional[List[List[int]]], int, str]:
     cli = _cli()
-    scores, remaining, playoff_teams, median = cli._season_schedule_data(cfg, sc, league, rosters)
-    bracket, _ = cli._live_losers_bracket(cfg, sc, remaining)
-    is_lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery"
-    draft_orders, later_orders = simulate_round_draft_orders(
-        rosters,
-        scores,
-        remaining,
-        playoff_teams=playoff_teams,
-        median_game=median,
-        sims=sims,
-        seed=0,
-        draft_order=cfg.draft_order,
-        losers_bracket=bracket,
+    schedule = cli._season_schedule_data(cfg, sc, league, rosters)
+    bracket, _ = cli._live_losers_bracket(cfg, sc, schedule[1])
+    draft_orders, later_out, playoff_teams, simulated = league_draft_orders(
+        rosters, valuations, schedule, playoff_teams=schedule[2],
+        draft_order=cfg.draft_order, sims=sims, losers_bracket=bracket,
     )
-    order_basis = (
-        "simulated standings (R1 toilet-bowl lottery, R2-4 reverse standings)"
-        if is_lottery
-        else "simulated standings"
-    )
-    if not draft_orders:
-        power_ranks = {v.roster_id: v.power_rank for v in valuations}
-        draft_orders, later_orders = power_rank_round_draft_orders(
-            power_ranks,
-            playoff_teams=playoff_teams,
-            draft_order=cfg.draft_order,
-            sims=sims,
-            seed=0,
-        )
-        order_basis = (
-            "power rank (pre-week-1; R1 toilet-bowl lottery, R2-4 reverse standings)"
-            if is_lottery
-            else "power rank (pre-week-1)"
-        )
-    later_out: Optional[List[List[int]]] = later_orders if is_lottery else None
-    return draft_orders, later_out, playoff_teams, order_basis
+    lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery"
+    split = "R1 toilet-bowl lottery, R2-4 reverse standings"
+    if simulated:
+        basis = f"simulated standings ({split})" if lottery else "simulated standings"
+    else:
+        basis = f"power rank (pre-week-1; {split})" if lottery else "power rank (pre-week-1)"
+    return draft_orders, later_out, playoff_teams, basis
 
 
 def _ranks_from_draft_orders(

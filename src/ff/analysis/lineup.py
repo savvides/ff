@@ -246,7 +246,8 @@ def optimal_lineup(roster: Roster, projections: Dict[str, Dict[str, Any]],
                   as_of=weekly.as_of if weekly else None)
 
 
-UNAVAILABLE = {"out", "ir", "injured reserve", "suspended", "sus", "pup", "physically unable to perform", "inactive"}
+UNAVAILABLE = {"out", "ir", "injured reserve", "suspended", "sus", "pup", "physically unable to perform", "inactive",
+               "na", "dnr", "cov"}  # same non-playing tags cleanup.py treats as IR-eligible
 
 
 def unavailable(fact: WeeklyPlayer) -> bool:

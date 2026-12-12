@@ -496,7 +496,7 @@ def test_cli_e2e_multi_market_trade_and_arbitrage(monkeypatch, multi_market_book
             return players_meta
 
     class FakeValues:
-        def fetch(self, fmt, include_ktc=True):
+        def fetch(self, fmt, **kwargs):
             return multi_market_book
 
     monkeypatch.setattr("ff.cli.SleeperClient", lambda *a, **k: FakeSleeper())

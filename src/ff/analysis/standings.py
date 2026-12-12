@@ -643,3 +643,79 @@ def power_rank_draft_orders(
         sims=sims,
         seed=seed,
     )[0]
+
+
+def finish_ranks_by_round(
+    sim: Sequence[StandingProjection],
+    valuations: Sequence[Any],
+) -> Tuple[Dict[int, Optional[int]], Optional[Dict[int, Optional[int]]], str]:
+    """(later_ranks, round1_ranks, basis) for tiering next year's picks (1 = best finish)."""
+    if not sim:
+        return {v.roster_id: v.power_rank for v in valuations}, None, "power rank"
+    if any(p.later_draft_slot is not None for p in sim):
+        later_order = sorted(
+            sim,
+            key=lambda p: (
+                p.later_draft_slot if p.later_draft_slot is not None else p.draft_slot,
+                p.draft_slot,
+                p.roster_id,
+            ),
+            reverse=True,
+        )
+        r1_order = sorted(
+            sim,
+            key=lambda p: (
+                p.draft_slot,
+                p.later_draft_slot if p.later_draft_slot is not None else p.draft_slot,
+                p.roster_id,
+            ),
+            reverse=True,
+        )
+        later_ranks: Dict[int, Optional[int]] = {
+            p.roster_id: i for i, p in enumerate(later_order, 1)
+        }
+        round1_ranks: Dict[int, Optional[int]] = {
+            p.roster_id: i for i, p in enumerate(r1_order, 1)
+        }
+        return (
+            later_ranks,
+            round1_ranks,
+            "projected finish (R1 toilet-bowl lottery, R2-4 reverse standings)",
+        )
+    order = sorted(sim, key=lambda p: (p.draft_slot, p.roster_id), reverse=True)
+    return {p.roster_id: i for i, p in enumerate(order, 1)}, None, "projected finish"
+
+
+def league_draft_orders(
+    rosters: Sequence[Roster],
+    valuations: Sequence[Any],
+    schedule: Optional[Tuple[Dict[int, List[float]], Sequence[Sequence[Tuple[int, int]]], int, bool]],
+    *,
+    playoff_teams: int,
+    draft_order: DraftOrderRules,
+    sims: int,
+    losers_bracket: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Tuple[List[List[int]], Optional[List[List[int]]], int, bool]:
+    """(round1_orders, later_orders, playoff_teams, simulated) for the next rookie draft.
+
+    Simulates the rest of the season from `schedule` (scores, remaining, playoff_teams,
+    median_game); with no schedule or no games yet, falls back to power-rank orders.
+    `later_orders` is None unless the league uses the toilet-bowl lottery."""
+    is_lottery = draft_order.round1_mode == "toilet_bowl_lottery"
+    r1: List[List[int]] = []
+    later: List[List[int]] = []
+    if schedule is not None:
+        scores, remaining, po_teams, median = schedule
+        playoff_teams = int(po_teams or playoff_teams)
+        r1, later = simulate_round_draft_orders(
+            rosters, scores, remaining, playoff_teams=playoff_teams, median_game=median,
+            sims=sims, seed=0, draft_order=draft_order,
+            losers_bracket=losers_bracket if is_lottery else None,
+        )
+    simulated = bool(r1)
+    if not r1:
+        r1, later = power_rank_round_draft_orders(
+            {v.roster_id: v.power_rank for v in valuations},
+            playoff_teams=playoff_teams, draft_order=draft_order, sims=sims, seed=0,
+        )
+    return r1, (later or None) if is_lottery else None, playoff_teams, simulated

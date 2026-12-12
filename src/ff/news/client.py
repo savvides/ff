@@ -134,10 +134,14 @@ def _matches_player(
     return True
 
 
+_FANTASY_POSITIONS = {"QB", "RB", "WR", "TE", "K"}
+
+
 def _ambiguous_name_set(players_meta: Dict[str, Any]) -> set[str]:
     counts: Dict[str, int] = {}
     for pid, meta in players_meta.items():
-        if not isinstance(meta, dict):
+        # Only fantasy positions: a retired guard named Josh Allen must not make the QB ambiguous.
+        if not isinstance(meta, dict) or meta.get("position") not in _FANTASY_POSITIONS:
             continue
         norm = _norm_text(_player_full_name(meta, str(pid)))
         if norm:

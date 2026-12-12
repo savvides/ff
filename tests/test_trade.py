@@ -674,8 +674,8 @@ def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
     # 3. Single-slot projected range (slot_low == slot_high) renders 1.01, not 1.01-1.01
     monkeypatch.setattr(
         cli_mod,
-        "simulate_draft_orders",
-        lambda *a, **k: [[4, 5, 1, 2, 6, 3] for _ in range(10)],
+        "league_draft_orders",
+        lambda *a, **k: ([[4, 5, 1, 2, 6, 3] for _ in range(10)], None, 6, True),
     )
     res_single = runner.invoke(
         app,
