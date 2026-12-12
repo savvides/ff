@@ -13,15 +13,11 @@ from ff.values.ktc import KtcClient
 from ff.values.normalize import normalize_name, normalize_pick
 from ff.values.snapshot import SecondarySnapshot
 
-# Backward-compatibility alias
-DynastyDealerClient = KtcClient
-
 __all__ = [
     "ValuesClient",
     "ValueBook",
     "DynastyProcessClient",
     "KtcClient",
-    "DynastyDealerClient",
     "SecondarySnapshot",
     "normalize_name",
     "normalize_pick",

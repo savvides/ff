@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 import requests
+import responses
 
 from ff.contracts import DraftOrderRules, Format, ProspectSnapshot, Roster
 
@@ -87,3 +88,73 @@ def test_team_lookup_is_shared_and_strict():
     assert find_team(rosters, "bob").roster_id == 2    # name substring
     with pytest.raises(ValueError):
         _require_roster(rosters, "nobody", {})
+
+
+def test_prospect_number_parsing_rejects_inf_nan_and_placeholders():
+    from ff.prospects.espn import _parse_positive_int, parse_number
+    from ff.prospects.importer import _parse_int
+
+    for bad in ("inf", "-inf", "nan", float("inf"), "--", "NA", "", None, True):
+        assert parse_number(bad) is None
+        assert _parse_positive_int(bad) is None  # "inf" used to raise OverflowError
+        assert _parse_int(bad) is None
+    assert _parse_positive_int(" 12.4 ") == 12
+    assert _parse_int(0, allow_zero=True) == 0
+
+
+@responses.activate
+def test_one_infinite_dp_row_keeps_the_rest_of_the_market():
+
+
+    from ff.values.dp import DP_PLAYERIDS_URL, DP_VALUES_URL, DynastyProcessClient
+
+    csv_text = (
+        '"player","pos","value_1qb","value_2qb","fp_id"\n'
+        '"Good Player","WR",100,200,""\n'
+        '"Bad Row","WR",inf,inf,""\n'
+    )
+    responses.add(responses.GET, DP_VALUES_URL, body=csv_text, status=200)
+    responses.add(responses.GET, DP_PLAYERIDS_URL, body="fantasypros_id,sleeper_id\n", status=200)
+    vals = DynastyProcessClient().fetch_values(Format(superflex=True), use_cache=False)
+    assert vals == {"good player": 200}
+
+
+@responses.activate
+def test_one_bad_decisions_answer_keeps_the_rest_of_the_batch(monkeypatch):
+
+
+    from ff.contracts import NewsItem
+    from ff.services.decisions import DECISIONS_URL, DecisionsClient
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    good = {"type": "choice", "choice": "routine", "confidence": 0.9}
+    score = {"type": "score", "score": 0.2, "confidence": 0.9}
+    answers = {
+        "p0_relevant": {"type": "noul", "noul": 0.9, "confidence": 0.9},  # p0 has no event answer
+        "p1_relevant": {"type": "noul", "noul": 0.9, "confidence": 0.9},
+        "p1_event": good, "p1_risk": score, "p1_dynasty": score,
+    }
+    responses.add(responses.POST, DECISIONS_URL, json={"answers": answers}, status=200)
+    item = [NewsItem(provider="rss", source="PFT", title="Practice note", published=1)]
+    players = {"a": ({"full_name": "A A", "position": "WR"}, item),
+               "b": ({"full_name": "B B", "position": "RB"}, item)}
+    verdicts, err = DecisionsClient().classify_news(players)
+    assert err is None
+    assert set(verdicts) == {"b"}
+
+
+def test_rss_feed_with_entity_declaration_is_rejected(monkeypatch):
+    from ff.news import client as news_client
+
+    bomb = '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaa">]><rss><channel><item><title>&a;</title></item></channel></rss>'
+    monkeypatch.setattr(news_client, "get_text", lambda *a, **k: bomb)
+    items, status = news_client.NewsClient().fetch_rss()
+    assert items == []
+    assert "entities" in str(status)
+
+
+def test_fab_p75_rounds_half_up():
+    from ff.analysis.fab import bid_summary
+
+    s = bid_summary([1, 2, 3, 4, 5, 6, 7])  # index 4.5 -> 5th position, not round()'s 4
+    assert s is not None and s["p75"] == 6

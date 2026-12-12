@@ -285,8 +285,4 @@ def secondary_position_deltas(evaluation: TradeEvaluation) -> Dict[str, int]:
     return deltas
 
 
-# Backward compatibility aliases
-ktc_position_deltas = secondary_position_deltas
-dealer_position_deltas = secondary_position_deltas
-
 

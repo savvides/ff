@@ -7,6 +7,7 @@ machine-shared, so two checkouts never collide.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -77,13 +78,18 @@ def keep_saved_settings(cfg: Config, path: Optional[Path] = None) -> Config:
     return cfg.model_copy(update=keep)
 
 
+def atomic_write(path: Path, text: str) -> Path:
+    """Write via a temp file + os.replace so a crash mid-write never leaves a
+    truncated file; the pid+thread temp name keeps concurrent writers apart."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
 def save_config(cfg: Config, path: Optional[Path] = None) -> Path:
-    p = path or _config_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-    tmp.write_text(cfg.model_dump_json(indent=2), encoding="utf-8")
-    os.replace(tmp, p)
-    return p
+    return atomic_write(path or _config_path(), cfg.model_dump_json(indent=2))
 
 
 def config_exists(path: Optional[Path] = None) -> bool:

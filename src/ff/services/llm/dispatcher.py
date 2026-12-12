@@ -748,17 +748,7 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
     res: Any = None
     value_book: Any = None
 
-    if tool_name == "setup_league":
-        username = kwargs.get("username", "")
-        onboard_fn = ctx.get("onboard_user")
-        if onboard_fn:
-            cfg = onboard_fn(username=username)
-        else:
-            from ff.services.llm.onboarding import onboard_user
-            cfg = onboard_user(username=username)
-        return cfg.model_dump() if hasattr(cfg, "model_dump") else cfg
-
-    elif tool_name == "evaluate_trade":
+    if tool_name == "evaluate_trade":
         value_book = ctx.get("value_book")
         players_meta = ctx.get("players_meta")
         give = kwargs.get("give", [])

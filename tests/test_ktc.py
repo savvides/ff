@@ -192,9 +192,8 @@ def test_ktc_client_custom_config():
 
 
 def test_ktc_export_in_values_package():
-    from ff.values import KtcClient as ExportedKtcClient, DynastyDealerClient as ExportedDealerClient
+    from ff.values import KtcClient as ExportedKtcClient
     assert ExportedKtcClient is KtcClient
-    assert ExportedDealerClient is KtcClient
 
 
 def test_ktc_client_loads_explicit_file_path_with_tep_and_top(tmp_path):

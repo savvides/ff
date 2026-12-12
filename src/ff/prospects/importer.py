@@ -4,22 +4,13 @@ from __future__ import annotations
 
 import csv
 import json
-import math
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ff.contracts import Prospect
+from ff.prospects.espn import SKILL_POSITIONS, parse_number
 from ff.values.normalize import normalize_name
-
-SkillPosition = Literal["QB", "RB", "WR", "TE"]
-
-_POSITION_MAP: Dict[str, SkillPosition] = {
-    "QB": "QB",
-    "RB": "RB",
-    "WR": "WR",
-    "TE": "TE",
-}
 
 _NAME_KEYS = ("name", "player", "playername", "player_name", "full_name")
 _POS_KEYS = ("pos", "position")
@@ -50,27 +41,10 @@ def _clean_str(val: Any) -> Optional[str]:
 
 
 def _parse_int(val: Any, *, allow_zero: bool = False) -> Optional[int]:
-    if val is None or isinstance(val, bool):
+    num = parse_number(val)
+    if num is None:
         return None
-    if isinstance(val, int):
-        parsed = val
-    elif isinstance(val, float):
-        if not math.isfinite(val):
-            return None
-        parsed = int(round(val))
-    elif isinstance(val, str):
-        s = val.strip()
-        if not s or s.upper() == "NA":
-            return None
-        try:
-            num = float(s)
-        except ValueError:
-            return None
-        if not math.isfinite(num):
-            return None
-        parsed = int(round(num))
-    else:
-        return None
+    parsed = int(round(num))
     if parsed < 0 or (parsed == 0 and not allow_zero):
         return None
     return parsed
@@ -132,7 +106,7 @@ def parse_board_file(
         name = _clean_str(_first_value(row, _NAME_KEYS)) or ""
         key = normalize_name(name)
         pos_raw = (_clean_str(_first_value(row, _POS_KEYS)) or "").upper()
-        position = _POSITION_MAP.get(pos_raw)
+        position = SKILL_POSITIONS.get(pos_raw)
         if not key or position is None:
             skipped += 1
             continue

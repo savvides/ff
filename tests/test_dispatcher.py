@@ -28,15 +28,6 @@ def test_dispatch_evaluate_trade() -> None:
         res = dispatch_tool("evaluate_trade", {"give": ["Gibbs"], "get": ["Bijan"]}, ctx={})
         assert res == {"give_total": 5000, "get_total": 5500}
 
-def test_dispatch_setup_league() -> None:
-    from ff.services.llm.dispatcher import dispatch_tool
-    mock_cfg = MagicMock()
-    mock_cfg.model_dump.return_value = {"league_id": "123", "user_name": "philippos"}
-    mock_onboard = MagicMock(return_value=mock_cfg)
-    res = dispatch_tool("setup_league", {"username": "philippos"}, ctx={"onboard_user": mock_onboard})
-    assert res == {"league_id": "123", "user_name": "philippos"}
-    mock_onboard.assert_called_once_with(username="philippos")
-
 def _named_roster(name: str = "Team A"):
     r = MagicMock()
     r.team_name = name

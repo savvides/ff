@@ -19,11 +19,11 @@ from ff.analysis import (
     analyze_trade,
     evaluate_trade,
     find_arbitrage_movers,
-    ktc_position_deltas,
     offer_verdict,
     pick_ledger,
     pick_tier,
     position_deltas,
+    secondary_position_deltas,
     price_pick,
 )
 from ff.analysis.calculators import ktc_adjustment
@@ -73,7 +73,7 @@ def test_e2e_multi_market_trade_evaluation_mixed_assets(multi_market_book):
     assert fc_deltas["RB"] == 9000 - 8000  # +1000
     assert fc_deltas["PICK"] == 4200 - (4000 + 1400)  # -1200
 
-    ktc_deltas = ktc_position_deltas(evaluation)
+    ktc_deltas = secondary_position_deltas(evaluation)
     assert ktc_deltas["RB"] == 8900 - 8400  # +500
     assert ktc_deltas["PICK"] == 4500 - (4100 + 1450)  # -1050
 

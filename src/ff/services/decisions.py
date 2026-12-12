@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, cast
@@ -13,7 +12,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple,
 import requests
 
 from ff.contracts import NewsItem, SemanticNewsVerdict
-from ff.core.config import cache_dir, config_exists, load_config
+from ff.core.config import atomic_write, cache_dir, config_exists, load_config
 
 DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 DEFAULT_DECISIONS_MODEL = "gemini-decision-1"
@@ -161,9 +160,7 @@ def _read_cached(path: Path, ttl: float) -> Optional[SemanticNewsVerdict]:
 
 
 def _write_cached(path: Path, verdict: SemanticNewsVerdict) -> None:
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(verdict.model_dump_json(), encoding="utf-8")
-    os.replace(tmp, path)
+    atomic_write(path, verdict.model_dump_json())
 
 
 def _format_player_block(tag: str, name: str, pos: str, team: str, items: Sequence[NewsItem]) -> str:
@@ -349,7 +346,10 @@ class DecisionsClient:
 
         out: Dict[str, SemanticNewsVerdict] = {}
         for tag, (pid, items, cpath) in tag_map.items():
-            verdict = _parse_player_verdict(tag, answers, len(items), self.model)
+            try:
+                verdict = _parse_player_verdict(tag, answers, len(items), self.model)
+            except (ValueError, KeyError, TypeError):
+                continue  # one bad answer: this player falls back to the regex rules
             out[pid] = verdict
             if self.cache_ttl > 0:
                 try:

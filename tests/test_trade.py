@@ -2,7 +2,6 @@ from ff.analysis import (
     analyze_trade,
     apply_site_adjustments,
     evaluate_trade,
-    ktc_position_deltas,
     offer_verdict,
     position_deltas,
     secondary_position_deltas,
@@ -141,7 +140,7 @@ def test_secondary_position_deltas():
     assert deltas["RB"] == -1200
 
     # Test backward-compatible alias
-    ktc_deltas = ktc_position_deltas(eval)
+    ktc_deltas = secondary_position_deltas(eval)
     assert ktc_deltas["WR"] == 2500
     assert ktc_deltas["RB"] == -1200
 

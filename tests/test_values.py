@@ -167,9 +167,9 @@ def test_values_client_fetch_dynasty_dealer():
     from unittest.mock import MagicMock, patch
     from ff.contracts import Format
     from ff.values.client import ValuesClient
-    from ff.values.dealer import DynastyDealerClient
+    from ff.values import KtcClient
 
-    mock_dealer = MagicMock(spec=DynastyDealerClient)
+    mock_dealer = MagicMock(spec=KtcClient)
     mock_dealer.fetch_values.return_value = {"9221": 9906}
 
     fc_data = [

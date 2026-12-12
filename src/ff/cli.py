@@ -426,14 +426,6 @@ def _season_sim(cfg: Config, sc: SleeperClient, league: Dict[str, Any],
     return _run_season_sim(cfg, sc, league, rosters)[0]
 
 
-def _finish_ranks(sim: List[StandingProjection],
-                  valuations: List[RosterValuation]) -> Tuple[Dict[int, Optional[int]], str]:
-    """({roster_id: expected finish, 1 = best}, basis) for tiering next year's
-    picks: the simulated draft order once games exist, else roster value."""
-    later_ranks, _, basis = _finish_ranks_by_round(sim, valuations)
-    return later_ranks, basis
-
-
 def _current_week(state: Dict[str, Any]) -> int:
     """The NFL week whose lineup is still open: the later of Sleeper's `week` and
     `display_week`, never below 1.

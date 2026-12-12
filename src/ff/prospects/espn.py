@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import requests
 
@@ -18,8 +19,8 @@ ESPN_DRAFT_TTL = 12 * 3600
 ESPN_PAGE_LIMIT = 100
 ESPN_MAX_WORKERS = 8
 
-OFFENSE_POSITIONS = frozenset({"QB", "RB", "WR", "TE"})
-_SKILL_POS_MAP: Dict[str, Any] = {"QB": "QB", "RB": "RB", "WR": "WR", "TE": "TE"}
+SkillPosition = Literal["QB", "RB", "WR", "TE"]
+SKILL_POSITIONS: Dict[str, SkillPosition] = {"QB": "QB", "RB": "RB", "WR": "WR", "TE": "TE"}
 
 _OVR_ATTR_NAMES = frozenset({"overall", "overallrank", "ovr", "ovrrk", "rank"})
 _POS_ATTR_NAMES = frozenset({"position", "posrank", "posrk", "positionrank"})
@@ -40,40 +41,30 @@ def clean_str(val: Any) -> Optional[str]:
     return s if s and s.upper() != "NA" else None
 
 
-def _parse_positive_int(val: Any) -> Optional[int]:
-    if val is None or isinstance(val, bool):
+def parse_number(val: Any) -> Optional[float]:
+    """A finite number from an int, float or numeric string; None for bools,
+    blanks, "NA", "--", inf and nan."""
+    if isinstance(val, bool):
         return None
-    if isinstance(val, (int, float)):
-        parsed = int(round(val))
-    elif isinstance(val, str):
-        s = val.strip()
-        if not s or s in ("--", "-") or s.upper() == "NA":
-            return None
+    if isinstance(val, str):
         try:
-            parsed = int(round(float(s)))
+            val = float(val.strip())
         except ValueError:
             return None
-    else:
+    if not isinstance(val, (int, float)) or not math.isfinite(val):
         return None
+    return float(val)
+
+
+def _parse_positive_int(val: Any) -> Optional[int]:
+    num = parse_number(val)
+    parsed = int(round(num)) if num is not None else 0
     return parsed if parsed > 0 else None
 
 
 def _parse_positive_float(val: Any) -> Optional[float]:
-    if val is None or isinstance(val, bool):
-        return None
-    if isinstance(val, (int, float)):
-        parsed = float(val)
-    elif isinstance(val, str):
-        s = val.strip()
-        if not s or s in ("--", "-") or s.upper() == "NA":
-            return None
-        try:
-            parsed = float(s)
-        except ValueError:
-            return None
-    else:
-        return None
-    return parsed if parsed > 0.0 else None
+    num = parse_number(val)
+    return num if num is not None and num > 0.0 else None
 
 
 def format_height_value(val: Any) -> Optional[str]:
@@ -287,7 +278,7 @@ class EspnDraftClient:
         )
 
         pos_raw = str((pos_dict or {}).get("abbreviation") or "").strip().upper()
-        position = _SKILL_POS_MAP.get(pos_raw)
+        position = SKILL_POSITIONS.get(pos_raw)
         if position is None:
             return None
 

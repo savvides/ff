@@ -33,9 +33,7 @@ from ff.analysis.roster import value_all_rosters, value_roster
 from ff.analysis.trade import (
     analyze_trade,
     apply_site_adjustments,
-    dealer_position_deltas,
     evaluate_trade,
-    ktc_position_deltas,
     offer_verdict,
     position_deltas,
     secondary_position_deltas,
@@ -58,8 +56,6 @@ __all__ = [
     "evaluate_trade",
     "position_deltas",
     "secondary_position_deltas",
-    "dealer_position_deltas",
-    "ktc_position_deltas",
     "waiver_targets",
 
     "top_movers",
