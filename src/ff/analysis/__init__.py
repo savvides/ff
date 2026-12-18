@@ -23,6 +23,7 @@ from ff.analysis.lineup import (
     starting_slots,
 )
 from ff.analysis.movers import find_arbitrage_movers, top_movers, value_redraft_gap
+from ff.analysis.news import attach_news_impacts, derive_news_impact
 from ff.analysis.picks import pick_ledger, pick_tier, price_pick, resolve_pick_query
 from ff.analysis.standings import (
     power_rank_round_draft_orders,
@@ -91,5 +92,7 @@ __all__ = [
     "analyze_league_windows",
     "assess_toilet_bowl_incentive",
     "evaluate_trade_filters",
+    "attach_news_impacts",
+    "derive_news_impact",
 ]
 

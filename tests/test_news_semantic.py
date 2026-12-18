@@ -4,7 +4,7 @@ from rich.console import Console
 from typer.testing import CliRunner
 import responses
 
-from ff.analysis.news import build_news_review, build_player_brief, extract_flags
+from ff.analysis.news import build_news_review, build_player_brief, derive_news_impact, extract_flags
 from ff.cli import app, render_news_review
 from ff.contracts import FeedStatus, NewsItem, SemanticNewsVerdict
 from ff.core.config import Config, load_config, save_config
@@ -288,3 +288,30 @@ def test_cli_set_decisions_and_news_semantic_flags(monkeypatch, players_meta):
     assert res_sem.exit_code == 0
     assert "Latest News Review (semantic)" in res_sem.output
     assert any(c.request.url == DECISIONS_URL for c in responses.calls)
+
+
+def test_relevance_rejected_semantic_verdict_returns_neutral_no_fallthrough():
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    items = [
+        NewsItem(
+            provider="espn",
+            source="ESPN",
+            title="Other player ruled out for season",
+            published=int(now.timestamp() * 1000),
+        )
+    ]
+    verdict = SemanticNewsVerdict(
+        relevant_prob=0.1,
+        relevant_confidence=0.95,
+        primary_event="injury_concern",
+        event_confidence=0.9,
+        availability_risk=4.0,
+        availability_confidence=0.9,
+        dynasty_impact=0.0,
+        dynasty_confidence=0.9,
+    )
+    impact = derive_news_impact(items, now, verdict=verdict)
+    assert impact.block_weekly is False
+    assert impact.multiplier == 1.0
+    assert impact.sentiment == "neutral"
+    assert impact.source == "decisions"
