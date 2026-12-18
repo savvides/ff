@@ -40,6 +40,7 @@ from ff.analysis.trade import (
     secondary_position_deltas,
 )
 from ff.analysis.waivers import waiver_targets
+from ff.analysis.weekly_waivers import weekly_waiver_shortlist
 from ff.analysis.window import (
     analyze_league_windows,
     assess_toilet_bowl_incentive,
@@ -58,6 +59,7 @@ __all__ = [
     "position_deltas",
     "secondary_position_deltas",
     "waiver_targets",
+    "weekly_waiver_shortlist",
 
     "top_movers",
     "value_redraft_gap",
