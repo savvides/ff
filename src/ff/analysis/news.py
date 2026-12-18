@@ -282,6 +282,10 @@ _PS_PROMOTION_RX = re.compile(
     r"\b(?:elevated|signed|promoted)\b[^.;,]{0,40}\bfrom\s+(?:the\s+)?practice\s+squad\b",
     re.IGNORECASE,
 )
+_SIGNED_FROM_PS_RX = re.compile(
+    r"\bsigned\b[^.;,]{0,40}\bfrom\s+(?:the\s+)?practice\s+squad\b",
+    re.IGNORECASE,
+)
 
 _NEGATIVE_ROLE_KWS = {
     "benched",
@@ -305,7 +309,14 @@ _POSITIVE_ROLE_KWS = {
     "more playing time",
     "elevated",
 }
-_POSITIVE_TX_KWS = {"signed", "traded", "activated", "designated to return", "signed to active roster"}
+_POSITIVE_TX_KWS = {
+    "signed",
+    "traded",
+    "activated",
+    "designated to return",
+    "signed to active roster",
+    "signed from practice squad",
+}
 _NEGATIVE_TX_KWS = {"released", "waived", "cut", "practice squad", "reverts to practice squad", "reverted to practice squad"}
 
 
@@ -534,6 +545,28 @@ def _semantic_content_flags(
 _DomainWin = Tuple[NewsItem, datetime, _FlagCode, _FlagSeverity, str, float, bool, Literal["positive", "negative"], List[str]]
 
 
+def _match_rule_keywords(
+    domain: _Domain,
+    code: _FlagCode,
+    direction: _Direction,
+    tier_rank: int,
+    patterns: Sequence[Tuple[str, re.Pattern[str]]],
+    text: str,
+    raw_text: str,
+) -> List[str]:
+    matched = [kw for kw, rx in patterns if rx.search(text)]
+    if (
+        domain == "roster"
+        and code == "TRANSACTION"
+        and direction == "positive"
+        and tier_rank == 3
+        and _SIGNED_FROM_PS_RX.search(raw_text)
+        and "signed from practice squad" not in matched
+    ):
+        matched.append("signed from practice squad")
+    return matched
+
+
 def _evaluate_domain(
     recent_items: Sequence[Tuple[NewsItem, datetime]],
     domain: _Domain,
@@ -548,7 +581,7 @@ def _evaluate_domain(
         for _, code, severity, label, multiplier, block_weekly, direction, tier_rank, patterns in rules:
             if direction is None:
                 continue
-            matched = [kw for kw, rx in patterns if rx.search(text)]
+            matched = _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text)
             if not matched:
                 continue
             if tier_rank < best_rank:
@@ -607,7 +640,7 @@ def _semantic_news_impact(
     if ev in {"injury_concern", "role_down"} and risk >= 2.5:
         mult = 0.80
         sentiment: Literal["positive", "negative", "neutral"] = "negative"
-    elif risk >= 1.5:
+    elif ev in {"injury_concern", "role_down"} and risk >= 1.5:
         mult = 0.90
         sentiment = "negative"
     elif ev in {"role_up", "tx_positive"}:
@@ -682,14 +715,15 @@ def derive_news_impact(
     sentiment: Literal["positive", "negative", "neutral"] = (
         "positive" if clamped > 1.0 else ("negative" if clamped < 1.0 else "neutral")
     )
-    newest_item = winners[0][0]
+    primary_win = max(winners, key=lambda w: (round(abs(w[5] - 1.0), 6), w[1]))
+    primary_item = primary_win[0]
     return NewsImpact(
         sentiment=sentiment,
         block_weekly=False,
         multiplier=clamped,
         reason="; ".join(reasons),
-        headline=newest_item.title,
-        published_date=newest_item.published_date,
+        headline=primary_item.title,
+        published_date=primary_item.published_date,
         source="rules",
     )
 
@@ -760,55 +794,72 @@ def extract_flags(
         flags.extend(_semantic_content_flags(recent_items, verdict))
         return flags
 
-    roster_win = _evaluate_domain(recent_items, "roster")
-    injury_win = _evaluate_domain(recent_items, "injury")
-    domain_direction: Dict[_Domain, _Direction] = {
-        "roster": roster_win[7] if roster_win is not None else None,
-        "injury": injury_win[7] if injury_win is not None else None,
-    }
-
-    by_code: Dict[
-        _FlagCode,
-        Tuple[_FlagSeverity, str, NewsItem, List[str], _Direction],
-    ] = {}
-    for domain, code, severity, label, _, _, _, _, patterns in _COMPILED_DOMAIN_RULES:
-        direction = domain_direction[domain]
+    code_order: Tuple[_FlagCode, ...] = ("DISCIPLINE", "TRANSACTION", "ROLE_CHANGE", "INJURY")
+    for code in code_order:
+        code_rules = [r for r in _COMPILED_DOMAIN_RULES if r[1] == code]
+        win: Optional[Tuple[_FlagSeverity, str, NewsItem, List[str], _Direction]] = None
         for item, _ in recent_items:
-            raw_text = f"{item.title} {item.description}".strip()
-            text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
-            matched = [kw for kw, rx in patterns if rx.search(text)]
-            if not matched:
-                continue
-            if code not in by_code:
-                by_code[code] = (severity, label, item, list(matched), direction)
-            else:
-                _, _, _, existing_kws, _ = by_code[code]
-                for kw in matched:
-                    if kw not in existing_kws:
-                        existing_kws.append(kw)
+            best_rank = 99
+            item_match: Optional[Tuple[_FlagSeverity, str, NewsItem, List[str], _Direction]] = None
+            for domain, _, severity, label, _, _, direction, tier_rank, patterns in code_rules:
+                if direction is None:
+                    continue
+                raw_text = f"{item.title} {item.description}".strip()
+                text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
+                matched = _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text)
+                if not matched:
+                    continue
+                if tier_rank < best_rank:
+                    best_rank = tier_rank
+                    prev_kws = item_match[3] if item_match is not None else []
+                    merged_kws = list(matched) + [kw for kw in prev_kws if kw not in matched]
+                    item_match = (severity, label, item, merged_kws, direction)
+                elif item_match is not None:
+                    existing_kws = item_match[3]
+                    for kw in matched:
+                        if kw not in existing_kws:
+                            existing_kws.append(kw)
+            if item_match is not None:
+                # Include informational keywords (e.g. "injury") from the same winning item only.
+                for domain, _, _, _, _, _, direction, tier_rank, patterns in code_rules:
+                    if direction is not None:
+                        continue
+                    raw_text = f"{item.title} {item.description}".strip()
+                    text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
+                    for kw in _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text):
+                        if kw not in item_match[3]:
+                            item_match[3].append(kw)
+                win = item_match
+                break
 
-    for code, (severity, label, item, kws, direction) in by_code.items():
-        if code == "INJURY" and injury_win is not None:
-            severity = injury_win[3]
-            label = injury_win[4]
-            item = injury_win[0]
-        elif code in ("ROLE_CHANGE", "TRANSACTION", "DISCIPLINE") and roster_win is not None:
-            item = roster_win[0]
-            if code == roster_win[2]:
-                severity = roster_win[3]
-                label = roster_win[4]
-        flags.append(
-            NewsFlag(
-                code=code,
-                severity=severity,
-                label=label,
-                reason=f"Matched keyword(s): {', '.join(kws)}",
-                headline=item.title,
-                published_date=item.published_date,
-                keywords=kws,
-                direction=direction,
+        if win is None:
+            for item, _ in recent_items:
+                for domain, _, severity, label, _, _, direction, tier_rank, patterns in code_rules:
+                    if direction is not None:
+                        continue
+                    raw_text = f"{item.title} {item.description}".strip()
+                    text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
+                    matched = _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text)
+                    if matched:
+                        win = (severity, label, item, list(matched), None)
+                        break
+                if win is not None:
+                    break
+
+        if win is not None:
+            severity, label, item, kws, direction = win
+            flags.append(
+                NewsFlag(
+                    code=code,
+                    severity=severity,
+                    label=label,
+                    reason=f"Matched keyword(s): {', '.join(kws)}",
+                    headline=item.title,
+                    published_date=item.published_date,
+                    keywords=kws,
+                    direction=direction,
+                )
             )
-        )
 
     return flags
 
@@ -978,15 +1029,19 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
 
     elif decision == "waiver":
         negative_kws = _NEGATIVE_ROLE_KWS | _NEGATIVE_TX_KWS
-        opp_flags = [
-            f
-            for f in brief.flags
-            if f.code in {"ROLE_CHANGE", "TRANSACTION"}
-            and (
-                f.direction == "positive"
-                or (f.source == "rules" and f.direction is None and not (_flag_keywords(f) & negative_kws))
-            )
-        ]
+        opp_flags = (
+            []
+            if brief.impact.block_weekly
+            else [
+                f
+                for f in brief.flags
+                if f.code in {"ROLE_CHANGE", "TRANSACTION"}
+                and (
+                    f.direction == "positive"
+                    or (f.source == "rules" and f.direction is None and not (_flag_keywords(f) & negative_kws))
+                )
+            ]
+        )
         caution_flags = [
             f
             for f in brief.flags

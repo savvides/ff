@@ -1216,7 +1216,7 @@ def plan() -> None:
         else:
             console.print("  [green]lineup:[/] already optimal")
         for w in lu.warnings:
-            if w.startswith("IR lock:"):
+            if w.startswith("IR lock:") or "excluded by severe negative news" in w:
                 console.print(f"  [red]{w}[/]")
     except (ValueError, requests.RequestException) as e:
         console.print(f"  [dim]lineup check unavailable: {e}[/]")
@@ -2523,6 +2523,7 @@ def render_comparison(
 
     show_adj = any(
         (o.adjusted_points is not None and o.adjusted_points != o.projected_points)
+        or (o.lineup is not None and o.lineup.adjusted_total != o.lineup.total)
         or _is_blocked(o.player_id)
         for o in result.options
     )
@@ -3165,7 +3166,10 @@ def compare(
     ctx = _analysis_ctx(cfg, sc, include_secondary=False)
     ids = [resolve_player(p, ctx["players_meta"]) for p in (player_a, player_b)]
     target = _prepare_weekly(ctx, team)
-    updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], ids, ctx["players_meta"], "start")
+    if any(pid not in target.player_ids for pid in ids):
+        raise ValueError("Start/sit comparisons require both players on the selected roster")
+    news_pids = list(dict.fromkeys(_active_roster_pids(target) + ids))
+    updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], news_pids, ctx["players_meta"], "start")
     ctx["weekly"] = updated_weekly
     result = compare_players(ids, target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
                              ctx["players_meta"], ctx["weekly"], str(cfg.season), ctx["week"])

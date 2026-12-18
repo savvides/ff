@@ -240,7 +240,7 @@ def optimal_lineup(roster: Roster, projections: Dict[str, Dict[str, Any]],
         for pid, d in sorted(info.items(), key=lambda kv: kv[1]["points"], reverse=True)
         if pid not in used
     ]
-    if weekly and has_news_adjustment:
+    if weekly and has_news_adjustment and contingencies:
         raw_weekly = weekly.model_copy(
             update={"players": {p: f.model_copy(update={"news_impact": None}) for p, f in weekly.players.items()}}
         )
@@ -311,7 +311,9 @@ def _slot_facts(pid: Optional[str], weekly: Optional[WeeklyContext], locked: set
     }
     if pid not in locked and fact.news_impact is not None:
         impact = fact.news_impact
-        if raw_points is not None:
+        if impact.block_weekly:
+            facts["adjusted_points"] = 0.0
+        elif raw_points is not None:
             facts["adjusted_points"] = round(raw_points * impact.multiplier, 2)
         facts["news_sentiment"] = impact.sentiment
         facts["news_note"] = impact.reason or impact.headline or None

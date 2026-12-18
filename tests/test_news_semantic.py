@@ -315,3 +315,27 @@ def test_relevance_rejected_semantic_verdict_returns_neutral_no_fallthrough():
     assert impact.multiplier == 1.0
     assert impact.sentiment == "neutral"
     assert impact.source == "decisions"
+
+
+import pytest
+
+@pytest.mark.parametrize(
+    "event,expected_mult,expected_sentiment",
+    [
+        ("injury_cleared", 1.05, "positive"),
+        ("role_up", 1.08, "positive"),
+        ("tx_positive", 1.08, "positive"),
+        ("routine", 1.0, "neutral"),
+    ],
+)
+def test_semantic_risk_15_does_not_downgrade_non_concern_events(event, expected_mult, expected_sentiment):
+    as_of = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    items = [NewsItem(provider="espn", source="ESPN", title="Player update", published=_ts(as_of, 2))]
+    impact = derive_news_impact(
+        items,
+        as_of,
+        verdict=_verdict(primary_event=event, event_confidence=0.92, availability_risk=2.0),
+    )
+    assert impact.block_weekly is False
+    assert impact.multiplier == expected_mult
+    assert impact.sentiment == expected_sentiment

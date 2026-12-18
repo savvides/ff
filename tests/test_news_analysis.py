@@ -351,3 +351,97 @@ def test_newer_named_starter_headline_not_leaked_from_superseded_benched():
     assert opp_warnings
     assert "Player named starter for Week 15" in opp_warnings[0]
     assert "benched" not in opp_warnings[0].lower()
+
+
+def test_extract_flags_no_cross_code_contamination_or_superseded_keywords():
+    as_of = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    def ms(days: int) -> int:
+        return int((as_of - timedelta(days=days)).timestamp() * 1000)
+
+    # 1. Newer "reverts to practice squad" + older "elevated"
+    items_ps = [
+        NewsItem(provider="espn", source="ESPN", title="Player reverts to practice squad", published=ms(1)),
+        NewsItem(provider="espn", source="ESPN", title="Player elevated for Sunday", published=ms(3)),
+    ]
+    flags_ps = {f.code: f for f in extract_flags(items_ps, as_of)}
+    assert flags_ps["TRANSACTION"].direction == "negative"
+    assert flags_ps["TRANSACTION"].headline == "Player reverts to practice squad"
+    assert flags_ps["ROLE_CHANGE"].direction == "positive"
+    assert flags_ps["ROLE_CHANGE"].headline == "Player elevated for Sunday"
+    brief_ps = build_player_brief("p1", {"full_name": "Test Player"}, items_ps, [], as_of)
+    rev_ps = build_news_review("start", [brief_ps], as_of)
+    assert not any("ROLE_CHANGE" in w for w in rev_ps.warnings)
+
+    # 2. Newer "named starter" + older "suspended"
+    items_disc = [
+        NewsItem(provider="espn", source="ESPN", title="Player named starter for Week 12", published=ms(1)),
+        NewsItem(provider="espn", source="ESPN", title="Player suspended two games", published=ms(4)),
+    ]
+    flags_disc = {f.code: f for f in extract_flags(items_disc, as_of)}
+    assert flags_disc["ROLE_CHANGE"].direction == "positive"
+    assert flags_disc["ROLE_CHANGE"].headline == "Player named starter for Week 12"
+    assert flags_disc["DISCIPLINE"].direction == "negative"
+    assert flags_disc["DISCIPLINE"].headline == "Player suspended two games"
+
+    # 3. Newer "suspended" + older "signed to active roster"
+    items_tx = [
+        NewsItem(provider="espn", source="ESPN", title="Player suspended indefinitely", published=ms(1)),
+        NewsItem(provider="espn", source="ESPN", title="Player signed to active roster", published=ms(4)),
+    ]
+    flags_tx = {f.code: f for f in extract_flags(items_tx, as_of)}
+    assert flags_tx["DISCIPLINE"].direction == "negative"
+    assert flags_tx["DISCIPLINE"].headline == "Player suspended indefinitely"
+    assert flags_tx["TRANSACTION"].direction == "positive"
+    assert flags_tx["TRANSACTION"].headline == "Player signed to active roster"
+
+    # 4. Thursday "full practice" + Wednesday "limited with a quad injury"
+    items_inj = [
+        NewsItem(provider="espn", source="ESPN", title="Thursday: full practice", published=ms(1)),
+        NewsItem(provider="espn", source="ESPN", title="Wednesday: limited with a quad injury", published=ms(2)),
+    ]
+    flags_inj = {f.code: f for f in extract_flags(items_inj, as_of)}
+    assert flags_inj["INJURY"].direction == "positive"
+    assert "full practice" in flags_inj["INJURY"].keywords
+    assert "limited" not in flags_inj["INJURY"].keywords
+
+
+def test_signed_from_practice_squad_is_positive_transaction():
+    as_of = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    items = [
+        NewsItem(
+            provider="espn",
+            source="ESPN",
+            title="Texans signed Player from practice squad",
+            published=int((as_of - timedelta(hours=6)).timestamp() * 1000),
+        )
+    ]
+    impact = derive_news_impact(items, as_of)
+    assert impact.block_weekly is False
+    assert impact.multiplier == 1.08
+    assert impact.sentiment == "positive"
+    assert impact.source == "rules"
+    flags = {f.code: f for f in extract_flags(items, as_of)}
+    assert flags["TRANSACTION"].direction == "positive"
+
+
+def test_derive_news_impact_picks_primary_headline_by_highest_delta_then_recency():
+    as_of = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
+    def ms(hours: int) -> int:
+        return int((as_of - timedelta(hours=hours)).timestamp() * 1000)
+
+    # Older injury (-0.15) outweighs newer full practice (+0.05) -> older higher-delta headline wins
+    items = [
+        NewsItem(provider="espn", source="ESPN", title="Named starter for Week 12", published=ms(24)),
+        NewsItem(provider="espn", source="ESPN", title="Full practice Thursday", published=ms(2)),
+    ]
+    impact = derive_news_impact(items, as_of)
+    assert impact.block_weekly is False
+    assert impact.headline == "Named starter for Week 12"
+
+    # Equal delta (|0.92 - 1.0| == |1.08 - 1.0| == 0.08) -> newest headline wins
+    tie_items = [
+        NewsItem(provider="espn", source="ESPN", title="Named starter", published=ms(24)),
+        NewsItem(provider="espn", source="ESPN", title="Limited in practice", published=ms(2)),
+    ]
+    tie_impact = derive_news_impact(tie_items, as_of)
+    assert tie_impact.headline == "Limited in practice"

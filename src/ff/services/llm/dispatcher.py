@@ -866,7 +866,17 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
             raise ValueError("Fresh weekly context is required for comparisons")
         players_meta = ctx.get("players_meta") or {}
         player_ids = list(kwargs.get("player_ids", []))
-        news_rev = review_players(list(dict.fromkeys(player_ids)), players_meta, "start")
+        if len(player_ids) != 2 or len(set(player_ids)) != 2:
+            raise ValueError("A comparison requires two different players")
+        if any(pid not in r.player_ids for pid in player_ids):
+            raise ValueError("Start/sit comparisons require both players on the selected roster")
+        active_pids = [
+            pid for pid in (getattr(r, "player_ids", None) or [])
+            if pid not in set(getattr(r, "reserve", None) or [])
+            and pid not in set(getattr(r, "taxi", None) or [])
+        ]
+        news_pids = list(dict.fromkeys(active_pids + player_ids))
+        news_rev = review_players(news_pids, players_meta, "start")
         updated_weekly = attach_news_impacts(ctx["weekly"], news_rev)
         ctx["weekly"] = updated_weekly
         res = compare_players(player_ids, r, ctx.get("projections", {}), ctx.get("scoring", {}),

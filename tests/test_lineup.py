@@ -279,3 +279,37 @@ def test_optimal_lineup_keeps_locked_starter_frozen_despite_severe_negative_news
     assert slot.adjusted_points is None
     assert not any("excluded by severe negative news" in w for w in lu.warnings)
 
+
+def test_slot_facts_forces_zero_adjusted_points_when_blocked_and_skips_news_diff_without_contingencies():
+    from datetime import datetime, timedelta, timezone
+
+    from ff.contracts.models import NewsImpact, WeeklyContext, WeeklyPlayer
+
+    now = datetime(2026, 9, 27, 12, 0, tzinfo=timezone.utc)
+    later = now + timedelta(hours=4)
+    roster = Roster(roster_id=1, player_ids=["wr1", "wr2"], starters=["wr1"])
+    proj = {"wr1": {"rec_yd": 120}, "wr2": {"rec_yd": 90}}
+    weekly = WeeklyContext(as_of=now, players={
+        "wr1": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=later,
+            news_impact=NewsImpact(
+                sentiment="negative",
+                block_weekly=True,
+                multiplier=0.80,
+                reason="ruled out",
+                headline="WR1 ruled out",
+                source="rules",
+            ),
+        ),
+        "wr2": WeeklyPlayer(game_status="scheduled", kickoff=later),
+    })
+    meta = _meta(wr1="WR", wr2="WR")
+    lu_no_cont = optimal_lineup(roster, proj, SCORING, ["WR", "BN"], meta, weekly=weekly, contingencies=False)
+    blocked_bench = next(b for b in lu_no_cont.bench if b.player_id == "wr1")
+    assert blocked_bench.adjusted_points == 0.0
+    assert not any(w.startswith("News adjustment:") for w in lu_no_cont.warnings)
+
+    lu_with_cont = optimal_lineup(roster, proj, SCORING, ["WR", "BN"], meta, weekly=weekly, contingencies=True)
+    assert any(w.startswith("News adjustment:") for w in lu_with_cont.warnings)
+
