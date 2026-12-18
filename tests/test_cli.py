@@ -1396,3 +1396,134 @@ def test_standings_window_plan_picks_and_trade_toilet_bowl_cli(ff_home, monkeypa
     assert "standings" in res_qa.stdout
     assert "ALL INVARIANTS PASSED" in res_qa.stdout
 
+
+def test_ff_waivers_weekly_fetches_news_once_and_excludes_blocked_candidate(fake_clients, league, monkeypatch):
+    from rich.console import Console
+    import ff.cli as cli
+    from ff.contracts import NewsImpact, NewsReview, PlayerNewsBrief
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    _write_config(league)
+    projections = cli.ProjectionsClient()
+    projections.snapshot = lambda *a, **k: (
+        {
+            **projections.week("2026", 1),
+            "jordan_id": {"rec": 25},
+            "boost_id": {"rec": 15},
+        },
+        {
+            "jordan_id": {"full_name": "Jawhar Jordan", "position": "RB", "team": "HOU", "injury_status": None},
+            "boost_id": {"full_name": "Boost Receiver", "position": "WR", "team": "SEA", "injury_status": None},
+        },
+    )
+    monkeypatch.setattr(cli, "ProjectionsClient", lambda: projections)
+
+    calls = []
+
+    def fake_review(player_ids, players_meta, decision, **kwargs):
+        from datetime import datetime, timezone
+        calls.append((list(player_ids), decision))
+        return NewsReview(
+            as_of=datetime(2026, 9, 1, 0, 0, tzinfo=timezone.utc),
+            decision=decision,
+            warnings=["Negative news for Jawhar Jordan: ruled out."],
+            briefs=[
+                PlayerNewsBrief(
+                    player_id="jordan_id",
+                    player_name="Jawhar Jordan",
+                    impact=NewsImpact(
+                        sentiment="negative",
+                        block_weekly=True,
+                        multiplier=0.0,
+                        reason="Ruled out (IR)",
+                        headline="Jawhar Jordan placed on injured reserve",
+                        published_date="2026-09-10",
+                        source="rules",
+                    ),
+                ),
+                PlayerNewsBrief(
+                    player_id="boost_id",
+                    player_name="Boost Receiver",
+                    impact=NewsImpact(
+                        sentiment="positive",
+                        block_weekly=False,
+                        multiplier=1.1,
+                        reason="Starter role upgrade",
+                        headline="Boost Receiver named starting WR",
+                        published_date="2026-09-10",
+                        source="rules",
+                    ),
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(cli, "review_players", fake_review)
+    res = runner.invoke(app, ["waivers", "--weekly", "--limit", "5"])
+    assert res.exit_code == 0, res.output
+    assert len(calls) == 1
+    assert "jordan_id" in calls[0][0]
+    assert "Excluded by severe negative news: Jawhar Jordan" in res.output
+    assert "news-adj" in res.output
+    assert "16.50" in res.output
+    assert "Boost Receiver" in res.output
+    # Jawhar Jordan should NOT appear as a row in the targets table (only in warning/news review).
+    targets_section = res.output.split("Gains assume acquisition")[0]
+    assert "Jawhar Jordan" not in targets_section
+
+
+def test_ff_lineup_uses_adjusted_delta_and_fetches_news_once(fake_clients, league, monkeypatch):
+    from rich.console import Console
+    import ff.cli as cli
+    from ff.contracts import NewsImpact, NewsReview, PlayerNewsBrief
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    _write_config(league)
+
+    calls = []
+
+    def fake_review(player_ids, players_meta, decision, **kwargs):
+        from datetime import datetime, timezone
+        calls.append((list(player_ids), decision))
+        return NewsReview(
+            as_of=datetime(2026, 9, 1, 0, 0, tzinfo=timezone.utc),
+            decision=decision,
+            briefs=[
+                PlayerNewsBrief(
+                    player_id="9221",
+                    player_name="Jahmyr Gibbs",
+                    impact=NewsImpact(
+                        sentiment="negative",
+                        block_weekly=True,
+                        multiplier=0.0,
+                        reason="Ruled out pregame",
+                        headline="Jahmyr Gibbs out",
+                        published_date="2026-09-10",
+                        source="rules",
+                    ),
+                ),
+                PlayerNewsBrief(
+                    player_id="7564",
+                    player_name="Ja'Marr Chase",
+                    impact=NewsImpact(
+                        sentiment="positive",
+                        block_weekly=False,
+                        multiplier=1.1,
+                        reason="Target bump",
+                        headline="Ja'Marr Chase full go",
+                        published_date="2026-09-10",
+                        source="rules",
+                    ),
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(cli, "review_players", fake_review)
+    res = runner.invoke(app, ["lineup"])
+    assert res.exit_code == 0, res.output
+    assert len(calls) == 1
+    assert "9221" in calls[0][0]
+    assert "news-adj" in res.output
+    assert "BLOCKED" in res.output
+    assert "raw" in res.output
+
+
