@@ -99,3 +99,46 @@ def test_validate_news_review_passes_for_valid_degraded_review():
     )
     review = build_news_review("start", [brief], as_of)
     assert all(c.passed for c in validate_news_review(review))
+
+
+def test_validate_news_review_multiplier_bounds():
+    from ff.contracts import NewsImpact
+
+    as_of = datetime(2026, 11, 24, tzinfo=timezone.utc)
+
+    def _review_with_impact(impact: NewsImpact) -> NewsReview:
+        return NewsReview(
+            decision="start",
+            as_of=as_of,
+            briefs=[
+                PlayerNewsBrief(
+                    player_id="1",
+                    player_name="Star WR",
+                    items=[],
+                    flags=[],
+                    feeds=[FeedStatus(provider="sleeper", ok=True, item_count=0)],
+                    warnings=[],
+                    impact=impact,
+                )
+            ],
+            degraded_feeds=[],
+            warnings=[],
+        )
+
+    for valid_impact in (
+        NewsImpact(block_weekly=False, multiplier=0.80),
+        NewsImpact(block_weekly=False, multiplier=1.0),
+        NewsImpact(block_weekly=False, multiplier=1.10),
+        NewsImpact(block_weekly=True, multiplier=0.0),
+    ):
+        checks = validate_news_review(_review_with_impact(valid_impact))
+        assert any(c.name == "News Impact Multiplier Bounds" for c in checks)
+        assert all(c.passed for c in checks)
+
+    for invalid_impact in (
+        NewsImpact(block_weekly=False, multiplier=1.5),
+        NewsImpact(block_weekly=False, multiplier=0.5),
+        NewsImpact(block_weekly=True, multiplier=0.5),
+    ):
+        failed = {c.name for c in validate_news_review(_review_with_impact(invalid_impact)) if not c.passed}
+        assert "News Impact Multiplier Bounds" in failed

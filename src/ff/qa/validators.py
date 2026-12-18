@@ -12,6 +12,7 @@ from ff.contracts import (
     DraftPickInfo,
     Lineup,
     MockDraftResult,
+    NewsImpact,
     NewsReview,
     Prospect,
     Roster,
@@ -31,6 +32,26 @@ from ff.analysis.lineup import SLOT_ELIGIBILITY, game_locked, unavailable
 from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyPlayer, WeeklyWaivers
 from ff.services.llm.tools import ALLOWED_TOOLS
 from ff.qa.models import QACheck
+
+
+def _impact_multiplier_in_bounds(impact: NewsImpact) -> bool:
+    """Validate NewsImpact multiplier: 0.0 when blocked, else within [0.80, 1.10]."""
+    if impact.block_weekly:
+        return abs(impact.multiplier) <= 1e-9
+    return 0.80 <= impact.multiplier <= 1.10
+
+
+def _adjusted_points_consistent(
+    raw_points: float,
+    adjusted_points: Optional[float],
+    impact: Optional[NewsImpact],
+) -> bool:
+    """Verify optional adjusted_points matches round(raw_points * multiplier, 2) within 0.01."""
+    if adjusted_points is None:
+        return True
+    multiplier = impact.multiplier if impact is not None else 1.0
+    expected = round(raw_points * multiplier, 2)
+    return abs(adjusted_points - expected) <= 0.01 + 1e-9
 
 
 def validate_setup(config: Config) -> List[QACheck]:
@@ -546,6 +567,33 @@ def validate_lineup(
             QACheck(name="Lineup Actual Scores", passed=actual_ok, message="" if actual_ok else "Locked score differs from the matchup"),
         ])
 
+    if weekly is not None:
+        impact_bounds_ok = True
+        adjusted_ok = True
+        for slot in lineup.slots + lineup.bench:
+            if not slot.player_id:
+                continue
+            fact = weekly.players.get(slot.player_id, WeeklyPlayer())
+            if slot.locked or game_locked(fact, weekly):
+                continue
+            impact = fact.news_impact
+            if impact is not None and not _impact_multiplier_in_bounds(impact):
+                impact_bounds_ok = False
+            if not _adjusted_points_consistent(slot.points, slot.adjusted_points, impact):
+                adjusted_ok = False
+        checks.extend([
+            QACheck(
+                name="Lineup News Impact Bounds",
+                passed=impact_bounds_ok,
+                message="" if impact_bounds_ok else "Unlocked player has out-of-bounds NewsImpact multiplier",
+            ),
+            QACheck(
+                name="Lineup Adjusted Points Consistency",
+                passed=adjusted_ok,
+                message="" if adjusted_ok else "Lineup slot adjusted_points does not match round(points * multiplier, 2)",
+            ),
+        ])
+
     if target_roster is not None:
         taxi_set = set(str(p) for p in (target_roster.taxi or []))
         reserve_set = set(str(p) for p in (target_roster.reserve or []))
@@ -608,6 +656,22 @@ def validate_weekly_waivers(result: WeeklyWaivers, target_roster: Roster,
     ordered = all(g >= 0 for g in gains) and gains == sorted(gains, reverse=True)
     checks.append(QACheck(name="Weekly Waiver Gain Order", passed=ordered,
                           message="" if ordered else "Negative or incorrectly ordered lineup gains"))
+
+    waiver_impact_ok = True
+    for target in result.targets:
+        fact = weekly.players.get(target.player_id, WeeklyPlayer())
+        if game_locked(fact, weekly):
+            continue
+        impact = fact.news_impact
+        if impact is not None and not _impact_multiplier_in_bounds(impact):
+            waiver_impact_ok = False
+        if not _adjusted_points_consistent(target.projected_points, target.adjusted_points, impact):
+            waiver_impact_ok = False
+    checks.append(QACheck(
+        name="Weekly Waiver News Impact Bounds",
+        passed=waiver_impact_ok,
+        message="" if waiver_impact_ok else "Weekly waiver candidate has out-of-bounds NewsImpact multiplier or inconsistent adjusted_points",
+    ))
     return checks
 
 
@@ -761,6 +825,16 @@ def validate_news_review(review: NewsReview) -> List[QACheck]:
         name="Semantic Flags Validity",
         passed=semantic_valid,
         message="" if semantic_valid else "Semantic news flag missing valid confidence in [0, 1]",
+    ))
+
+    impact_bounds_valid = all(
+        _impact_multiplier_in_bounds(brief.impact)
+        for brief in review.briefs
+    )
+    checks.append(QACheck(
+        name="News Impact Multiplier Bounds",
+        passed=impact_bounds_valid,
+        message="" if impact_bounds_valid else "PlayerNewsBrief impact multiplier outside allowed bounds",
     ))
 
     return checks

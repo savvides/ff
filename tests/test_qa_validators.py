@@ -755,3 +755,182 @@ def test_validate_standings_checks_lottery_and_later_slot_odds():
 
     bad_later_range = [good[0].model_copy(update={"later_slot_odds": {1: -0.1, 2: 1.1}}), good[1]]
     assert not all(c.passed for c in validate_standings(bad_later_range, rosters))
+
+
+def test_validate_lineup_news_impact_bounds_and_adjusted_points():
+    from datetime import datetime, timedelta, timezone
+    from ff.contracts import NewsImpact, WeeklyContext, WeeklyPlayer
+
+    now = datetime(2026, 11, 22, 17, 0, tzinfo=timezone.utc)
+    roster = Roster(
+        roster_id=1,
+        team_name="Team A",
+        player_ids=["qb1", "wr1", "wr2"],
+        starters=["qb1", "wr1"],
+    )
+    weekly = WeeklyContext(
+        as_of=now,
+        players={
+            "qb1": WeeklyPlayer(
+                game_status="final",
+                kickoff=now - timedelta(hours=4),
+                actual=18.0,
+                news_impact=NewsImpact(sentiment="negative", block_weekly=False, multiplier=0.5, reason="Locked"),
+            ),
+            "wr1": WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=now + timedelta(hours=2),
+                news_impact=NewsImpact(sentiment="positive", block_weekly=False, multiplier=1.08, reason="Cleared"),
+            ),
+            "wr2": WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=now + timedelta(hours=2),
+                news_impact=NewsImpact(sentiment="negative", block_weekly=True, multiplier=0.0, reason="Ruled out"),
+            ),
+        },
+    )
+    valid_lu = Lineup(
+        slots=[
+            LineupSlot(slot="QB", player_id="qb1", name="QB1", position="QB", points=18.0, locked=True),
+            LineupSlot(
+                slot="WR",
+                player_id="wr1",
+                name="WR1",
+                position="WR",
+                points=20.0,
+                adjusted_points=21.6,
+            ),
+        ],
+        bench=[
+            LineupSlot(
+                slot="BN",
+                player_id="wr2",
+                name="WR2",
+                position="WR",
+                points=12.0,
+                adjusted_points=0.0,
+            ),
+        ],
+    )
+    checks = validate_lineup(valid_lu, target_roster=roster, weekly=weekly)
+    check_names = {c.name for c in checks}
+    assert "Lineup News Impact Bounds" in check_names
+    assert "Lineup Adjusted Points Consistency" in check_names
+    assert all(c.passed for c in checks)
+
+    for bad_mult in (1.5, 0.5):
+        bad_weekly = weekly.model_copy(
+            update={
+                "players": {
+                    **weekly.players,
+                    "wr1": weekly.players["wr1"].model_copy(
+                        update={"news_impact": NewsImpact(sentiment="positive", block_weekly=False, multiplier=bad_mult)}
+                    ),
+                }
+            }
+        )
+        bad_lu = valid_lu.model_copy(
+            update={
+                "slots": [
+                    valid_lu.slots[0],
+                    valid_lu.slots[1].model_copy(update={"adjusted_points": round(20.0 * bad_mult, 2)}),
+                ]
+            }
+        )
+        failed = {c.name for c in validate_lineup(bad_lu, target_roster=roster, weekly=bad_weekly) if not c.passed}
+        assert "Lineup News Impact Bounds" in failed
+
+    bad_blocked_weekly = weekly.model_copy(
+        update={
+            "players": {
+                **weekly.players,
+                "wr2": weekly.players["wr2"].model_copy(
+                    update={"news_impact": NewsImpact(sentiment="negative", block_weekly=True, multiplier=0.5)}
+                ),
+            }
+        }
+    )
+    failed_blocked = {
+        c.name for c in validate_lineup(valid_lu, target_roster=roster, weekly=bad_blocked_weekly) if not c.passed
+    }
+    assert "Lineup News Impact Bounds" in failed_blocked
+
+    bad_adj_lu = valid_lu.model_copy(
+        update={
+            "slots": [
+                valid_lu.slots[0],
+                valid_lu.slots[1].model_copy(update={"adjusted_points": 20.0}),
+            ]
+        }
+    )
+    failed_adj = {c.name for c in validate_lineup(bad_adj_lu, target_roster=roster, weekly=weekly) if not c.passed}
+    assert "Lineup Adjusted Points Consistency" in failed_adj
+
+
+def test_validate_weekly_waivers_news_impact_bounds_and_adjusted_points():
+    from datetime import datetime, timedelta, timezone
+    from ff.contracts import NewsImpact, WeeklyContext, WeeklyPlayer, WeeklyWaivers, WeeklyWaiverTarget
+    from ff.qa.validators import validate_weekly_waivers
+
+    now = datetime(2026, 11, 22, 17, 0, tzinfo=timezone.utc)
+    roster = Roster(roster_id=1, team_name="Team A", player_ids=["wr1"], starters=["wr1"])
+    baseline = Lineup(
+        slots=[LineupSlot(slot="WR", player_id="wr1", name="WR1", position="WR", points=10.0, adjusted_points=10.0)]
+    )
+    weekly = WeeklyContext(
+        as_of=now,
+        players={
+            "wr1": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2)),
+            "fa1": WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=now + timedelta(hours=2),
+                news_impact=NewsImpact(sentiment="positive", block_weekly=False, multiplier=1.05, reason="Lead WR"),
+            ),
+        },
+    )
+    target = WeeklyWaiverTarget(
+        player_id="fa1",
+        name="Free Agent WR",
+        position="WR",
+        projected_points=10.0,
+        lineup_gain=0.5,
+        displaced=["WR1"],
+        availability="no injury designation",
+        kickoff=now + timedelta(hours=2),
+        adjusted_points=10.5,
+        news_sentiment="positive",
+        news_note="Lead WR",
+    )
+    valid = WeeklyWaivers(baseline=baseline, targets=[target], candidates_evaluated=1)
+    checks = validate_weekly_waivers(valid, roster, [roster], weekly, ["WR"])
+    assert any(c.name == "Weekly Waiver News Impact Bounds" for c in checks)
+    assert all(c.passed for c in checks)
+
+    for bad_mult in (1.5, 0.5):
+        bad_weekly = weekly.model_copy(
+            update={
+                "players": {
+                    **weekly.players,
+                    "fa1": weekly.players["fa1"].model_copy(
+                        update={"news_impact": NewsImpact(sentiment="positive", block_weekly=False, multiplier=bad_mult)}
+                    ),
+                }
+            }
+        )
+        bad_target = target.model_copy(update={"adjusted_points": round(10.0 * bad_mult, 2)})
+        bad_res = valid.model_copy(update={"targets": [bad_target]})
+        failed = {
+            c.name
+            for c in validate_weekly_waivers(bad_res, roster, [roster], bad_weekly, ["WR"])
+            if not c.passed
+        }
+        assert "Weekly Waiver News Impact Bounds" in failed
+
+    inconsistent_target = target.model_copy(update={"adjusted_points": 12.0})
+    inconsistent_res = valid.model_copy(update={"targets": [inconsistent_target]})
+    failed_adj = {
+        c.name
+        for c in validate_weekly_waivers(inconsistent_res, roster, [roster], weekly, ["WR"])
+        if not c.passed
+    }
+    assert "Weekly Waiver News Impact Bounds" in failed_adj
