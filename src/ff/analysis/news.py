@@ -641,8 +641,6 @@ def derive_news_impact(
     """Derive a structured NewsImpact using chronological two-domain polarity rules or semantic triage."""
     as_of_utc = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
     recent_items = recent_news_items(items, as_of_utc)
-    if feeds and all(not f.ok for f in feeds) and not recent_items:
-        return NewsImpact()
     if not recent_items:
         return NewsImpact()
 
@@ -790,10 +788,15 @@ def extract_flags(
                         existing_kws.append(kw)
 
     for code, (severity, label, item, kws, direction) in by_code.items():
-        if code == "INJURY" and injury_win is not None and injury_win[7] == "positive":
+        if code == "INJURY" and injury_win is not None:
             severity = injury_win[3]
             label = injury_win[4]
             item = injury_win[0]
+        elif code in ("ROLE_CHANGE", "TRANSACTION", "DISCIPLINE") and roster_win is not None:
+            item = roster_win[0]
+            if code == roster_win[2]:
+                severity = roster_win[3]
+                label = roster_win[4]
         flags.append(
             NewsFlag(
                 code=code,
@@ -998,7 +1001,15 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
             )
         ]
         if opp_flags:
-            reasons = [_format_flag_reason(f) for f in opp_flags]
+            reasons = [
+                _format_flag_reason(
+                    f,
+                    (_flag_keywords(f) - negative_kws)
+                    if (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules")
+                    else None,
+                )
+                for f in opp_flags
+            ]
             headline = opp_flags[0].headline
             out.append(f"Waiver opportunity — {brief.player_name} ({', '.join(reasons)}): {headline}")
         if caution_flags:

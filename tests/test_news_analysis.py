@@ -326,3 +326,28 @@ def test_attach_news_impacts_returns_copy_without_mutating_caller():
     assert attached.players["p1"].news_impact is not None
     assert attached.players["p1"].news_impact.block_weekly is True
     assert attached.players["p2"].news_impact is None
+
+
+def test_newer_named_starter_headline_not_leaked_from_superseded_benched():
+    now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+    items = [
+        _item("Player named starter for Week 15", "2026-12-17"),
+        _item("Player benched in Week 14", "2026-12-12"),
+    ]
+    brief = build_player_brief(
+        "p1",
+        {"full_name": "Comeback QB"},
+        items,
+        [FeedStatus(provider="sleeper", ok=True, item_count=2)],
+        now,
+    )
+    role_flag = next(f for f in brief.flags if f.code == "ROLE_CHANGE")
+    assert role_flag.headline == "Player named starter for Week 15"
+    assert role_flag.published_date == "2026-12-17"
+    assert role_flag.direction == "positive"
+
+    waiver_rev = build_news_review("waiver", [brief], now)
+    opp_warnings = [w for w in waiver_rev.warnings if w.startswith("Waiver opportunity")]
+    assert opp_warnings
+    assert "Player named starter for Week 15" in opp_warnings[0]
+    assert "benched" not in opp_warnings[0].lower()
