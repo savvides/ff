@@ -70,7 +70,9 @@ from ff.analysis.standings import (
     finish_ranks_by_round as _finish_ranks_by_round,
     league_draft_orders,
 )
-from ff.analysis.weekly_waivers import weekly_waivers
+from ff.analysis.lineup import game_locked
+from ff.analysis.news import attach_news_impacts
+from ff.analysis.weekly_waivers import weekly_waiver_shortlist, weekly_waivers
 from ff.analysis import (
     analyze_league_windows,
     analyze_trade,
@@ -111,7 +113,7 @@ from ff.contracts import (
     TeamPicks,
     TeamWindow,
 )
-from ff.contracts.models import PlayerComparison, WeeklyWaivers
+from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyWaivers
 from ff.core.config import Config, config_exists, keep_saved_settings, load_config, save_config
 from ff.news import review_players
 from ff.projections import ProjectionsClient
@@ -1199,8 +1201,13 @@ def plan() -> None:
     console.print("[bold]this week[/]")
     try:
         target = _prepare_weekly(ctx, None)
+        active_pids = _active_roster_pids(target)
+        weekly = ctx["weekly"]
+        if weekly is not None and active_pids:
+            weekly, _ = _with_weekly_news(weekly, active_pids, ctx["players_meta"], "start")
+            ctx["weekly"] = weekly
         lu = optimal_lineup(target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
-                            ctx["players_meta"], season=str(cfg.season), week=week, weekly=ctx["weekly"])
+                            ctx["players_meta"], season=str(cfg.season), week=week, weekly=weekly)
         empty = sum(p == "0" for p in target.starters)
         swaps = len({s.player_id for s in lu.slots if s.player_id} - set(target.starters))
         if empty or swaps:
@@ -1209,7 +1216,7 @@ def plan() -> None:
         else:
             console.print("  [green]lineup:[/] already optimal")
         for w in lu.warnings:
-            if w.startswith("IR lock:"):
+            if w.startswith("IR lock:") or "excluded by severe negative news" in w:
                 console.print(f"  [red]{w}[/]")
     except (ValueError, requests.RequestException) as e:
         console.print(f"  [dim]lineup check unavailable: {e}[/]")
@@ -2447,28 +2454,148 @@ def render_weekly_notes(lineup: Lineup, console: Console) -> None:
         console.print(warning, markup=False)
 
 
-def render_comparison(result: PlayerComparison, target: Any, ctx: dict, console: Console) -> None:
+def _active_roster_pids(roster: Roster) -> List[str]:
+    reserve = set(roster.reserve)
+    taxi = set(roster.taxi)
+    return [pid for pid in roster.player_ids if pid not in reserve and pid not in taxi]
+
+
+def _with_weekly_news(
+    weekly: WeeklyContext,
+    pids: Sequence[str],
+    players_meta: Dict[str, Any],
+    decision: Literal["start", "trade", "drop", "waiver", "lookup"],
+) -> Tuple[WeeklyContext, NewsReview]:
+    deduped = list(dict.fromkeys(pids))
+    news_rev = review_players(deduped, players_meta, decision)
+    return attach_news_impacts(weekly, news_rev), news_rev
+
+
+def _news_sentiment_tag(sentiment: Optional[str], *, blocked: bool = False) -> str:
+    if blocked:
+        return "BLOCKED"
+    if sentiment == "positive":
+        return "+"
+    if sentiment == "negative":
+        return "-"
+    return ""
+
+
+def _effective_starter_points(
+    pid: str,
+    raw_points: float,
+    weekly: Optional[WeeklyContext],
+    info_adj: Optional[float] = None,
+) -> Tuple[float, bool]:
+    if weekly is not None:
+        fact = weekly.players.get(pid)
+        impact = fact.news_impact if fact is not None else None
+        if fact is not None and impact is not None and not game_locked(fact, weekly):
+            if impact.block_weekly:
+                return 0.0, True
+            return round(raw_points * impact.multiplier, 2), False
+    if info_adj is not None:
+        return info_adj, False
+    return raw_points, False
+
+
+def render_comparison(
+    result: PlayerComparison,
+    target: Any,
+    ctx: dict,
+    console: Console,
+    *,
+    news_rev: Optional[NewsReview] = None,
+) -> None:
     console.print(result.recommendation, markup=False)
-    _render_table(console, "Start/sit comparison", ("start", "full-game projection", "availability", "whole-lineup total", "constraint"), (
-        (o.name, f"{o.projected_points:.2f}", o.availability,
-         f"{o.lineup.total:.2f}" if o.lineup else "-", o.reason or "other player sits") for o in result.options))
-    render_weekly_notes(result.baseline, console)
-    news_rev = review_players(
-        [o.player_id for o in result.options],
-        ctx["players_meta"],
-        "start",
+    weekly = ctx.get("weekly")
+
+    def _is_blocked(pid: str) -> bool:
+        if weekly is None:
+            return False
+        fact = weekly.players.get(pid)
+        return bool(
+            fact is not None
+            and not game_locked(fact, weekly)
+            and fact.news_impact is not None
+            and fact.news_impact.block_weekly
+        )
+
+    show_adj = any(
+        (o.adjusted_points is not None and o.adjusted_points != o.projected_points)
+        or (o.lineup is not None and o.lineup.adjusted_total != o.lineup.total)
+        or _is_blocked(o.player_id)
+        for o in result.options
     )
+    if show_adj:
+        headers: Tuple[str, ...] = ("start", "proj", "news-adj", "availability", "whole-lineup total", "constraint")
+        rows = []
+        for o in result.options:
+            blocked = _is_blocked(o.player_id)
+            tag = _news_sentiment_tag(o.news_sentiment, blocked=blocked)
+            if blocked:
+                adj_cell = "0.00 (BLOCKED)"
+            elif o.adjusted_points is not None:
+                adj_cell = f"{o.adjusted_points:.2f} ({tag})" if tag else f"{o.adjusted_points:.2f}"
+            else:
+                adj_cell = "-"
+            rows.append((
+                o.name,
+                f"{o.projected_points:.2f}",
+                adj_cell,
+                o.availability,
+                f"{o.lineup.adjusted_total:.2f}" if o.lineup else "-",
+                o.reason or "other player sits",
+            ))
+        _render_table(console, "Start/sit comparison", headers, rows)
+    else:
+        _render_table(console, "Start/sit comparison", ("start", "proj", "availability", "whole-lineup total", "constraint"), (
+            (o.name, f"{o.projected_points:.2f}", o.availability,
+             f"{o.lineup.total:.2f}" if o.lineup else "-", o.reason or "other player sits") for o in result.options))
+    render_weekly_notes(result.baseline, console)
+    if news_rev is None:
+        news_rev = review_players(
+            [o.player_id for o in result.options],
+            ctx["players_meta"],
+            "start",
+        )
     render_news_review(news_rev, console)
     run_qa("news_review", review=news_rev)
     report = run_qa("compare", result=result, target_roster=target, weekly=ctx["weekly"])
     render_qa_footer(report, console)
 
 
-def render_weekly_waivers(result: WeeklyWaivers, target: Any, ctx: dict, console: Console) -> None:
+def render_weekly_waivers(
+    result: WeeklyWaivers,
+    target: Any,
+    ctx: dict,
+    console: Console,
+    *,
+    news_rev: Optional[NewsReview] = None,
+) -> None:
+    if result.baseline.adjusted_total != result.baseline.total:
+        baseline_txt = f"baseline {result.baseline.adjusted_total:.2f} (raw {result.baseline.total:.2f})"
+    else:
+        baseline_txt = f"baseline {result.baseline.total:.2f}"
     console.print(f"Weekly waiver lineup improvement: {result.baseline.season} week {result.baseline.week}; "
-                  f"baseline {result.baseline.total:.2f}; {result.candidates_evaluated} candidates evaluated.")
-    _render_table(console, "Unrostered players by lineup gain", ("player", "pos", "projection", "lineup gain", "displaces"), (
-        (t.name, t.position, f"{t.projected_points:.2f}", f"+{t.lineup_gain:.2f}", ", ".join(t.displaced) or "-") for t in result.targets))
+                  f"{baseline_txt}; {result.candidates_evaluated} candidates evaluated.")
+    show_adj = any(
+        t.adjusted_points is not None and t.adjusted_points != t.projected_points
+        for t in result.targets
+    )
+    if show_adj:
+        rows = []
+        for t in result.targets:
+            tag = _news_sentiment_tag(t.news_sentiment)
+            if t.adjusted_points is not None:
+                adj_cell = f"{t.adjusted_points:.2f} ({tag})" if tag else f"{t.adjusted_points:.2f}"
+            else:
+                adj_cell = "-"
+            rows.append((t.name, t.position, f"{t.projected_points:.2f}", adj_cell, f"+{t.lineup_gain:.2f}", ", ".join(t.displaced) or "-"))
+        _render_table(console, "Unrostered players by lineup gain", ("player", "pos", "proj", "news-adj", "lineup gain", "displaces"), rows)
+    else:
+        _render_table(console, "Unrostered players by lineup gain", ("player", "pos", "proj", "lineup gain", "displaces"), (
+            (t.name, t.position, f"{t.projected_points:.2f}", f"+{t.lineup_gain:.2f}", ", ".join(t.displaced) or "-") for t in result.targets))
     for candidate in result.targets:
         kickoff = candidate.kickoff.strftime("%a %m-%d %H:%M UTC") if candidate.kickoff else "unverified"
         console.print(f"{candidate.name}: {candidate.availability}; kickoff {kickoff}.", markup=False)
@@ -2478,11 +2605,12 @@ def render_weekly_waivers(result: WeeklyWaivers, target: Any, ctx: dict, console
     render_weekly_notes(result.baseline, console)
     for warning in result.warnings:
         console.print(warning, markup=False)
-    news_rev = review_players(
-        [t.player_id for t in result.targets],
-        ctx["players_meta"],
-        "waiver",
-    )
+    if news_rev is None:
+        news_rev = review_players(
+            [t.player_id for t in result.targets],
+            ctx["players_meta"],
+            "waiver",
+        )
     render_news_review(news_rev, console)
     run_qa("news_review", review=news_rev)
     render_qa_footer(run_qa("weekly_waivers", result=result, target_roster=target, rosters=ctx["rosters"],
@@ -2509,10 +2637,19 @@ def waivers(
         ctx["weekly_candidates"] = True
         target = _prepare_weekly(ctx, None)
         trending_ids = {str(t["player_id"]) for t in _trending_adds(sc, limit)} if trending_only else None
+        shortlist = weekly_waiver_shortlist(
+            target, ctx["rosters"], ctx["projections"], ctx["scoring"],
+            ctx["roster_positions"], ctx["players_meta"], ctx["weekly"],
+            str(cfg.season), ctx["week"], position=position, limit=limit,
+            trending_ids=trending_ids,
+        )
+        news_pids = _active_roster_pids(target) + shortlist
+        updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], news_pids, ctx["players_meta"], "waiver")
+        ctx["weekly"] = updated_weekly
         result = weekly_waivers(target, ctx["rosters"], ctx["projections"], ctx["scoring"],
                                 ctx["roster_positions"], ctx["players_meta"], ctx["weekly"], str(cfg.season),
                                 ctx["week"], position=position, limit=limit, trending_ids=trending_ids)
-        render_weekly_waivers(result, target, ctx, console)
+        render_weekly_waivers(result, target, ctx, console, news_rev=news_rev)
         return
     book = _book(cfg, include_secondary=False)
     rosters = _league_rosters(cfg, sc)
@@ -2892,11 +3029,15 @@ def lineup(
               f"Try a different --week, or wait until they post.")
     players_meta = sc.players()
 
+    active_pids = _active_roster_pids(target)
+    news_rev: Optional[NewsReview] = None
     weekly = None
     if season == str(state.get("season")) and week == _current_week(state):
         if league.get("season_type", "regular") != "regular":
             _fail("Weekly advice supports regular-season leagues only.")
         weekly, players_meta = load_weekly(sc, cfg.league_id, target, season, week, league, players_meta)
+        if active_pids:
+            weekly, news_rev = _with_weekly_news(weekly, active_pids, players_meta, "start")
     else:
         console.print("Projection-only scenario: current injuries and game locks are not applied.")
     lu = optimal_lineup(target, proj, scoring, roster_positions, players_meta,
@@ -2905,26 +3046,9 @@ def lineup(
     for slot in lu.slots + lu.bench:
         if slot.player_id in info:
             info[slot.player_id]["points"] = slot.points
+            info[slot.player_id]["adjusted_points"] = slot.adjusted_points
 
-    console.print(Panel.fit(
-        f"[bold]{target.team_name}[/]   {season} week {week}   "
-        f"{'actual + remaining projections' if weekly else 'projected'} [bold cyan]{lu.total:g}[/]   [dim]({cfg.format.label()})[/]",
-        title="optimal lineup"))
-
-    t = Table()
-    for c in ("slot", "player", "pos", "points", "basis", "status"):
-        t.add_column(c, justify="right" if c == "points" else "left")
-    for s in lu.slots:
-        t.add_row(s.slot, s.name, s.position or "-", f"{s.points:g}", s.points_kind,
-                  ("LOCKED; " if s.locked else "") + s.availability)
-    console.print(t)
-    render_weekly_notes(lu, console)
-    if lu.unsupported_slots:
-        console.print(f"[bold yellow]note:[/] this league uses slots the optimizer "
-                      f"can't place optimally ({', '.join(sorted(set(lu.unsupported_slots)))}); "
-                      f"they're left out of the lineup above.")
-
-    # Compare the same actual/projected basis on both sides.
+    # Compute effective points for supported current starters so we know if any starter is blocked or adjusted.
     optimal_ids = {s.player_id for s in lu.slots if s.player_id}
     roster_positions = league.get("roster_positions") or []
     unsupported_set = set(lu.unsupported_slots or [])
@@ -2934,20 +3058,84 @@ def lineup(
             slot_name = roster_positions[idx] if idx < len(roster_positions) else None
             if slot_name not in unsupported_set:
                 supported_starters.append(p)
+    eff_pts: Dict[str, float] = {}
+    blocked_starters: Set[str] = set()
+    for p in supported_starters:
+        eff, is_blk = _effective_starter_points(
+            p, info[p]["points"], weekly, info[p].get("adjusted_points")
+        )
+        eff_pts[p] = eff
+        if is_blk:
+            blocked_starters.add(p)
+
+    show_adj = bool(blocked_starters) or any(
+        s.adjusted_points is not None and s.adjusted_points != s.points
+        for s in lu.slots
+    )
+    total_display = (
+        f"[bold cyan]{lu.adjusted_total:g}[/] [dim](raw {lu.total:g})[/]"
+        if lu.adjusted_total != lu.total
+        else f"[bold cyan]{lu.total:g}[/]"
+    )
+    console.print(Panel.fit(
+        f"[bold]{target.team_name}[/]   {season} week {week}   "
+        f"{'actual + remaining projections' if weekly else 'projected'} {total_display}   [dim]({cfg.format.label()})[/]",
+        title="optimal lineup"))
+
+    t = Table()
+    cols = ("slot", "player", "pos", "proj", "news-adj", "basis", "status") if show_adj else ("slot", "player", "pos", "proj", "basis", "status")
+    for c in cols:
+        t.add_column(c, justify="right" if c in ("proj", "news-adj") else "left")
+    for s in lu.slots:
+        status_str = ("LOCKED; " if s.locked else "") + s.availability
+        if show_adj:
+            tag = _news_sentiment_tag(s.news_sentiment)
+            if s.adjusted_points is not None:
+                adj_str = f"{s.adjusted_points:g} ({tag})" if tag else f"{s.adjusted_points:g}"
+            else:
+                adj_str = "-"
+            t.add_row(s.slot, s.name, s.position or "-", f"{s.points:g}", adj_str, s.points_kind, status_str)
+        else:
+            t.add_row(s.slot, s.name, s.position or "-", f"{s.points:g}", s.points_kind, status_str)
+    console.print(t)
+    render_weekly_notes(lu, console)
+    if lu.unsupported_slots:
+        console.print(f"[bold yellow]note:[/] this league uses slots the optimizer "
+                      f"can't place optimally ({', '.join(sorted(set(lu.unsupported_slots)))}); "
+                      f"they're left out of the lineup above.")
+
+    # Compare the same actual/projected basis on both sides, using effective adjusted totals.
     current = supported_starters
     if current:
-        current_total = round(sum(info[p]["points"] for p in current), 2)
+        current_raw = round(sum(info[p]["points"] for p in current), 2)
+        current_eff = round(sum(eff_pts[p] for p in current), 2)
         sit = [p for p in current if p not in optimal_ids]
         start = [s for s in lu.slots if s.player_id and s.player_id not in set(supported_starters)]
         if start or sit:
-            gain = round(lu.total - current_total, 2)
+            gain = round(lu.adjusted_total - current_eff, 2)
             gain_str = f"+{gain:g}" if gain >= 0 else f"{gain:g}"
+            raw_note = (
+                f" [dim](raw: {current_raw:g} -> {lu.total:g})[/]"
+                if (current_eff != current_raw or lu.adjusted_total != lu.total)
+                else ""
+            )
             console.print(f"[bold green]{gain_str} points[/] vs your current lineup "
-                          f"([dim]{current_total:g} -> {lu.total:g}[/]):")
+                          f"([dim]{current_eff:g} -> {lu.adjusted_total:g}[/]){raw_note}:")
             for s in start:
-                console.print(f"  [green]START[/] {s.name} ({s.points:g}) in {s.slot}")
+                pts_txt = (
+                    f"{s.adjusted_points:g} adj, {s.points:g} raw"
+                    if (s.adjusted_points is not None and s.adjusted_points != s.points)
+                    else f"{s.points:g}"
+                )
+                console.print(f"  [green]START[/] {s.name} ({pts_txt}) in {s.slot}")
             for p in sit:
-                console.print(f"  [red]SIT[/]   {info[p]['name']} ({info[p]['points']:g})")
+                if p in blocked_starters:
+                    pts_txt = f"0 BLOCKED; {info[p]['points']:g} raw"
+                elif eff_pts[p] != info[p]["points"]:
+                    pts_txt = f"{eff_pts[p]:g} adj, {info[p]['points']:g} raw"
+                else:
+                    pts_txt = f"{info[p]['points']:g}"
+                console.print(f"  [red]SIT[/]   {info[p]['name']} ({pts_txt})")
         else:
             if weekly and [s.player_id or "0" for s in lu.slots] != target.starters:
                 console.print("Selected starters are unchanged; use the slot assignments above to preserve late-game flexibility.")
@@ -2957,12 +3145,9 @@ def lineup(
     if lu.bench:
         top_bench = ", ".join(f"{b.name} ({b.points:g})" for b in lu.bench[:5])
         console.print(f"[dim]bench: {top_bench}[/]")
-    active_pids = [
-        pid for pid in target.player_ids
-        if pid not in set(target.reserve) and pid not in set(target.taxi)
-    ]
     if active_pids:
-        news_rev = review_players(active_pids, players_meta, "start")
+        if news_rev is None:
+            news_rev = review_players(active_pids, players_meta, "start")
         render_news_review(news_rev, console)
         run_qa("news_review", review=news_rev)
     qa_rep = run_qa("lineup", lineup=lu, target_roster=target, scoring=scoring, weekly=weekly)
@@ -2981,9 +3166,14 @@ def compare(
     ctx = _analysis_ctx(cfg, sc, include_secondary=False)
     ids = [resolve_player(p, ctx["players_meta"]) for p in (player_a, player_b)]
     target = _prepare_weekly(ctx, team)
+    if any(pid not in target.player_ids for pid in ids):
+        raise ValueError("Start/sit comparisons require both players on the selected roster")
+    news_pids = list(dict.fromkeys(_active_roster_pids(target) + ids))
+    updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], news_pids, ctx["players_meta"], "start")
+    ctx["weekly"] = updated_weekly
     result = compare_players(ids, target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
                              ctx["players_meta"], ctx["weekly"], str(cfg.season), ctx["week"])
-    render_comparison(result, target, ctx, console)
+    render_comparison(result, target, ctx, console, news_rev=news_rev)
 
 
 # --- draft ---------------------------------------------------------------

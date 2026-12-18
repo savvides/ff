@@ -4,7 +4,7 @@ import pytest
 
 from ff.analysis.compare import compare_players, resolve_player
 from ff.contracts import Roster
-from ff.contracts.models import WeeklyContext, WeeklyPlayer
+from ff.contracts.models import NewsImpact, WeeklyContext, WeeklyPlayer
 
 META = {"a": {"full_name": "Nico Collins", "position": "WR"},
         "b": {"full_name": "Cooper Kupp", "position": "WR"},
@@ -90,3 +90,84 @@ def test_resolve_player_prefers_active_over_inactive_and_keeps_active_ties_ambig
     }
     assert resolve_player("Andrew Luck", meta_unique_inactive) == "9991"
     assert resolve_player("9991", meta_unique_inactive) == "9991"
+
+
+def test_compare_players_uses_adjusted_total_and_surfaces_news_block():
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    roster = Roster(roster_id=1, player_ids=["a", "b", "c"], starters=["a"])
+    projections = {"a": {"rec": 10}, "b": {"rec": 9}, "c": {"rec": 5}}
+
+    # Case 1: Option A blocked by severe negative news
+    blocked_weekly = WeeklyContext(
+        as_of=now,
+        players={
+            "a": WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=now + timedelta(hours=1),
+                news_impact=NewsImpact(
+                    sentiment="negative",
+                    block_weekly=True,
+                    multiplier=0.0,
+                    reason="ruled out",
+                    headline="Nico Collins ruled out",
+                    source="rules",
+                ),
+            ),
+            "b": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=1)),
+            "c": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=1)),
+        },
+    )
+    blocked = compare_players(
+        ["a", "b"], roster, projections, {"rec": 1}, ["WR", "BN", "BN"], META, blocked_weekly, "2026", 3
+    )
+    opt_a, opt_b = blocked.options
+    assert opt_a.lineup is None
+    assert opt_a.reason is not None and "news" in opt_a.reason.lower()
+    assert opt_a.projected_points == 10.0
+    assert opt_a.adjusted_points == 0.0
+    assert opt_a.news_sentiment == "negative"
+    assert opt_a.news_note == "ruled out"
+    assert opt_b.lineup is not None
+    assert "Start Cooper Kupp" in blocked.recommendation
+
+    # Case 2: Close unblocked pair picks higher adjusted_total while preserving raw projected_points
+    adj_weekly = WeeklyContext(
+        as_of=now,
+        players={
+            "a": WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=now + timedelta(hours=1),
+                news_impact=NewsImpact(
+                    sentiment="negative",
+                    block_weekly=False,
+                    multiplier=0.8,
+                    reason="limited snaps",
+                    headline="Nico Collins limited snaps",
+                    source="rules",
+                ),
+            ),
+            "b": WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=now + timedelta(hours=1),
+                news_impact=NewsImpact(
+                    sentiment="positive",
+                    block_weekly=False,
+                    multiplier=1.1,
+                    reason="target boost",
+                    headline="Cooper Kupp sees more targets",
+                    source="rules",
+                ),
+            ),
+            "c": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=1)),
+        },
+    )
+    adj = compare_players(
+        ["a", "b"], roster, projections, {"rec": 1}, ["WR", "BN", "BN"], META, adj_weekly, "2026", 3
+    )
+    assert adj.options[0].projected_points == 10.0
+    assert adj.options[0].adjusted_points == 8.0
+    assert adj.options[1].projected_points == 9.0
+    assert adj.options[1].adjusted_points == 9.9
+    assert adj.difference == 1.9
+    assert "Start Cooper Kupp" in adj.recommendation
+    assert "+1.90" in adj.recommendation

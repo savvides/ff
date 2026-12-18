@@ -1085,3 +1085,93 @@ def test_dispatcher_get_picks_degrades_gracefully_on_missing_or_failing_matchups
         picks_out = dispatch_tool("get_picks", {"team": "T1"}, lazy)
         assert picks_out[0]["roster_id"] == 1
         assert all(p["tier"] == "late" for p in picks_out[0]["picks"] if p["season"] == "2027")
+
+
+def test_dispatcher_weekly_tools_fetch_news_once_before_decisions(monkeypatch) -> None:
+    from datetime import datetime, timedelta, timezone
+    from ff.contracts import NewsImpact, NewsReview, PlayerNewsBrief, Roster, WeeklyContext, WeeklyPlayer
+    import ff.services.llm.dispatcher as dispatcher
+
+    now = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
+    kickoff = now + timedelta(days=3)
+    weekly = WeeklyContext(
+        as_of=now,
+        players={
+            "p1": WeeklyPlayer(kickoff=kickoff, game_status="scheduled", injury_status=None, source="sleeper"),
+            "p2": WeeklyPlayer(kickoff=kickoff, game_status="scheduled", injury_status=None, source="sleeper"),
+            "fa1": WeeklyPlayer(kickoff=kickoff, game_status="scheduled", injury_status=None, source="sleeper"),
+        },
+    )
+    meta = {
+        "p1": {"full_name": "Starter One", "position": "WR", "team": "KC", "active": True},
+        "p2": {"full_name": "Bench Two", "position": "WR", "team": "BUF", "active": True},
+        "fa1": {"full_name": "Waiver Blocked", "position": "WR", "team": "SEA", "active": True},
+    }
+    projections = {"p1": {"rec": 10}, "p2": {"rec": 12}, "fa1": {"rec": 25}}
+    scoring = {"rec": 1.0}
+    roster = Roster(roster_id=1, owner_id="u1", team_name="Mine", player_ids=["p1", "p2"], starters=["p1"])
+
+    calls = []
+
+    def fake_review(player_ids, players_meta, decision, **kwargs):
+        calls.append((list(player_ids), decision))
+        return NewsReview(
+            as_of=now,
+            decision=decision,
+            briefs=[
+                PlayerNewsBrief(
+                    player_id="p1",
+                    player_name="Starter One",
+                    impact=NewsImpact(sentiment="positive", block_weekly=False, multiplier=1.1, reason="Role up", source="rules"),
+                ),
+                PlayerNewsBrief(
+                    player_id="p2",
+                    player_name="Bench Two",
+                    impact=NewsImpact(sentiment="negative", block_weekly=True, multiplier=0.0, reason="Ruled out", source="rules"),
+                ),
+                PlayerNewsBrief(
+                    player_id="fa1",
+                    player_name="Waiver Blocked",
+                    impact=NewsImpact(sentiment="negative", block_weekly=True, multiplier=0.0, reason="IR", source="rules"),
+                ),
+            ],
+        )
+
+    monkeypatch.setattr(dispatcher, "review_players", fake_review)
+
+    def make_ctx():
+        return {
+            "rosters": [roster],
+            "players_meta": meta,
+            "projections": projections,
+            "scoring": scoring,
+            "roster_positions": ["WR"],
+            "weekly": weekly,
+            "season": "2026",
+            "week": 1,
+        }
+
+    # 1. get_lineup
+    calls.clear()
+    lu_out = dispatcher.dispatch_tool("get_lineup", {"team": "Mine"}, make_ctx())
+    assert len(calls) == 1
+    assert lu_out["slots"][0]["player_id"] == "p1"
+    assert lu_out["slots"][0]["adjusted_points"] == 11.0
+    assert "news_review" in lu_out
+
+    # 2. get_weekly_waivers
+    calls.clear()
+    wv_out = dispatcher.dispatch_tool("get_weekly_waivers", {"team": "Mine"}, make_ctx())
+    assert len(calls) == 1
+    assert "fa1" in calls[0][0]
+    assert all(t["player_id"] != "fa1" for t in wv_out["targets"])
+    assert "news_review" in wv_out
+
+    # 3. get_player_comparison
+    calls.clear()
+    cmp_out = dispatcher.dispatch_tool("get_player_comparison", {"team": "Mine", "player_ids": ["p1", "p2"]}, make_ctx())
+    assert len(calls) == 1
+    assert cmp_out["options"][0]["adjusted_points"] == 11.0
+    assert "Excluded by severe negative news" in (cmp_out["options"][1]["reason"] or "")
+    assert "news_review" in cmp_out
+

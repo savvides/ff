@@ -138,6 +138,8 @@ def optimal_lineup(roster: Roster, projections: Dict[str, Dict[str, Any]],
     inactive = set(roster.taxi) | set(roster.reserve) | (exclude or set())
     frozen: Dict[int, Optional[str]] = {}
     locked: set = set()
+    effective_points: Dict[str, float] = {pid: d["points"] for pid, d in info.items()}
+    has_news_adjustment = False
     if weekly:
         if weekly.as_of.tzinfo is None:
             raise ValueError("Weekly clock must include a timezone")
@@ -163,12 +165,23 @@ def optimal_lineup(roster: Roster, projections: Dict[str, Dict[str, Any]],
                 warnings.append(f"{info[pid]['name']}: no projection; not recommended for an open slot.")
             if is_locked:
                 info[pid]["points"] = fact.actual if fact.actual is not None else 0.0
+                effective_points[pid] = info[pid]["points"]
                 if fact.actual is None:
                     warnings.append(f"{info[pid]['name']}: actual points unavailable; displayed as zero, total incomplete.")
+            elif fact.news_impact is not None:
+                impact = fact.news_impact
+                if impact.block_weekly or impact.multiplier != 1.0:
+                    has_news_adjustment = True
+                if impact.block_weekly:
+                    inactive.add(pid)
+                    warnings.append(
+                        f"{info[pid]['name']}: excluded by severe negative news ({impact.reason}) — {impact.headline}"
+                    )
+                effective_points[pid] = round(info[pid]["points"] * impact.multiplier, 2)
 
     eligible = {pid: d for pid, d in info.items() if pid not in inactive}
     positions = {pid: d["position"] for pid, d in eligible.items()}
-    scores = {pid: d["points"] for pid, d in eligible.items()}
+    scores = {pid: effective_points[pid] for pid in eligible}
 
     def assign(fixed: Dict[int, Optional[str]]) -> Dict[int, Optional[str]]:
         open_indices = [i for i in range(len(starting)) if i not in fixed]
@@ -184,7 +197,7 @@ def optimal_lineup(roster: Roster, projections: Dict[str, Dict[str, Any]],
         if not choices:
             raise ValueError("Requested player has no legal starting slot")
         chosen = max(choices, key=lambda c: (sum(p is not None for p in c.values()),
-                                             sum(info[p]["points"] for p in c.values() if p)))
+                                             sum(effective_points[p] for p in c.values() if p)))
     else:
         chosen = assign(frozen)
 
@@ -217,16 +230,32 @@ def optimal_lineup(roster: Roster, projections: Dict[str, Dict[str, Any]],
             name=d["name"] if d else "(empty)",
             position=d["position"] if d else None,
             points=d["points"] if d else 0.0,
-            **_slot_facts(pid, weekly, locked),
+            **_slot_facts(pid, weekly, locked, d["points"] if d else None),
         ))
 
     bench = [
         LineupSlot(slot="BN", player_id=pid, name=d["name"],
                    position=d["position"], points=d["points"],
-                   **_slot_facts(pid, weekly, locked))
+                   **_slot_facts(pid, weekly, locked, d["points"]))
         for pid, d in sorted(info.items(), key=lambda kv: kv[1]["points"], reverse=True)
         if pid not in used
     ]
+    if weekly and has_news_adjustment and contingencies:
+        raw_weekly = weekly.model_copy(
+            update={"players": {p: f.model_copy(update={"news_impact": None}) for p, f in weekly.players.items()}}
+        )
+        raw_lineup = optimal_lineup(
+            roster, projections, scoring, roster_positions, players_meta,
+            season, week, weekly=raw_weekly, required_start=required_start,
+            exclude=exclude, contingencies=False,
+        )
+        raw_used = {s.player_id for s in raw_lineup.slots if s.player_id is not None}
+        if used != raw_used:
+            added = [info[p]["name"] for p in sorted(used - raw_used)]
+            removed = [info[p]["name"] for p in sorted(raw_used - used)]
+            warnings.append(
+                f"News adjustment: started {', '.join(added) or 'none'} over {', '.join(removed) or 'none'}."
+            )
     if weekly and contingencies:
         for index, entry in enumerate(slots):
             if index in frozen or entry.locked or entry.availability.lower() not in {"questionable", "doubtful"}:
@@ -251,7 +280,9 @@ UNAVAILABLE = {"out", "ir", "injured reserve", "suspended", "sus", "pup", "physi
 
 
 def unavailable(fact: WeeklyPlayer) -> bool:
-    return (fact.injury_status or "").lower() in UNAVAILABLE
+    return (fact.injury_status or "").lower() in UNAVAILABLE or bool(
+        fact.news_impact and fact.news_impact.block_weekly
+    )
 
 
 def game_locked(fact: WeeklyPlayer, weekly: WeeklyContext) -> bool:
@@ -260,7 +291,8 @@ def game_locked(fact: WeeklyPlayer, weekly: WeeklyContext) -> bool:
         and fact.kickoff.tzinfo is not None and fact.kickoff <= weekly.as_of)
 
 
-def _slot_facts(pid: Optional[str], weekly: Optional[WeeklyContext], locked: set) -> Dict[str, Any]:
+def _slot_facts(pid: Optional[str], weekly: Optional[WeeklyContext], locked: set,
+                raw_points: Optional[float] = None) -> Dict[str, Any]:
     if not weekly or not pid:
         return {}
     fact = weekly.players.get(pid, WeeklyPlayer())
@@ -269,6 +301,20 @@ def _slot_facts(pid: Optional[str], weekly: Optional[WeeklyContext], locked: set
         kind = "actual" if fact.game_status == "final" else "actual so far"
         if fact.actual is None:
             kind = "actual unavailable"
-    return {"locked": pid in locked, "availability": fact.injury_status or (
-        "no injury designation" if fact.source or fact.game_status != "unknown" else "unverified"),
-        "points_kind": kind, "kickoff": fact.kickoff}
+    facts: Dict[str, Any] = {
+        "locked": pid in locked,
+        "availability": fact.injury_status or (
+            "no injury designation" if fact.source or fact.game_status != "unknown" else "unverified"
+        ),
+        "points_kind": kind,
+        "kickoff": fact.kickoff,
+    }
+    if pid not in locked and fact.news_impact is not None:
+        impact = fact.news_impact
+        if impact.block_weekly:
+            facts["adjusted_points"] = 0.0
+        elif raw_points is not None:
+            facts["adjusted_points"] = round(raw_points * impact.multiplier, 2)
+        facts["news_sentiment"] = impact.sentiment
+        facts["news_note"] = impact.reason or impact.headline or None
+    return facts

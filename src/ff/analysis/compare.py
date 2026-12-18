@@ -5,7 +5,7 @@ import re
 import unicodedata
 from typing import Any, Dict, List
 
-from ff.analysis.lineup import optimal_lineup, project_points
+from ff.analysis.lineup import game_locked, optimal_lineup, project_points
 from ff.contracts import Roster
 from ff.contracts.models import ComparisonOption, PlayerComparison, WeeklyContext
 
@@ -66,19 +66,30 @@ def compare_players(player_ids: List[str], roster: Roster, projections: dict,
         row = meta.get(pid, {})
         name = row.get("full_name") or " ".join(filter(None, [row.get("first_name"), row.get("last_name")])) or pid
         fact = weekly.players.get(pid)
-        option = ComparisonOption(player_id=pid, name=name,
-                                  projected_points=project_points(projections.get(pid, {}), scoring),
-                                  availability=(fact.injury_status or "no injury designation") if fact else "unverified")
-        try:
-            option.lineup = optimal_lineup(roster, projections, scoring, roster_positions, meta,
-                                           season, week, weekly=weekly, required_start=pid, exclude={other}, contingencies=False)
-        except ValueError as exc:
-            option.reason = str(exc)
+        raw_proj = project_points(projections.get(pid, {}), scoring)
+        impact = fact.news_impact if fact is not None else None
+        option = ComparisonOption(
+            player_id=pid,
+            name=name,
+            projected_points=raw_proj,
+            availability=(fact.injury_status or "no injury designation") if fact else "unverified",
+            adjusted_points=round(raw_proj * impact.multiplier, 2) if impact is not None else None,
+            news_sentiment=impact.sentiment if impact is not None else None,
+            news_note=(impact.reason or impact.headline or None) if impact is not None else None,
+        )
+        if fact is not None and not game_locked(fact, weekly) and impact is not None and impact.block_weekly:
+            option.reason = f"Excluded by severe negative news ({impact.reason}): {impact.headline}"
+        else:
+            try:
+                option.lineup = optimal_lineup(roster, projections, scoring, roster_positions, meta,
+                                               season, week, weekly=weekly, required_start=pid, exclude={other}, contingencies=False)
+            except ValueError as exc:
+                option.reason = str(exc)
         options.append(option)
     both = set(player_ids) <= {s.player_id for s in baseline.slots}
     legal = [o for o in options if o.lineup is not None]
-    winner = max(legal, key=lambda o: o.lineup.total if o.lineup else float("-inf")) if legal else None
-    totals = [o.lineup.total for o in legal if o.lineup is not None]
+    winner = max(legal, key=lambda o: o.lineup.adjusted_total if o.lineup else float("-inf")) if legal else None
+    totals = [o.lineup.adjusted_total for o in legal if o.lineup is not None]
     difference = round(abs(totals[0] - totals[1]), 2) if len(totals) == 2 else None
     if both:
         recommendation = "Both players belong in the best available lineup. The table shows the cost of sitting either one."

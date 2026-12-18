@@ -153,3 +153,163 @@ def test_bye_and_non_playing_tags_never_start():
     meta = _meta(qb1="QB", bye="QB", na="QB", dnr="QB", cov="QB")
     lu = optimal_lineup(roster, proj, SCORING, ["QB", "BN"], meta, weekly=weekly)
     assert {s.player_id for s in lu.slots} == {"qb1"}
+
+
+def test_optimal_lineup_blocks_unlocked_severe_negative_news():
+    from datetime import datetime, timedelta, timezone
+
+    from ff.contracts.models import NewsImpact, WeeklyContext, WeeklyPlayer
+
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    later = now + timedelta(days=1)
+    roster = Roster(roster_id=1, player_ids=["rb1", "rb2"], starters=["rb1"])
+    proj = {
+        "rb1": {"rush_yd": 120},  # 12.0
+        "rb2": {"rush_yd": 60},   # 6.0
+    }
+    weekly = WeeklyContext(as_of=now, players={
+        "rb1": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=later,
+            news_impact=NewsImpact(
+                sentiment="negative",
+                block_weekly=True,
+                multiplier=1.0,
+                reason="ruled out with hamstring injury",
+                headline="RB1 out for Week 4",
+                source="rules",
+            ),
+        ),
+        "rb2": WeeklyPlayer(game_status="scheduled", kickoff=later),
+    })
+    meta = _meta(rb1="RB", rb2="RB")
+    lu = optimal_lineup(roster, proj, SCORING, ["RB", "BN"], meta, weekly=weekly)
+
+    assert [s.player_id for s in lu.slots] == ["rb2"]
+    assert any("rb1" in w.lower() and "hamstring" in w.lower() for w in lu.warnings)
+
+
+def test_optimal_lineup_flips_close_call_on_moderate_news_and_keeps_raw_points():
+    from datetime import datetime, timedelta, timezone
+
+    from ff.contracts.models import NewsImpact, WeeklyContext, WeeklyPlayer
+
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    later = now + timedelta(days=1)
+    roster = Roster(roster_id=1, player_ids=["wr1", "wr2"], starters=["wr1"])
+    proj = {
+        "wr1": {"rec": 4, "rec_yd": 80},  # 10.0
+        "wr2": {"rec": 4, "rec_yd": 70},  # 9.0
+    }
+    weekly = WeeklyContext(as_of=now, players={
+        "wr1": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=later,
+            news_impact=NewsImpact(
+                sentiment="negative",
+                multiplier=0.90,
+                reason="limited in practice",
+                headline="WR1 limited Friday",
+                source="rules",
+            ),
+        ),
+        "wr2": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=later,
+            news_impact=NewsImpact(
+                sentiment="positive",
+                multiplier=1.08,
+                reason="full practice, WR1 out",
+                headline="WR2 expected to see expanded role",
+                source="rules",
+            ),
+        ),
+    })
+    meta = _meta(wr1="WR", wr2="WR")
+    lu = optimal_lineup(roster, proj, SCORING, ["WR", "BN"], meta, weekly=weekly)
+
+    assert len(lu.slots) == 1
+    slot = lu.slots[0]
+    assert slot.player_id == "wr2"
+    assert slot.points == 9.0
+    assert slot.adjusted_points == 9.72
+    assert slot.news_sentiment == "positive"
+    assert slot.news_note == "full practice, WR1 out"
+    assert lu.total == 9.0
+    assert lu.adjusted_total == 9.72
+    assert any(w.startswith("News adjustment:") for w in lu.warnings)
+
+
+def test_optimal_lineup_keeps_locked_starter_frozen_despite_severe_negative_news():
+    from datetime import datetime, timedelta, timezone
+
+    from ff.contracts.models import NewsImpact, WeeklyContext, WeeklyPlayer
+
+    now = datetime(2026, 9, 27, 18, 0, tzinfo=timezone.utc)
+    earlier = now - timedelta(hours=1)
+    later = now + timedelta(days=1)
+    roster = Roster(roster_id=1, player_ids=["rb1", "rb2"], starters=["rb1"])
+    proj = {
+        "rb1": {"rush_yd": 120},
+        "rb2": {"rush_yd": 150},
+    }
+    weekly = WeeklyContext(as_of=now, players={
+        "rb1": WeeklyPlayer(
+            game_status="live",
+            kickoff=earlier,
+            actual=4.5,
+            news_impact=NewsImpact(
+                sentiment="negative",
+                block_weekly=True,
+                multiplier=0.80,
+                reason="exited game with knee injury",
+                headline="RB1 left game",
+                source="rules",
+            ),
+        ),
+        "rb2": WeeklyPlayer(game_status="scheduled", kickoff=later),
+    })
+    meta = _meta(rb1="RB", rb2="RB")
+    lu = optimal_lineup(roster, proj, SCORING, ["RB", "BN"], meta, weekly=weekly)
+
+    slot = lu.slots[0]
+    assert slot.player_id == "rb1"
+    assert slot.locked is True
+    assert slot.points == 4.5
+    assert slot.adjusted_points is None
+    assert not any("excluded by severe negative news" in w for w in lu.warnings)
+
+
+def test_slot_facts_forces_zero_adjusted_points_when_blocked_and_skips_news_diff_without_contingencies():
+    from datetime import datetime, timedelta, timezone
+
+    from ff.contracts.models import NewsImpact, WeeklyContext, WeeklyPlayer
+
+    now = datetime(2026, 9, 27, 12, 0, tzinfo=timezone.utc)
+    later = now + timedelta(hours=4)
+    roster = Roster(roster_id=1, player_ids=["wr1", "wr2"], starters=["wr1"])
+    proj = {"wr1": {"rec_yd": 120}, "wr2": {"rec_yd": 90}}
+    weekly = WeeklyContext(as_of=now, players={
+        "wr1": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=later,
+            news_impact=NewsImpact(
+                sentiment="negative",
+                block_weekly=True,
+                multiplier=0.80,
+                reason="ruled out",
+                headline="WR1 ruled out",
+                source="rules",
+            ),
+        ),
+        "wr2": WeeklyPlayer(game_status="scheduled", kickoff=later),
+    })
+    meta = _meta(wr1="WR", wr2="WR")
+    lu_no_cont = optimal_lineup(roster, proj, SCORING, ["WR", "BN"], meta, weekly=weekly, contingencies=False)
+    blocked_bench = next(b for b in lu_no_cont.bench if b.player_id == "wr1")
+    assert blocked_bench.adjusted_points == 0.0
+    assert not any(w.startswith("News adjustment:") for w in lu_no_cont.warnings)
+
+    lu_with_cont = optimal_lineup(roster, proj, SCORING, ["WR", "BN"], meta, weekly=weekly, contingencies=True)
+    assert any(w.startswith("News adjustment:") for w in lu_with_cont.warnings)
+

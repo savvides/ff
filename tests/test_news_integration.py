@@ -606,3 +606,241 @@ def test_all_remaining_cli_decision_commands_invoke_news_review(
     assert rc == 0
     assert calls and calls[-1][0] == "trade"
     assert "7564" in calls[-1][1]
+
+
+def test_compare_and_dispatcher_validate_roster_and_fetch_active_roster_news(
+    monkeypatch, book, league, players_meta
+):
+    import pytest
+
+    from ff.contracts import ComparisonOption, Lineup, LineupSlot, Roster
+    from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyPlayer
+    from ff.services.llm.dispatcher import dispatch_tool
+
+    meta = {
+        **players_meta,
+        "1111": {"full_name": "Teammate WR", "position": "WR", "team": "BUF"},
+    }
+    roster = Roster(roster_id=1, owner_id="userA", team_name="Dynasty Warriors", player_ids=["7564", "9221", "1111"])
+    weekly = WeeklyContext(
+        as_of=datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc),
+        players={
+            pid: WeeklyPlayer(game_status="scheduled", kickoff=datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc))
+            for pid in ("7564", "9221", "1111", "4984")
+        },
+    )
+    projections = {
+        "7564": {"rec": 5.0, "rec_yd": 60.0},
+        "9221": {"rec": 5.0, "rec_yd": 55.0},
+        "1111": {"rec": 5.0, "rec_yd": 50.0},
+    }
+    cfg = Config(
+        league_id=league["league_id"],
+        user_id="userA",
+        user_name="alice",
+        season="2026",
+        format=Format(superflex=True, ppr=1.0, num_teams=12, is_dynasty=True),
+    )
+
+    reviewed_calls = []
+
+    def _spy_review(pids, pmeta, decision, **kwargs):
+        reviewed_calls.append((decision, list(pids)))
+        return NewsReview(decision=decision, as_of=weekly.as_of, briefs=[], degraded_feeds=[], warnings=[])
+
+    # 1. Dispatcher validates roster membership and fetches active_pids + player_ids
+    monkeypatch.setattr("ff.services.llm.dispatcher.review_players", _spy_review)
+    ctx = {
+        "config": cfg,
+        "rosters": [roster],
+        "value_book": book,
+        "players_meta": meta,
+        "roster_positions": ["WR", "WR", "BN"],
+        "projections": projections,
+        "scoring": {"rec": 1.0, "rec_yd": 0.1},
+        "weekly": weekly,
+        "weekly_team": None,
+        "season": "2026",
+        "week": 12,
+    }
+    with pytest.raises(ValueError, match="selected roster"):
+        dispatch_tool("get_player_comparison", {"player_ids": ["7564", "4984"]}, ctx)
+    assert not reviewed_calls
+
+    dispatch_tool("get_player_comparison", {"player_ids": ["7564", "9221"]}, ctx)
+    assert reviewed_calls and set(reviewed_calls[-1][1]) == {"7564", "9221", "1111"}
+
+    # 2. CLI compare validates roster membership and fetches active_pids + player_ids
+    class _StubSleeper:
+        def league(self, lid, **kwargs):
+            return {**league, "roster_positions": ["WR", "WR", "BN"]}
+
+        def users(self, lid, **kwargs):
+            return [{"user_id": "userA", "display_name": "alice", "metadata": {"team_name": "Dynasty Warriors"}}]
+
+        def league_users(self, lid, **kwargs):
+            return self.users(lid)
+
+        def rosters(self, lid, **kwargs):
+            return [{"roster_id": 1, "owner_id": "userA", "players": ["7564", "9221", "1111"], "starters": ["7564", "9221"]}]
+
+        def players(self, fresh=False):
+            return meta
+
+        def state(self, fresh=False):
+            return {"season": "2026", "week": 12, "leg": 12, "season_type": "regular"}
+
+        def traded_picks(self, lid):
+            return []
+
+        def matchups(self, lid, week, **kwargs):
+            return []
+
+    monkeypatch.setattr("ff.cli._load", lambda: (cfg, _StubSleeper()))
+    monkeypatch.setattr("ff.cli._book", lambda *a, **k: book)
+    monkeypatch.setattr("ff.cli.load_weekly", lambda *a, **k: (weekly, meta))
+    monkeypatch.setattr("ff.cli.ProjectionsClient.week", lambda *a, **k: projections)
+    monkeypatch.setattr("ff.cli.review_players", _spy_review)
+    monkeypatch.setattr("ff.cli.console", Console(width=200))
+
+    reviewed_calls.clear()
+    runner = CliRunner()
+    res_bad = runner.invoke(app, ["compare", "7564", "4984"])
+    assert res_bad.exit_code != 0
+    assert not reviewed_calls
+
+    res_ok = runner.invoke(app, ["compare", "7564", "9221"])
+    assert res_ok.exit_code == 0, res_ok.stdout
+    assert reviewed_calls and set(reviewed_calls[-1][1]) == {"7564", "9221", "1111"}
+
+    # 3. render_comparison shows news-adj column when teammate causes adjusted_total != total
+    from io import StringIO
+
+    from ff.cli import render_comparison
+
+    teammate_lu = Lineup(
+        slots=[
+            LineupSlot(slot="WR", player_id="7564", name="Ja'Marr Chase", position="WR", points=11.0),
+            LineupSlot(
+                slot="WR",
+                player_id="1111",
+                name="Teammate WR",
+                position="WR",
+                points=10.0,
+                adjusted_points=8.0,
+                news_sentiment="negative",
+            ),
+        ],
+        bench=[],
+        season="2026",
+        week=12,
+    )
+    cmp_res = PlayerComparison(
+        baseline=teammate_lu,
+        options=[
+            ComparisonOption(
+                player_id="7564",
+                name="Ja'Marr Chase",
+                projected_points=11.0,
+                availability="no injury designation",
+                lineup=teammate_lu,
+            ),
+            ComparisonOption(
+                player_id="9221",
+                name="Jahmyr Gibbs",
+                projected_points=10.5,
+                availability="no injury designation",
+                lineup=teammate_lu.model_copy(
+                    update={"slots": [teammate_lu.slots[0].model_copy(update={"player_id": "9221", "name": "Jahmyr Gibbs", "points": 10.5}), teammate_lu.slots[1]]}
+                ),
+            ),
+        ],
+        recommendation="Start Ja'Marr Chase: +0.50 lineup points.",
+        difference=0.5,
+    )
+    buf = StringIO()
+    con = Console(file=buf, width=200)
+    render_comparison(
+        cmp_res,
+        roster,
+        {"weekly": weekly, "players_meta": meta},
+        con,
+        news_rev=NewsReview(decision="start", as_of=weekly.as_of, briefs=[], degraded_feeds=[], warnings=[]),
+    )
+    out = buf.getvalue()
+    assert "news-adj" in out
+    assert f"{teammate_lu.adjusted_total:.2f}" in out
+
+
+def test_plan_surfaces_severe_negative_news_exclusion_warning(
+    monkeypatch, book, league, players_meta
+):
+    from ff.contracts import NewsImpact, WeeklyContext, WeeklyPlayer
+
+    cfg = Config(
+        league_id=league["league_id"],
+        user_id="userA",
+        user_name="alice",
+        season="2026",
+        format=Format(superflex=True, ppr=1.0, num_teams=12, is_dynasty=True),
+    )
+    weekly = WeeklyContext(
+        as_of=datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc),
+        players={
+            "7564": WeeklyPlayer(
+                game_status="scheduled",
+                kickoff=datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc),
+                news_impact=NewsImpact(
+                    sentiment="negative",
+                    block_weekly=True,
+                    multiplier=0.0,
+                    reason="INJURY: ruled out",
+                    headline="Chase ruled out",
+                    source="rules",
+                ),
+            ),
+            "9221": WeeklyPlayer(game_status="scheduled", kickoff=datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc)),
+        },
+    )
+
+    class _StubSleeper:
+        def league(self, lid, **kwargs):
+            return {**league, "roster_positions": ["WR", "RB", "BN"]}
+
+        def users(self, lid, **kwargs):
+            return [{"user_id": "userA", "display_name": "alice", "metadata": {"team_name": "Dynasty Warriors"}}]
+
+        def league_users(self, lid, **kwargs):
+            return self.users(lid)
+
+        def rosters(self, lid, **kwargs):
+            return [{"roster_id": 1, "owner_id": "userA", "players": ["7564", "9221"], "starters": ["7564", "9221"]}]
+
+        def drafts(self, lid):
+            return []
+
+        def players(self, fresh=False):
+            return players_meta
+
+        def state(self, fresh=False):
+            return {"season": "2026", "week": 12, "leg": 12, "season_type": "regular"}
+
+        def traded_picks(self, lid):
+            return []
+
+        def matchups(self, lid, week, **kwargs):
+            return []
+
+    def _mock_with_news(w, pids, meta, decision, **kwargs):
+        return weekly, NewsReview(decision=decision, as_of=weekly.as_of, briefs=[], degraded_feeds=[], warnings=[])
+
+    monkeypatch.setattr("ff.cli._load", lambda: (cfg, _StubSleeper()))
+    monkeypatch.setattr("ff.cli._book", lambda *a, **k: book)
+    monkeypatch.setattr("ff.cli.load_weekly", lambda *a, **k: (weekly, players_meta))
+    monkeypatch.setattr("ff.cli.ProjectionsClient.week", lambda *a, **k: {"7564": {"rec": 5.0}, "9221": {"rec": 5.0}})
+    monkeypatch.setattr("ff.cli._with_weekly_news", _mock_with_news)
+    monkeypatch.setattr("ff.cli.console", Console(width=200))
+
+    res = CliRunner().invoke(app, ["plan"])
+    assert res.exit_code == 0, res.stdout
+    assert "excluded by severe negative news" in res.stdout

@@ -4,7 +4,7 @@ import pytest
 
 from ff.analysis.weekly_waivers import weekly_waivers
 from ff.contracts import Roster
-from ff.contracts.models import WeeklyContext, WeeklyPlayer
+from ff.contracts.models import NewsImpact, WeeklyContext, WeeklyPlayer
 
 
 def run(position=None, limit=20, updates=None, trending=None):
@@ -55,3 +55,171 @@ def test_locked_existing_starter_cannot_be_displaced():
     result = run(position="WR", updates={"own": WeeklyPlayer(game_status="final", actual=0)})
     assert all(t.lineup_gain == 0 for t in result.targets)
     assert result.baseline.slots[0].player_id == "own"
+
+
+def test_weekly_waivers_excludes_blocked_news_and_warns():
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    meta = {
+        "own": {"position": "RB", "full_name": "Own RB"},
+        "jordan": {"position": "RB", "full_name": "Jawhar Jordan"},
+        "healthy": {"position": "RB", "full_name": "Healthy RB"},
+    }
+    projections = {
+        "own": {"rec": 5},
+        "jordan": {"rec": 12},
+        "healthy": {"rec": 8},
+    }
+    facts = {
+        "own": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2)),
+        "jordan": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=now + timedelta(hours=2),
+            news_impact=NewsImpact(
+                sentiment="negative",
+                block_weekly=True,
+                multiplier=0.0,
+                reason="ruled out",
+                headline="Jawhar Jordan ruled out for Week 3",
+                source="rules",
+            ),
+        ),
+        "healthy": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=now + timedelta(hours=2),
+            news_impact=NewsImpact(
+                sentiment="positive",
+                block_weekly=False,
+                multiplier=1.1,
+                reason="expanded role",
+                headline="Healthy RB expected to lead backfield",
+                source="rules",
+            ),
+        ),
+    }
+    roster = Roster(roster_id=1, player_ids=["own"], starters=["own"])
+    result = weekly_waivers(
+        roster,
+        [roster],
+        projections,
+        {"rec": 1},
+        ["RB", "BN"],
+        meta,
+        WeeklyContext(as_of=now, players=facts),
+        "2026",
+        3,
+    )
+    assert [t.player_id for t in result.targets] == ["healthy"]
+    target = result.targets[0]
+    assert target.projected_points == 8.0
+    assert target.adjusted_points == 8.8
+    assert target.lineup_gain == 3.8
+    assert target.news_sentiment == "positive"
+    assert target.news_note == "expanded role"
+    assert any(
+        w.startswith("Excluded by severe negative news: Jawhar Jordan (ruled out).")
+        for w in result.warnings
+    )
+
+
+def test_weekly_waivers_ranks_by_news_adjusted_gain():
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    meta = {
+        "own": {"position": "WR", "full_name": "Own WR"},
+        "raw_hi": {"position": "WR", "full_name": "Raw High"},
+        "adj_hi": {"position": "WR", "full_name": "Adjusted High"},
+    }
+    projections = {
+        "own": {"rec": 5},
+        "raw_hi": {"rec": 12},
+        "adj_hi": {"rec": 10},
+    }
+    facts = {
+        "own": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2)),
+        "raw_hi": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=now + timedelta(hours=2),
+            news_impact=NewsImpact(
+                sentiment="negative",
+                multiplier=0.75,
+                reason="snap count limit",
+                headline="Raw High on pitch count",
+                source="rules",
+            ),
+        ),
+        "adj_hi": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=now + timedelta(hours=2),
+            news_impact=NewsImpact(
+                sentiment="positive",
+                multiplier=1.1,
+                reason="WR1 injured",
+                headline="Adjusted High promoted to WR1",
+                source="rules",
+            ),
+        ),
+    }
+    roster = Roster(roster_id=1, player_ids=["own"], starters=["own"])
+    result = weekly_waivers(
+        roster,
+        [roster],
+        projections,
+        {"rec": 1},
+        ["WR", "BN"],
+        meta,
+        WeeklyContext(as_of=now, players=facts),
+        "2026",
+        3,
+    )
+    assert [t.player_id for t in result.targets] == ["adj_hi", "raw_hi"]
+    assert result.targets[0].projected_points == 10.0
+    assert result.targets[0].adjusted_points == 11.0
+    assert result.targets[0].lineup_gain == 6.0
+    assert result.targets[1].projected_points == 12.0
+    assert result.targets[1].adjusted_points == 9.0
+    assert result.targets[1].lineup_gain == 4.0
+
+
+def test_weekly_waiver_shortlist_prioritizes_lineup_gain_over_raw_qb_points():
+    from ff.analysis import weekly_waiver_shortlist
+
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    meta = {
+        "own_qb": {"position": "QB", "full_name": "Starter QB"},
+        "own_te": {"position": "TE", "full_name": "Starter TE"},
+        "waiver_qb": {"position": "QB", "full_name": "Backup QB"},
+        "waiver_te": {"position": "TE", "full_name": "Upgrade TE"},
+        "rival_te": {"position": "TE", "full_name": "Rival TE"},
+        "out_te": {"position": "TE", "full_name": "Out TE"},
+    }
+    projections = {
+        "own_qb": {"rec": 25},
+        "own_te": {"rec": 3},
+        "waiver_qb": {"rec": 20},  # 0 lineup gain
+        "waiver_te": {"rec": 10},  # +7 lineup gain
+        "rival_te": {"rec": 30},   # rostered
+        "out_te": {"rec": 15},     # unavailable
+    }
+    facts = {
+        p: WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2))
+        for p in meta
+    }
+    facts["out_te"] = WeeklyPlayer(
+        game_status="scheduled",
+        kickoff=now + timedelta(hours=2),
+        injury_status="Out",
+    )
+    roster = Roster(roster_id=1, player_ids=["own_qb", "own_te"], starters=["own_qb", "own_te"])
+    rival = Roster(roster_id=2, player_ids=["rival_te"])
+    shortlist = weekly_waiver_shortlist(
+        roster,
+        [roster, rival],
+        projections,
+        {"rec": 1},
+        ["QB", "TE", "BN"],
+        meta,
+        WeeklyContext(as_of=now, players=facts),
+        "2026",
+        3,
+        limit=1,
+    )
+    assert shortlist == ["waiver_te", "waiver_qb"]

@@ -10,10 +10,13 @@ from urllib.parse import urlsplit
 from ff.contracts import (
     FeedStatus,
     NewsFlag,
+    NewsImpact,
     NewsItem,
     NewsReview,
     PlayerNewsBrief,
     SemanticNewsVerdict,
+    WeeklyContext,
+    WeeklyPlayer,
 )
 
 DecisionType = Literal["start", "trade", "drop", "waiver", "lookup"]
@@ -48,86 +51,281 @@ _MAX_ITEMS_PER_PLAYER = 5
 _LOOKBACK_DAYS = 14
 _DEDUPE_WINDOW_MS = 24 * 3600 * 1000
 
-_SIGNAL_RULES: Tuple[
-    Tuple[
-        Literal["INJURY", "DISCIPLINE", "TRANSACTION", "ROLE_CHANGE"],
-        Literal["high", "medium"],
-        str,
-        Tuple[str, ...],
-    ],
-    ...,
-] = (
+_Domain = Literal["roster", "injury"]
+_FlagCode = Literal["INJURY", "DISCIPLINE", "TRANSACTION", "ROLE_CHANGE"]
+_FlagSeverity = Literal["high", "medium", "info"]
+_Direction = Optional[Literal["positive", "negative"]]
+
+# Rule tuple: (domain, code, severity, label, multiplier, block_weekly, direction, tier_rank, keywords)
+# Lower tier_rank wins within the same headline (severe=0 > high-concern=1 > monitor=2 > positive=3 > info=4).
+_DomainRuleSpec = Tuple[
+    _Domain,
+    _FlagCode,
+    _FlagSeverity,
+    str,
+    float,
+    bool,
+    _Direction,
+    int,
+    Tuple[str, ...],
+]
+
+_DOMAIN_RULES: Tuple[_DomainRuleSpec, ...] = (
+    # --- Roster / Role / Transaction / Discipline domain ---
     (
-        "INJURY",
-        "high",
-        "Injury (High)",
-        (
-            "ruled out",
-            "doubtful",
-            "dnp",
-            "did not practice",
-            "ir",
-            "injured reserve",
-            "surgery",
-            "torn",
-            "concussion",
-            "season-ending",
-        ),
-    ),
-    (
-        "INJURY",
-        "medium",
-        "Injury (Monitor)",
-        ("questionable", "limited", "day-to-day", "injury"),
-    ),
-    (
+        "roster",
         "DISCIPLINE",
         "high",
         "Discipline",
+        0.0,
+        True,
+        "negative",
+        0,
         ("suspended", "suspension", "exempt list", "arrested"),
     ),
     (
+        "roster",
         "TRANSACTION",
         "high",
         "Transaction",
+        0.0,
+        True,
+        "negative",
+        0,
         (
-            "traded",
-            "released",
-            "waived",
+            "reverts to practice squad",
+            "reverted to practice squad",
+            "practice squad",
             "cut",
-            "signed",
-            "claimed",
-            "activated",
-            "designated to return",
+            "waived",
+            "released",
         ),
     ),
     (
+        "roster",
         "ROLE_CHANGE",
         "high",
         "Role Change",
-        ("benched", "demoted", "healthy scratch", "inactive", "named starter", "promoted"),
+        0.0,
+        True,
+        "negative",
+        0,
+        ("benched", "healthy scratch", "inactive", "emergency qb", "third-string"),
     ),
     (
+        "roster",
+        "ROLE_CHANGE",
+        "high",
+        "Role Change",
+        0.85,
+        False,
+        "negative",
+        1,
+        ("demoted", "losing snaps"),
+    ),
+    (
+        "roster",
         "ROLE_CHANGE",
         "medium",
         "Role Watch",
-        ("elevated", "lead back", "workhorse", "snap share", "depth chart"),
+        0.92,
+        False,
+        "negative",
+        2,
+        ("backup duties", "backup role", "limited snaps"),
+    ),
+    (
+        "roster",
+        "ROLE_CHANGE",
+        "high",
+        "Role Change",
+        1.08,
+        False,
+        "positive",
+        3,
+        (
+            "named starter",
+            "will start",
+            "promoted",
+            "lead back",
+            "workhorse",
+            "expanded role",
+            "more playing time",
+            "elevated",
+        ),
+    ),
+    (
+        "roster",
+        "TRANSACTION",
+        "high",
+        "Transaction",
+        1.08,
+        False,
+        "positive",
+        3,
+        ("activated", "designated to return", "signed to active roster"),
+    ),
+    (
+        "roster",
+        "TRANSACTION",
+        "high",
+        "Transaction",
+        1.0,
+        False,
+        None,
+        4,
+        ("traded", "signed", "claimed"),
+    ),
+    (
+        "roster",
+        "ROLE_CHANGE",
+        "medium",
+        "Role Watch",
+        1.0,
+        False,
+        None,
+        4,
+        ("snap share", "depth chart"),
+    ),
+    # --- Injury domain ---
+    (
+        "injury",
+        "INJURY",
+        "high",
+        "Injury (High)",
+        0.0,
+        True,
+        "negative",
+        0,
+        (
+            "ruled out",
+            "will not play",
+            "won't play",
+            "placed on ir",
+            "injured reserve",
+            "season-ending",
+            "surgery",
+            "torn",
+        ),
+    ),
+    (
+        "injury",
+        "INJURY",
+        "high",
+        "Injury (High)",
+        0.85,
+        False,
+        "negative",
+        1,
+        ("doubtful", "setback", "downgraded", "concussion"),
+    ),
+    (
+        "injury",
+        "INJURY",
+        "medium",
+        "Injury (Monitor)",
+        0.92,
+        False,
+        "negative",
+        2,
+        ("questionable", "limited", "dnp", "did not practice", "missed practice", "day-to-day"),
+    ),
+    (
+        "injury",
+        "INJURY",
+        "info",
+        "Injury (Cleared)",
+        1.05,
+        False,
+        "positive",
+        3,
+        (
+            "cleared",
+            "full practice",
+            "full participant",
+            "off the injury report",
+            "no injury designation",
+            "expected to play",
+            "will play",
+            "avoids ir",
+        ),
+    ),
+    (
+        "injury",
+        "INJURY",
+        "medium",
+        "Injury (Monitor)",
+        1.0,
+        False,
+        None,
+        4,
+        ("injury",),
     ),
 )
 
-_COMPILED_RULES = [
+_COMPILED_DOMAIN_RULES = [
     (
+        domain,
         code,
         severity,
         label,
+        multiplier,
+        block_weekly,
+        direction,
+        tier_rank,
         [(kw, re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE)) for kw in keywords],
     )
-    for code, severity, label, keywords in _SIGNAL_RULES
+    for domain, code, severity, label, multiplier, block_weekly, direction, tier_rank, keywords in _DOMAIN_RULES
 ]
 
-_NEGATIVE_ROLE_KWS = {"benched", "demoted", "healthy scratch", "inactive"}
-_POSITIVE_ROLE_KWS = {"named starter", "promoted", "elevated", "lead back"}
-_POSITIVE_TX_KWS = {"signed", "traded", "activated", "designated to return"}
+_PS_PROMOTION_RX = re.compile(
+    r"\b(?:elevated|signed|promoted)\b[^.;,]{0,40}\bfrom\s+(?:the\s+)?practice\s+squad\b",
+    re.IGNORECASE,
+)
+_SIGNED_FROM_PS_RX = re.compile(
+    r"\bsigned\b[^.;,]{0,40}\bfrom\s+(?:the\s+)?practice\s+squad\b",
+    re.IGNORECASE,
+)
+
+_NEGATIVE_ROLE_KWS = {
+    "benched",
+    "demoted",
+    "healthy scratch",
+    "inactive",
+    "emergency qb",
+    "third-string",
+    "losing snaps",
+    "backup duties",
+    "backup role",
+    "limited snaps",
+}
+_POSITIVE_ROLE_KWS = {
+    "named starter",
+    "will start",
+    "promoted",
+    "lead back",
+    "workhorse",
+    "expanded role",
+    "more playing time",
+    "elevated",
+}
+_POSITIVE_TX_KWS = {
+    "signed",
+    "traded",
+    "activated",
+    "designated to return",
+    "signed to active roster",
+    "signed from practice squad",
+}
+_NEGATIVE_TX_KWS = {"released", "waived", "cut", "practice squad", "reverts to practice squad", "reverted to practice squad"}
+
+
+def _mask_roster_text(text: str) -> str:
+    """Mask bare 'practice squad' inside promotion/elevation phrases in the same headline."""
+    return _PS_PROMOTION_RX.sub(
+        lambda m: re.sub(r"\bpractice\s+squad\b", " ", m.group(0), flags=re.IGNORECASE),
+        text,
+    )
 
 
 def canonical_url(url: Optional[str]) -> Optional[str]:
@@ -344,6 +542,205 @@ def _semantic_content_flags(
     return []
 
 
+_DomainWin = Tuple[NewsItem, datetime, _FlagCode, _FlagSeverity, str, float, bool, Literal["positive", "negative"], List[str]]
+
+
+def _match_rule_keywords(
+    domain: _Domain,
+    code: _FlagCode,
+    direction: _Direction,
+    tier_rank: int,
+    patterns: Sequence[Tuple[str, re.Pattern[str]]],
+    text: str,
+    raw_text: str,
+) -> List[str]:
+    matched = [kw for kw, rx in patterns if rx.search(text)]
+    if (
+        domain == "roster"
+        and code == "TRANSACTION"
+        and direction == "positive"
+        and tier_rank == 3
+        and _SIGNED_FROM_PS_RX.search(raw_text)
+        and "signed from practice squad" not in matched
+    ):
+        matched.append("signed from practice squad")
+    return matched
+
+
+def _evaluate_domain(
+    recent_items: Sequence[Tuple[NewsItem, datetime]],
+    domain: _Domain,
+) -> Optional[_DomainWin]:
+    """Return the newest directional rule match for a domain (informational items never supersede)."""
+    rules = [r for r in _COMPILED_DOMAIN_RULES if r[0] == domain]
+    for item, dt in recent_items:
+        raw_text = f"{item.title} {item.description}".strip()
+        text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
+        best_rank = 99
+        best_match: Optional[_DomainWin] = None
+        for _, code, severity, label, multiplier, block_weekly, direction, tier_rank, patterns in rules:
+            if direction is None:
+                continue
+            matched = _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text)
+            if not matched:
+                continue
+            if tier_rank < best_rank:
+                best_rank = tier_rank
+                best_match = (item, dt, code, severity, label, multiplier, block_weekly, direction, matched)
+            elif tier_rank == best_rank and best_match is not None:
+                existing_kws = best_match[8]
+                for kw in matched:
+                    if kw not in existing_kws:
+                        existing_kws.append(kw)
+        if best_match is not None:
+            return best_match
+    return None
+
+
+def _semantic_news_impact(
+    recent_items: Sequence[Tuple[NewsItem, datetime]],
+    verdict: SemanticNewsVerdict,
+) -> Optional[NewsImpact]:
+    """Map a calibrated semantic verdict to NewsImpact; return None to fall through to rules."""
+    if (
+        verdict.relevant_confidence >= SEMANTIC_CONFIDENCE_THRESHOLD
+        and verdict.relevant_prob < SEMANTIC_RELEVANCE_THRESHOLD
+    ):
+        return NewsImpact(
+            sentiment="neutral",
+            block_weekly=False,
+            multiplier=1.0,
+            reason="Semantic relevance rejected",
+            source="decisions",
+        )
+    if verdict.event_confidence < SEMANTIC_CONFIDENCE_THRESHOLD:
+        return None
+
+    idx = max(0, min(verdict.primary_item_index, len(recent_items) - 1))
+    cited = recent_items[idx][0]
+    ev = verdict.primary_event
+    risk = verdict.availability_risk
+    conf = verdict.event_confidence
+
+    if (
+        risk >= 3.5
+        or ev in {"tx_negative", "discipline"}
+        or (ev == "role_down" and risk >= 2.5)
+    ):
+        return NewsImpact(
+            sentiment="negative",
+            block_weekly=True,
+            multiplier=0.0,
+            reason=f"Semantic {ev} (risk {risk:.1f}/4, {conf:.0%} conf)",
+            headline=cited.title,
+            published_date=cited.published_date,
+            source="decisions",
+        )
+
+    if ev in {"injury_concern", "role_down"} and risk >= 2.5:
+        mult = 0.80
+        sentiment: Literal["positive", "negative", "neutral"] = "negative"
+    elif ev in {"injury_concern", "role_down"} and risk >= 1.5:
+        mult = 0.90
+        sentiment = "negative"
+    elif ev in {"role_up", "tx_positive"}:
+        mult = 1.08
+        sentiment = "positive"
+    elif ev == "injury_cleared":
+        mult = 1.05
+        sentiment = "positive"
+    else:
+        mult = 1.0
+        sentiment = "neutral"
+
+    return NewsImpact(
+        sentiment=sentiment,
+        block_weekly=False,
+        multiplier=round(max(0.80, min(1.10, mult)), 2),
+        reason=f"Semantic {ev} (risk {risk:.1f}/4, {conf:.0%} conf)",
+        headline=cited.title,
+        published_date=cited.published_date,
+        source="decisions",
+    )
+
+
+def derive_news_impact(
+    items: Sequence[NewsItem],
+    as_of: datetime,
+    *,
+    verdict: Optional[SemanticNewsVerdict] = None,
+    feeds: Sequence[FeedStatus] = (),
+) -> NewsImpact:
+    """Derive a structured NewsImpact using chronological two-domain polarity rules or semantic triage."""
+    as_of_utc = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+    recent_items = recent_news_items(items, as_of_utc)
+    if not recent_items:
+        return NewsImpact()
+
+    if verdict is not None:
+        sem_impact = _semantic_news_impact(recent_items, verdict)
+        if sem_impact is not None:
+            return sem_impact
+
+    winners: List[_DomainWin] = []
+    for domain in ("roster", "injury"):
+        win = _evaluate_domain(recent_items, domain)
+        if win is not None:
+            winners.append(win)
+
+    if not winners:
+        return NewsImpact()
+
+    blocked = [w for w in winners if w[6]]
+    if blocked:
+        blocked.sort(key=lambda w: w[1], reverse=True)
+        item, _, code, _, _, _, _, _, kws = blocked[0]
+        return NewsImpact(
+            sentiment="negative",
+            block_weekly=True,
+            multiplier=0.0,
+            reason=f"{code}: {', '.join(kws)}",
+            headline=item.title,
+            published_date=item.published_date,
+            source="rules",
+        )
+
+    winners.sort(key=lambda w: w[1], reverse=True)
+    mult = 1.0
+    reasons: List[str] = []
+    for _, _, code, _, _, w_mult, _, _, kws in winners:
+        mult *= w_mult
+        reasons.append(f"{code}: {', '.join(kws)}")
+    clamped = round(max(0.80, min(1.10, mult)), 2)
+    sentiment: Literal["positive", "negative", "neutral"] = (
+        "positive" if clamped > 1.0 else ("negative" if clamped < 1.0 else "neutral")
+    )
+    primary_win = max(winners, key=lambda w: (round(abs(w[5] - 1.0), 6), w[1]))
+    primary_item = primary_win[0]
+    return NewsImpact(
+        sentiment=sentiment,
+        block_weekly=False,
+        multiplier=clamped,
+        reason="; ".join(reasons),
+        headline=primary_item.title,
+        published_date=primary_item.published_date,
+        source="rules",
+    )
+
+
+def attach_news_impacts(weekly: WeeklyContext, review: NewsReview) -> WeeklyContext:
+    """Return a copy of weekly with NewsImpact attached for matching player IDs."""
+    by_pid = {brief.player_id: brief.impact for brief in review.briefs}
+    updated_players: Dict[str, WeeklyPlayer] = {}
+    for pid, wp in weekly.players.items():
+        impact = by_pid.get(pid)
+        if impact is not None:
+            updated_players[pid] = wp.model_copy(update={"news_impact": impact})
+        else:
+            updated_players[pid] = wp
+    return weekly.model_copy(update={"players": updated_players})
+
+
 def extract_flags(
     items: Sequence[NewsItem],
     as_of: datetime,
@@ -397,36 +794,72 @@ def extract_flags(
         flags.extend(_semantic_content_flags(recent_items, verdict))
         return flags
 
-    by_code: Dict[
-        Literal["INJURY", "DISCIPLINE", "TRANSACTION", "ROLE_CHANGE"],
-        Tuple[Literal["high", "medium"], str, NewsItem, List[str]],
-    ] = {}
-    for code, severity, label, patterns in _COMPILED_RULES:
+    code_order: Tuple[_FlagCode, ...] = ("DISCIPLINE", "TRANSACTION", "ROLE_CHANGE", "INJURY")
+    for code in code_order:
+        code_rules = [r for r in _COMPILED_DOMAIN_RULES if r[1] == code]
+        win: Optional[Tuple[_FlagSeverity, str, NewsItem, List[str], _Direction]] = None
         for item, _ in recent_items:
-            text = f"{item.title} {item.description}".strip()
-            matched = [kw for kw, rx in patterns if rx.search(text)]
-            if not matched:
-                continue
-            if code not in by_code:
-                by_code[code] = (severity, label, item, list(matched))
-            else:
-                _, _, _, existing_kws = by_code[code]
-                for kw in matched:
-                    if kw not in existing_kws:
-                        existing_kws.append(kw)
+            best_rank = 99
+            item_match: Optional[Tuple[_FlagSeverity, str, NewsItem, List[str], _Direction]] = None
+            for domain, _, severity, label, _, _, direction, tier_rank, patterns in code_rules:
+                if direction is None:
+                    continue
+                raw_text = f"{item.title} {item.description}".strip()
+                text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
+                matched = _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text)
+                if not matched:
+                    continue
+                if tier_rank < best_rank:
+                    best_rank = tier_rank
+                    prev_kws = item_match[3] if item_match is not None else []
+                    merged_kws = list(matched) + [kw for kw in prev_kws if kw not in matched]
+                    item_match = (severity, label, item, merged_kws, direction)
+                elif item_match is not None:
+                    existing_kws = item_match[3]
+                    for kw in matched:
+                        if kw not in existing_kws:
+                            existing_kws.append(kw)
+            if item_match is not None:
+                # Include informational keywords (e.g. "injury") from the same winning item only.
+                for domain, _, _, _, _, _, direction, tier_rank, patterns in code_rules:
+                    if direction is not None:
+                        continue
+                    raw_text = f"{item.title} {item.description}".strip()
+                    text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
+                    for kw in _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text):
+                        if kw not in item_match[3]:
+                            item_match[3].append(kw)
+                win = item_match
+                break
 
-    for code, (severity, label, item, kws) in by_code.items():
-        flags.append(
-            NewsFlag(
-                code=code,
-                severity=severity,
-                label=label,
-                reason=f"Matched keyword(s): {', '.join(kws)}",
-                headline=item.title,
-                published_date=item.published_date,
-                keywords=kws,
+        if win is None:
+            for item, _ in recent_items:
+                for domain, _, severity, label, _, _, direction, tier_rank, patterns in code_rules:
+                    if direction is not None:
+                        continue
+                    raw_text = f"{item.title} {item.description}".strip()
+                    text = _mask_roster_text(raw_text) if domain == "roster" else raw_text
+                    matched = _match_rule_keywords(domain, code, direction, tier_rank, patterns, text, raw_text)
+                    if matched:
+                        win = (severity, label, item, list(matched), None)
+                        break
+                if win is not None:
+                    break
+
+        if win is not None:
+            severity, label, item, kws, direction = win
+            flags.append(
+                NewsFlag(
+                    code=code,
+                    severity=severity,
+                    label=label,
+                    reason=f"Matched keyword(s): {', '.join(kws)}",
+                    headline=item.title,
+                    published_date=item.published_date,
+                    keywords=kws,
+                    direction=direction,
+                )
             )
-        )
 
     return flags
 
@@ -450,6 +883,7 @@ def build_player_brief(
     )
     deduped = dedupe_news(items)[:_MAX_ITEMS_PER_PLAYER]
     flags = extract_flags(deduped, as_of, verdict=verdict)
+    impact = derive_news_impact(deduped, as_of, verdict=verdict, feeds=feeds)
     warnings: List[str] = []
     if feeds and all(not f.ok for f in feeds):
         warnings.append(f"{name}: news could not be verified (all feeds failed)")
@@ -464,6 +898,7 @@ def build_player_brief(
         flags=flags,
         feeds=list(feeds),
         warnings=warnings,
+        impact=impact,
     )
 
 
@@ -506,16 +941,20 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
 
     if decision == "start":
         role = codes.get("ROLE_CHANGE")
-        if role is not None and role.source == "decisions":
-            neg_role_kws: Set[str] = set()
+        inj = codes.get("INJURY")
+        inj_active = inj is not None and inj.direction != "positive"
+        if role is not None and role.direction is not None:
             neg_role = role.direction == "negative"
+            neg_role_kws = _flag_keywords(role) & _NEGATIVE_ROLE_KWS if (neg_role and role.source == "rules") else set()
         else:
             neg_role_kws = _flag_keywords(role) & _NEGATIVE_ROLE_KWS if role is not None else set()
             neg_role = bool(neg_role_kws)
-        if any(c in codes for c in ("BREAKING", "INJURY", "DISCIPLINE")) or neg_role:
+        if "BREAKING" in codes or "DISCIPLINE" in codes or inj_active or neg_role:
             trigger_flags = [
                 f for f in brief.flags
-                if f.code in {"BREAKING", "INJURY", "DISCIPLINE"} or (f.code == "ROLE_CHANGE" and neg_role)
+                if f.code in {"BREAKING", "DISCIPLINE"}
+                or (f.code == "INJURY" and inj_active)
+                or (f.code == "ROLE_CHANGE" and neg_role)
             ]
             reasons = [
                 _format_flag_reason(
@@ -529,11 +968,11 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
                 neg_role
                 and role is not None
                 and role.source == "rules"
-                and not any(c in codes for c in ("BREAKING", "INJURY", "DISCIPLINE"))
+                and not ("BREAKING" in codes or "DISCIPLINE" in codes or inj_active)
             ):
                 headline = _headline_for_keywords(brief, neg_role_kws, headline)
-            elif neg_role and role is not None and role.source == "decisions" and not any(
-                c in codes for c in ("BREAKING", "INJURY", "DISCIPLINE")
+            elif neg_role and role is not None and role.source == "decisions" and not (
+                "BREAKING" in codes or "DISCIPLINE" in codes or inj_active
             ):
                 headline = role.headline
             out.append(f"Start check — {brief.player_name} ({', '.join(reasons)}): {headline}")
@@ -553,15 +992,15 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
     elif decision == "drop":
         role = codes.get("ROLE_CHANGE")
         tx = codes.get("TRANSACTION")
-        if role is not None and role.source == "decisions":
-            pos_role_kws: Set[str] = set()
+        if role is not None and role.direction is not None:
             pos_role = role.direction == "positive"
+            pos_role_kws = _flag_keywords(role) & _POSITIVE_ROLE_KWS if (pos_role and role.source == "rules") else set()
         else:
             pos_role_kws = _flag_keywords(role) & _POSITIVE_ROLE_KWS if role is not None else set()
             pos_role = bool(pos_role_kws)
-        if tx is not None and tx.source == "decisions":
-            pos_tx_kws: Set[str] = set()
+        if tx is not None and tx.direction is not None:
             pos_tx = tx.direction == "positive"
+            pos_tx_kws = _flag_keywords(tx) & _POSITIVE_TX_KWS if (pos_tx and tx.source == "rules") else set()
         else:
             pos_tx_kws = _flag_keywords(tx) & _POSITIVE_TX_KWS if tx is not None else set()
             pos_tx = bool(pos_tx_kws)
@@ -589,22 +1028,43 @@ def _decision_warnings_for_brief(decision: DecisionType, brief: PlayerNewsBrief)
             )
 
     elif decision == "waiver":
-        negative_kws = _NEGATIVE_ROLE_KWS | {"released", "waived", "cut"}
-        opp_flags = [
-            f
-            for f in brief.flags
-            if (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules" and not _flag_keywords(f) & negative_kws)
-            or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "decisions" and f.direction == "positive")
-        ]
+        negative_kws = _NEGATIVE_ROLE_KWS | _NEGATIVE_TX_KWS
+        opp_flags = (
+            []
+            if brief.impact.block_weekly
+            else [
+                f
+                for f in brief.flags
+                if f.code in {"ROLE_CHANGE", "TRANSACTION"}
+                and (
+                    f.direction == "positive"
+                    or (f.source == "rules" and f.direction is None and not (_flag_keywords(f) & negative_kws))
+                )
+            ]
+        )
         caution_flags = [
             f
             for f in brief.flags
-            if f.code in {"INJURY", "DISCIPLINE"}
-            or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules" and _flag_keywords(f) & negative_kws)
-            or (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "decisions" and f.direction == "negative")
+            if (f.code == "INJURY" and f.direction != "positive")
+            or f.code == "DISCIPLINE"
+            or (
+                f.code in {"ROLE_CHANGE", "TRANSACTION"}
+                and (
+                    f.direction == "negative"
+                    or (f.source == "rules" and f.direction is None and bool(_flag_keywords(f) & negative_kws))
+                )
+            )
         ]
         if opp_flags:
-            reasons = [_format_flag_reason(f) for f in opp_flags]
+            reasons = [
+                _format_flag_reason(
+                    f,
+                    (_flag_keywords(f) - negative_kws)
+                    if (f.code in {"ROLE_CHANGE", "TRANSACTION"} and f.source == "rules")
+                    else None,
+                )
+                for f in opp_flags
+            ]
             headline = opp_flags[0].headline
             out.append(f"Waiver opportunity — {brief.player_name} ({', '.join(reasons)}): {headline}")
         if caution_flags:

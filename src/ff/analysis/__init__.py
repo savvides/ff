@@ -23,6 +23,7 @@ from ff.analysis.lineup import (
     starting_slots,
 )
 from ff.analysis.movers import find_arbitrage_movers, top_movers, value_redraft_gap
+from ff.analysis.news import attach_news_impacts, derive_news_impact
 from ff.analysis.picks import pick_ledger, pick_tier, price_pick, resolve_pick_query
 from ff.analysis.standings import (
     power_rank_round_draft_orders,
@@ -39,6 +40,7 @@ from ff.analysis.trade import (
     secondary_position_deltas,
 )
 from ff.analysis.waivers import waiver_targets
+from ff.analysis.weekly_waivers import weekly_waiver_shortlist
 from ff.analysis.window import (
     analyze_league_windows,
     assess_toilet_bowl_incentive,
@@ -57,6 +59,7 @@ __all__ = [
     "position_deltas",
     "secondary_position_deltas",
     "waiver_targets",
+    "weekly_waiver_shortlist",
 
     "top_movers",
     "value_redraft_gap",
@@ -91,5 +94,7 @@ __all__ = [
     "analyze_league_windows",
     "assess_toilet_bowl_incentive",
     "evaluate_trade_filters",
+    "attach_news_impacts",
+    "derive_news_impact",
 ]
 

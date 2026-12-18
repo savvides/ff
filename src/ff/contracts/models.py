@@ -772,6 +772,18 @@ class WaiverTarget(BaseModel):
         return pos or "-"
 
 
+class NewsImpact(BaseModel):
+    """Structured weekly/decision impact derived from a player's recent news."""
+
+    sentiment: Literal["positive", "negative", "neutral"] = "neutral"
+    block_weekly: bool = False
+    multiplier: float = 1.0
+    reason: str = ""
+    headline: str = ""
+    published_date: str = "-"
+    source: Literal["rules", "decisions", "none"] = "none"
+
+
 class WeeklyPlayer(BaseModel):
     """Fresh weekly facts; unknown data is explicit, never a guessed healthy player."""
 
@@ -780,6 +792,7 @@ class WeeklyPlayer(BaseModel):
     injury_status: Optional[str] = None
     actual: Optional[float] = None
     source: str = ""
+    news_impact: Optional[NewsImpact] = None
 
 
 class WeeklyContext(BaseModel):
@@ -801,6 +814,9 @@ class LineupSlot(BaseModel):
     locked: bool = False
     availability: str = "unverified"
     kickoff: Optional[datetime] = None
+    adjusted_points: Optional[float] = None
+    news_sentiment: Optional[Literal["positive", "negative", "neutral"]] = None
+    news_note: Optional[str] = None
 
 
 class Lineup(BaseModel):
@@ -820,6 +836,13 @@ class Lineup(BaseModel):
     def total(self) -> float:
         return round(sum(s.points for s in self.slots), 2)
 
+    @property
+    def adjusted_total(self) -> float:
+        return round(
+            sum(s.adjusted_points if s.adjusted_points is not None else s.points for s in self.slots),
+            2,
+        )
+
 
 class WeeklyWaiverTarget(BaseModel):
     player_id: str
@@ -830,6 +853,9 @@ class WeeklyWaiverTarget(BaseModel):
     displaced: List[str] = Field(default_factory=list)
     availability: str
     kickoff: Optional[datetime] = None
+    adjusted_points: Optional[float] = None
+    news_sentiment: Optional[Literal["positive", "negative", "neutral"]] = None
+    news_note: Optional[str] = None
 
 
 class WeeklyWaivers(BaseModel):
@@ -846,6 +872,9 @@ class ComparisonOption(BaseModel):
     availability: str
     lineup: Optional[Lineup] = None
     reason: Optional[str] = None
+    adjusted_points: Optional[float] = None
+    news_sentiment: Optional[Literal["positive", "negative", "neutral"]] = None
+    news_note: Optional[str] = None
 
 
 class PlayerComparison(BaseModel):
@@ -994,6 +1023,7 @@ class PlayerNewsBrief(BaseModel):
     flags: List[NewsFlag] = Field(default_factory=list)
     feeds: List[FeedStatus] = Field(default_factory=list)
     warnings: List[str] = Field(default_factory=list)
+    impact: NewsImpact = Field(default_factory=NewsImpact)
 
 
 class NewsReview(BaseModel):
