@@ -19,6 +19,9 @@ def load(name: str):
 
 @pytest.fixture(autouse=True)
 def ff_home(tmp_path, monkeypatch, request):
+    from ff.core.config import reset_legacy_notice
+
+    reset_legacy_notice()
     monkeypatch.setenv("FF_HOME", str(tmp_path / ".ff"))
     if "live" not in request.keywords:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)

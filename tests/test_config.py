@@ -4,22 +4,179 @@ from pathlib import Path
 
 import pytest
 
-from ff.core.config import Config, cache_dir, config_exists, home, load_config, save_config
+from ff.core.config import (
+    Config,
+    cache_dir,
+    config_exists,
+    home,
+    load_config,
+    reset_legacy_notice,
+    resolve_home,
+    save_config,
+)
 
 
-def test_home_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_home_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_home = tmp_path / "user_home"
+    work_dir = tmp_path / "work"
+    fake_home.mkdir()
+    work_dir.mkdir()
     monkeypatch.delenv("FF_HOME", raising=False)
-    assert home() == Path.cwd() / ".ff"
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.chdir(work_dir)
+
+    resolved_path, source = resolve_home()
+    assert resolved_path == fake_home / ".config" / "ff"
+    assert source == "default ~/.config/ff"
+    assert home() == fake_home / ".config" / "ff"
+
+
+def test_home_xdg_config_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    xdg_dir = tmp_path / "xdg"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+
+    resolved_path, source = resolve_home()
+    assert resolved_path == xdg_dir / "ff"
+    assert source == "XDG_CONFIG_HOME"
+    assert home() == xdg_dir / "ff"
+
+
+def test_home_xdg_empty_falls_back_to_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_home = tmp_path / "user_home"
+    work_dir = tmp_path / "work"
+    fake_home.mkdir()
+    work_dir.mkdir()
+    monkeypatch.setenv("FF_HOME", "   ")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "  ")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    monkeypatch.chdir(work_dir)
+
+    resolved_path, source = resolve_home()
+    assert resolved_path == fake_home / ".config" / "ff"
+    assert source == "default ~/.config/ff"
 
 
 def test_home_custom_path(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FF_HOME", "/tmp/custom_ff_home")
+    resolved_path, source = resolve_home()
+    assert resolved_path == Path("/tmp/custom_ff_home")
+    assert source == "FF_HOME"
     assert home() == Path("/tmp/custom_ff_home")
 
 
 def test_home_expanduser(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FF_HOME", "~/custom_ff_home")
     assert home() == Path("~/custom_ff_home").expanduser()
+
+
+def test_home_ff_home_overrides_xdg_and_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    work_dir = tmp_path / "work"
+    legacy_cfg = work_dir / ".ff" / "config.json"
+    save_config(Config(league_id="LEG", season=2026), path=legacy_cfg)
+
+    custom_home = tmp_path / "custom"
+    monkeypatch.setenv("FF_HOME", str(custom_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.chdir(work_dir)
+
+    resolved_path, source = resolve_home()
+    assert resolved_path == custom_home
+    assert source == "FF_HOME"
+    assert capsys.readouterr().err == ""
+
+
+def test_home_legacy_fallback_and_stderr_notice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    work_dir = tmp_path / "work"
+    xdg_dir = tmp_path / "xdg"
+    legacy_dir = work_dir / ".ff"
+    legacy_cfg = legacy_dir / "config.json"
+    save_config(Config(league_id="LEG1", season=2026), path=legacy_cfg)
+    sentinel = legacy_dir / "keep_me.txt"
+    sentinel.write_text("untouched", encoding="utf-8")
+
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+    reset_legacy_notice()
+
+    resolved_path, source = resolve_home()
+    assert resolved_path == legacy_dir
+    assert source == "legacy ./.ff"
+    err = capsys.readouterr().err
+    assert str(legacy_dir) in err
+    assert str(xdg_dir / "ff") in err
+    assert "FF_HOME" in err
+
+    # Second call in the same process should not spam stderr again.
+    assert home() == legacy_dir
+    assert capsys.readouterr().err == ""
+
+    # Legacy files must remain untouched.
+    assert legacy_cfg.exists()
+    assert sentinel.read_text(encoding="utf-8") == "untouched"
+
+
+def test_home_user_scoped_config_takes_precedence_over_legacy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    work_dir = tmp_path / "work"
+    xdg_dir = tmp_path / "xdg"
+    save_config(Config(league_id="LEG1", season=2026), path=work_dir / ".ff" / "config.json")
+    save_config(Config(league_id="XDG1", season=2026), path=xdg_dir / "ff" / "config.json")
+
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+
+    resolved_path, source = resolve_home()
+    assert resolved_path == xdg_dir / "ff"
+    assert source == "XDG_CONFIG_HOME"
+    assert load_config().league_id == "XDG1"
+    assert capsys.readouterr().err == ""
+
+
+def test_home_legacy_dir_without_config_does_not_activate_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work_dir = tmp_path / "work"
+    xdg_dir = tmp_path / "xdg"
+    (work_dir / ".ff").mkdir(parents=True)
+
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+
+    resolved_path, source = resolve_home()
+    assert resolved_path == xdg_dir / "ff"
+    assert source == "XDG_CONFIG_HOME"
+
+
+def test_load_config_missing_error_includes_path_source_and_ff_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    xdg_dir = tmp_path / "xdg"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+
+    with pytest.raises(FileNotFoundError) as exc_info:
+        load_config()
+    msg = str(exc_info.value)
+    assert str(xdg_dir / "ff" / "config.json") in msg
+    assert "XDG_CONFIG_HOME" in msg
+    assert "ff setup" in msg
+    assert "FF_HOME" in msg
 
 
 def test_cache_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

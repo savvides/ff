@@ -43,6 +43,7 @@ import typer
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -114,7 +115,15 @@ from ff.contracts import (
     TeamWindow,
 )
 from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyWaivers
-from ff.core.config import Config, config_exists, keep_saved_settings, load_config, save_config
+from ff.core.config import (
+    Config,
+    _config_path,
+    config_exists,
+    keep_saved_settings,
+    load_config,
+    resolve_home,
+    save_config,
+)
 from ff.news import review_players
 from ff.projections import ProjectionsClient
 from ff.prospects import ProspectClient, ProspectStore
@@ -162,10 +171,15 @@ def _guard(fn: Callable) -> Callable:
     return wrapper
 
 
+def _load_config_or_fail() -> Config:
+    try:
+        return load_config()
+    except FileNotFoundError as e:
+        _fail(str(e))
+
+
 def _load() -> Tuple[Config, SleeperClient]:
-    if not config_exists():
-        _fail("no league configured. Run `ff setup <sleeper-username>` first.")
-    cfg = load_config()
+    cfg = _load_config_or_fail()
     sc = SleeperClient()
     try:
         league = sc.league(cfg.league_id)
@@ -785,12 +799,14 @@ def setup(
         user_id=user_id,
     )
     cfg = keep_saved_settings(cfg)
+    _, source = resolve_home(warn=False)
     path = save_config(cfg)
     console.print(Panel.fit(
-        f"[bold green]Saved[/] [bold]{cfg.name}[/]\n"
+        f"[bold green]Saved[/] [bold]{escape(cfg.name)}[/]\n"
         f"format: [cyan]{fmt.label()}[/]\n"
         f"league_id: {cfg.league_id}\n"
-        f"config: {path}",
+        f"config: {escape(str(path))}\n"
+        f"source: [cyan]{escape(source)}[/]",
         title="ff setup",
     ))
     qa_rep = run_qa("setup", config=cfg)
@@ -3592,6 +3608,71 @@ def ask(
     render_qa_footer(qa_rep, console)
 
 
+@config_app.command(name="show")
+@_guard
+def config_show(
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Print resolved state paths and active configuration as JSON.",
+    ),
+) -> None:
+    """Show resolved state paths, resolution source, and active configuration."""
+    home_dir, source = resolve_home()
+    config_path = _config_path()
+    cache_path = home_dir / "cache"
+    prospects_path = home_dir / "prospects"
+    cfg = load_config(config_path) if config_path.exists() else None
+
+    if as_json:
+        payload: Dict[str, Any] = {
+            "configured": cfg is not None,
+            "home": str(home_dir),
+            "source": source,
+            "config_path": str(config_path),
+            "cache_path": str(cache_path),
+            "prospects_path": str(prospects_path),
+            "config": cfg.model_dump(mode="json") if cfg is not None else None,
+        }
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    lines = [
+        "[bold]State Paths[/]",
+        f"  home: {escape(str(home_dir))}",
+        f"  source: [cyan]{escape(source)}[/]",
+        f"  config: {escape(str(config_path))}",
+        f"  cache: {escape(str(cache_path))}",
+        f"  prospects: {escape(str(prospects_path))}",
+        "",
+    ]
+    if cfg is None:
+        lines.extend([
+            "[bold]Status[/]",
+            "  [yellow]Not configured yet.[/]",
+            "  Run [cyan]ff setup <sleeper-username>[/] to configure a league, "
+            "or set [cyan]FF_HOME[/] to an existing state directory.",
+        ])
+    else:
+        league_label = cfg.league_name or cfg.name or "-"
+        user_label = cfg.username or cfg.user_name or "-"
+        weights_str = ", ".join(str(w) for w in cfg.draft_order.lottery_weights)
+        lines.extend([
+            "[bold]Active Configuration[/]",
+            f"  league: [bold]{escape(league_label)}[/] (id={escape(cfg.league_id)}, season={cfg.season})",
+            f"  user: {escape(user_label)} (id={escape(cfg.user_id or '-')})",
+            f"  format: [cyan]{escape(cfg.format.label())}[/]",
+            f"  llm_backend: [cyan]{escape(cfg.llm_backend)}[/] (ollama_model: {escape(cfg.ollama_model)})",
+            f"  window_mode: [cyan]{escape(cfg.window_mode)}[/]",
+            f"  decisions: [cyan]{escape(cfg.decisions_mode)}[/] (model: {escape(cfg.decisions_model)})",
+            f"  draft_order: Round 1={escape(cfg.draft_order.round1_mode)}, "
+            f"Rounds 2+={escape(cfg.draft_order.later_rounds_mode)}, "
+            f"advances={escape(cfg.draft_order.toilet_bowl_advances)}, "
+            f"weights=[{weights_str}]",
+        ])
+    console.print(Panel.fit("\n".join(lines), title="ff config show"))
+
+
 @config_app.command(name="set-llm")
 @_guard
 def set_llm(
@@ -3599,12 +3680,7 @@ def set_llm(
     model: Optional[str] = typer.Option(None, "--model", "-m", help="Ollama model name (defaults to llama3.2)"),
 ) -> None:
     """Configure the LLM backend used by 'ff ask'."""
-    if not config_exists():
-        _fail("No league configured. Run 'ff setup <username>' first.")
-    try:
-        cfg = load_config()
-    except FileNotFoundError:
-        _fail("No league configured. Run 'ff setup <username>' first.")
+    cfg = _load_config_or_fail()
     backend_clean = backend.lower()
     if backend_clean not in _LLM_BACKENDS:
         _fail(f"Invalid backend '{backend}'. Must be one of: {', '.join(_LLM_BACKENDS)}")
@@ -3626,12 +3702,7 @@ def set_decisions(
     mode: str = typer.Argument(..., help="Semantic news triage mode: auto or off"),
 ) -> None:
     """Configure Gemini Decisions API semantic news triage (auto when GEMINI_API_KEY is set, or off)."""
-    if not config_exists():
-        _fail("No league configured. Run 'ff setup <username>' first.")
-    try:
-        cfg = load_config()
-    except FileNotFoundError:
-        _fail("No league configured. Run 'ff setup <username>' first.")
+    cfg = _load_config_or_fail()
     mode_clean = mode.lower()
     if mode_clean not in _DECISIONS_MODES:
         _fail(f"Invalid decisions mode '{mode}'. Must be one of: {', '.join(_DECISIONS_MODES)}")
@@ -3646,12 +3717,7 @@ def set_window(
     mode: str = typer.Argument(..., help="Target window mode: auto, contend, or rebuild"),
 ) -> None:
     """Configure the competitive window target mode used across commands."""
-    if not config_exists():
-        _fail("No league configured. Run 'ff setup <username>' first.")
-    try:
-        cfg = load_config()
-    except FileNotFoundError:
-        _fail("No league configured. Run 'ff setup <username>' first.")
+    cfg = _load_config_or_fail()
     mode_clean = mode.lower()
     if mode_clean not in _WINDOW_MODES:
         _fail(f"Invalid window mode '{mode}'. Must be one of: {', '.join(_WINDOW_MODES)}")
@@ -3692,12 +3758,7 @@ def set_draft_order(
     ),
 ) -> None:
     """Configure Round 1 vs later-round rookie draft order rules."""
-    if not config_exists():
-        _fail("No league configured. Run 'ff setup <username>' first.")
-    try:
-        cfg = load_config()
-    except FileNotFoundError:
-        _fail("No league configured. Run 'ff setup <username>' first.")
+    cfg = _load_config_or_fail()
 
     mode_clean = _DRAFT_ORDER_MODES.get(mode.strip().lower())
     if mode_clean is None:
