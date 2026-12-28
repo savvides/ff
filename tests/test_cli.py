@@ -1527,3 +1527,196 @@ def test_ff_lineup_uses_adjusted_delta_and_fetches_news_once(fake_clients, leagu
     assert "raw" in res.output
 
 
+def test_cross_directory_xdg_config_and_prospect_store(
+    tmp_path, monkeypatch, fake_clients
+):
+    from ff.prospects import ProspectStore
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    xdg_dir = tmp_path / "xdg"
+    dir_a.mkdir()
+    dir_b.mkdir()
+
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+
+    # Run setup in dir A and save a prospect target in dir A
+    monkeypatch.chdir(dir_a)
+    setup_res = runner.invoke(app, ["setup", "alice"])
+    assert setup_res.exit_code == 0, setup_res.output
+    assert str(xdg_dir / "ff" / "config.json") in setup_res.output
+    assert "XDG_CONFIG_HOME" in setup_res.output
+
+    store_a = ProspectStore(2027)
+    store_a.upsert_target("Jeremiah Smith", priority="must", note="WR1")
+
+    # Switch to dir B: ff plan and ProspectStore both read the same XDG state
+    monkeypatch.chdir(dir_b)
+    plan_res = runner.invoke(app, ["plan"])
+    assert plan_res.exit_code == 0, plan_res.output
+    assert "Dynasty Warriors" in plan_res.output
+
+    store_b = ProspectStore(2027)
+    assert store_b.root == xdg_dir / "ff" / "prospects" / "2027"
+    targets = store_b.load_targets()
+    assert len(targets) == 1
+    assert targets[0].name == "Jeremiah Smith"
+
+
+def test_cli_legacy_fallback_loads_config_and_warns_stderr(
+    tmp_path, monkeypatch, fake_clients, league
+):
+    work_dir = tmp_path / "legacy_workspace"
+    xdg_dir = tmp_path / "xdg"
+    legacy_cfg = work_dir / ".ff" / "config.json"
+    save_config(
+        Config(
+            league_id="LG1",
+            season=2026,
+            name="Legacy Dynasty",
+            format=detect_format(league),
+            username="alice",
+            user_id="userA",
+        ),
+        path=legacy_cfg,
+    )
+
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+
+    try:
+        separate_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        separate_runner = CliRunner()
+
+    res = separate_runner.invoke(app, ["roster"])
+    assert res.exit_code == 0, res.output
+    assert "Dynasty Warriors" in res.stdout
+    assert str(work_dir / ".ff") in res.stderr
+    assert str(xdg_dir / "ff") in res.stderr
+    assert "FF_HOME" in res.stderr
+    assert legacy_cfg.exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["roster"],
+        ["config", "set-llm", "claude"],
+        ["config", "set-decisions", "off"],
+        ["config", "set-window", "rebuild"],
+        ["config", "set-draft-order", "reverse-standings"],
+    ],
+)
+def test_missing_config_errors_show_checked_path_source_and_ff_home(
+    tmp_path, monkeypatch, args
+):
+    from rich.console import Console
+    import ff.cli as cli
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    xdg_dir = tmp_path / "xdg"
+    work_dir = tmp_path / "empty_dir"
+    work_dir.mkdir()
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+
+    res = runner.invoke(app, args)
+    assert res.exit_code != 0
+    assert str(xdg_dir / "ff" / "config.json") in res.output
+    assert "XDG_CONFIG_HOME" in res.output
+    assert "FF_HOME" in res.output
+    assert "ff setup" in res.output
+
+
+def test_config_show_unconfigured_human_and_json(tmp_path, monkeypatch):
+    import json
+    from rich.console import Console
+    import ff.cli as cli
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    xdg_dir = tmp_path / "xdg"
+    work_dir = tmp_path / "empty_dir"
+    work_dir.mkdir()
+    monkeypatch.delenv("FF_HOME", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.chdir(work_dir)
+
+    human = runner.invoke(app, ["config", "show"])
+    assert human.exit_code == 0, human.output
+    assert str(xdg_dir / "ff") in human.output
+    assert "XDG_CONFIG_HOME" in human.output
+    assert str(xdg_dir / "ff" / "config.json") in human.output
+    assert str(xdg_dir / "ff" / "cache") in human.output
+    assert str(xdg_dir / "ff" / "prospects") in human.output
+    assert "Not configured" in human.output
+    assert "ff setup" in human.output
+    # Read-only inspection should not create cache/ on disk.
+    assert not (xdg_dir / "ff" / "cache").exists()
+
+    js_res = runner.invoke(app, ["config", "show", "--json"])
+    assert js_res.exit_code == 0, js_res.output
+    data = json.loads(js_res.stdout)
+    assert data["configured"] is False
+    assert data["home"] == str(xdg_dir / "ff")
+    assert data["source"] == "XDG_CONFIG_HOME"
+    assert data["config_path"] == str(xdg_dir / "ff" / "config.json")
+    assert data["cache_path"] == str(xdg_dir / "ff" / "cache")
+    assert data["prospects_path"] == str(xdg_dir / "ff" / "prospects")
+    assert data["config"] is None
+
+
+def test_config_show_configured_human_and_json(tmp_path, monkeypatch, league):
+    import json
+    from rich.console import Console
+    import ff.cli as cli
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    ff_dir = tmp_path / "custom_ff"
+    monkeypatch.setenv("FF_HOME", str(ff_dir))
+    save_config(
+        Config(
+            league_id="LG1",
+            season=2026,
+            name="Test Dynasty",
+            league_name="Test Dynasty",
+            format=detect_format(league),
+            username="alice",
+            user_name="alice",
+            user_id="userA",
+            llm_backend="claude",
+            ollama_model="llama3.2",
+            window_mode="contend",
+            decisions_mode="off",
+        )
+    )
+
+    human = runner.invoke(app, ["config", "show"])
+    assert human.exit_code == 0, human.output
+    assert str(ff_dir) in human.output
+    assert "FF_HOME" in human.output
+    assert "Test Dynasty" in human.output
+    assert "LG1" in human.output
+    assert "alice" in human.output
+    assert "claude" in human.output
+    assert "contend" in human.output
+    assert "off" in human.output
+    assert "reverse_standings" in human.output
+
+    js_res = runner.invoke(app, ["config", "show", "--json"])
+    assert js_res.exit_code == 0, js_res.output
+    data = json.loads(js_res.stdout)
+    assert data["configured"] is True
+    assert data["home"] == str(ff_dir)
+    assert data["source"] == "FF_HOME"
+    assert data["config"]["league_id"] == "LG1"
+    assert data["config"]["llm_backend"] == "claude"
+    assert data["config"]["window_mode"] == "contend"
+    assert data["config"]["decisions_mode"] == "off"
+    assert data["config"]["draft_order"]["round1_mode"] == "reverse_standings"
+
+
+
