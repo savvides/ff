@@ -7,13 +7,20 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 from ff.analysis.cleanup import designation, ir_eligible_statuses
-from ff.contracts import Roster
-from ff.contracts.models import WeeklyContext, WeeklyPlayer
+from ff.analysis.compare import compare_players
+from ff.analysis.news import attach_news_impacts
+from ff.analysis.weekly_waivers import weekly_waiver_shortlist, weekly_waivers
+from ff.contracts import NewsReview, Roster
+from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyPlayer, WeeklyWaivers
 from ff.core.http import get_json
+from ff.news import review_players
 from ff.sleeper import SleeperClient
+
+NewsDecision = Literal["start", "trade", "drop", "waiver", "lookup"]
+NewsReviewer = Callable[[Sequence[str], Dict[str, Any], NewsDecision], NewsReview]
 
 SCHEDULE = "https://api.sleeper.com/schedule/nfl/regular"
 SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
@@ -137,3 +144,119 @@ def load_weekly(sc: SleeperClient, league_id: str, roster: Roster, season: str,
     for pid in set(candidate_meta or {}) - set(roster.player_ids):
         context.players[pid].source = f"https://api.sleeper.com/projections/nfl/{season}/{week}?season_type=regular"
     return context, fresh
+
+
+def active_roster_pids(roster: Any) -> List[str]:
+    """Return rostered player IDs excluding reserve (IR) and taxi slots."""
+    reserve = set(getattr(roster, "reserve", None) or ())
+    taxi = set(getattr(roster, "taxi", None) or ())
+    return [
+        pid
+        for pid in (getattr(roster, "player_ids", None) or ())
+        if pid not in reserve and pid not in taxi
+    ]
+
+
+def apply_weekly_news(
+    weekly: WeeklyContext,
+    player_ids: Sequence[str],
+    players_meta: Dict[str, Any],
+    decision: NewsDecision,
+    *,
+    reviewer: Optional[NewsReviewer] = None,
+) -> Tuple[WeeklyContext, NewsReview]:
+    """Deduplicate player IDs in order, review news, and attach impacts to weekly."""
+    deduped = list(dict.fromkeys(player_ids))
+    review_fn = review_players if reviewer is None else reviewer
+    news_rev = review_fn(deduped, players_meta, decision)
+    return attach_news_impacts(weekly, news_rev), news_rev
+
+
+def run_weekly_waivers(
+    roster: Roster,
+    rosters: List[Roster],
+    projections: Dict[str, Any],
+    scoring: Dict[str, Any],
+    roster_positions: List[str],
+    players_meta: Dict[str, Any],
+    weekly: WeeklyContext,
+    season: str,
+    week: int,
+    *,
+    position: Optional[str] = None,
+    limit: int = 20,
+    trending_ids: Optional[Set[str]] = None,
+    reviewer: Optional[NewsReviewer] = None,
+) -> Tuple[WeeklyWaivers, WeeklyContext, NewsReview]:
+    """Shortlist weekly waiver targets, apply waiver news triage, and rank additions."""
+    shortlist = weekly_waiver_shortlist(
+        roster,
+        rosters,
+        projections,
+        scoring,
+        roster_positions,
+        players_meta,
+        weekly,
+        season,
+        week,
+        position=position,
+        limit=limit,
+        trending_ids=trending_ids,
+    )
+    news_pids = active_roster_pids(roster) + shortlist
+    updated_weekly, news_rev = apply_weekly_news(
+        weekly, news_pids, players_meta, "waiver", reviewer=reviewer
+    )
+    result = weekly_waivers(
+        roster,
+        rosters,
+        projections,
+        scoring,
+        roster_positions,
+        players_meta,
+        updated_weekly,
+        season,
+        week,
+        position=position,
+        limit=limit,
+        trending_ids=trending_ids,
+    )
+    return result, updated_weekly, news_rev
+
+
+def run_player_comparison(
+    player_ids: Sequence[str],
+    roster: Roster,
+    projections: Dict[str, Any],
+    scoring: Dict[str, Any],
+    roster_positions: List[str],
+    players_meta: Dict[str, Any],
+    weekly: WeeklyContext,
+    season: str,
+    week: int,
+    *,
+    reviewer: Optional[NewsReviewer] = None,
+) -> Tuple[PlayerComparison, WeeklyContext, NewsReview]:
+    """Validate rostered comparison targets, apply start news triage, and compare."""
+    ids = list(player_ids)
+    if len(ids) != 2 or len(set(ids)) != 2:
+        raise ValueError("A comparison requires two different players")
+    roster_pids = getattr(roster, "player_ids", None) or ()
+    if any(pid not in roster_pids for pid in ids):
+        raise ValueError("Start/sit comparisons require both players on the selected roster")
+    news_pids = active_roster_pids(roster) + ids
+    updated_weekly, news_rev = apply_weekly_news(
+        weekly, news_pids, players_meta, "start", reviewer=reviewer
+    )
+    result = compare_players(
+        ids,
+        roster,
+        projections,
+        scoring,
+        roster_positions,
+        players_meta,
+        updated_weekly,
+        season,
+        week,
+    )
+    return result, updated_weekly, news_rev
