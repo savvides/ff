@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from ff.contracts import Prospect
+from ff.core.text import sanitize_terminal_text
 from ff.prospects.espn import SKILL_POSITIONS, parse_number
 from ff.values.normalize import normalize_name
 
@@ -34,7 +35,7 @@ def _first_value(row: Dict[str, Any], aliases: Tuple[str, ...]) -> Any:
 def _clean_str(val: Any) -> Optional[str]:
     if val is None:
         return None
-    s = str(val).strip()
+    s = sanitize_terminal_text(str(val)).strip()
     if not s or s.upper() == "NA":
         return None
     return s
@@ -88,7 +89,8 @@ def parse_board_file(
     """
     board_path = Path(path)
     rows = _load_rows(board_path)
-    source_label = label.strip() if label and label.strip() else board_path.stem
+    raw_label = label if label and label.strip() else board_path.stem
+    source_label = sanitize_terminal_text(raw_label).strip() or "import"
 
     skipped = 0
     dedup: Dict[str, Tuple[int, Prospect]] = {}

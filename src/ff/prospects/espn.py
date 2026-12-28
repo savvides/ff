@@ -12,6 +12,7 @@ import requests
 
 from ff.contracts import Prospect
 from ff.core.http import get_json
+from ff.core.text import sanitize_terminal_text
 from ff.values.normalize import normalize_name
 
 ESPN_DRAFT_BASE = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl"
@@ -37,7 +38,7 @@ def _normalize_ref(url: str) -> str:
 def clean_str(val: Any) -> Optional[str]:
     if not isinstance(val, str):
         return None
-    s = val.strip()
+    s = sanitize_terminal_text(val).strip()
     return s if s and s.upper() != "NA" else None
 
 
@@ -100,11 +101,11 @@ def format_weight_value(val: Any) -> Optional[str]:
 def _extract_espn_id(data: Dict[str, Any], ref_url: Optional[str]) -> Optional[str]:
     raw_id = data.get("id")
     if raw_id is not None and not isinstance(raw_id, bool):
-        s = str(raw_id).strip()
+        s = sanitize_terminal_text(str(raw_id)).strip()
         if s:
             return s
     if ref_url:
-        tail = ref_url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1].strip()
+        tail = sanitize_terminal_text(ref_url.split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]).strip()
         if tail:
             return tail
     return None

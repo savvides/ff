@@ -34,6 +34,7 @@ from typing import AbstractSet, Callable, Dict, List, Optional, Sequence, Set, T
 
 from ff import cli
 from ff.analysis import apply_site_adjustments, offer_verdict, pick_ledger, pick_tier, value_all_rosters
+from ff.core.text import sanitize_terminal_text
 from ff.analysis.picks import find_team
 from ff.analysis.fit import positional_standing, startable_value, starting_assets
 from ff.cli import (
@@ -370,11 +371,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if not args.fc_only and mine_named(tok, my_fc_assets) is not None:
                 hint = "--fc-only or --market dp" if book.secondary_source == "ktc" else "--fc-only or --market ktc"
                 print(
-                    f"{tok}: on your roster in FantasyCalc, but unpriced in "
-                    f"{book.secondary_label} (pass {hint})"
+                    f"{sanitize_terminal_text(tok)}: on your roster in FantasyCalc, but unpriced in "
+                    f"{sanitize_terminal_text(book.secondary_label)} (pass {hint})"
                 )
             else:
-                print(f"not on your roster (or unpriced): {tok}")
+                print(f"not on your roster (or unpriced): {sanitize_terminal_text(tok)}")
             return 2
         sale.append(a)
     if args.balancers:
@@ -440,12 +441,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "pass --fc-only to include)"
             )
         for note in dict.fromkeys(book.secondary_notes):
-            print(f"note: {note}")
+            print(f"note: {sanitize_terminal_text(note)}")
 
-    sec_tag = _secondary_short(book)
+    sec_tag = sanitize_terminal_text(_secondary_short(book))
     for query, roster, theirs, their_origins in prepared:
         if roster is None:
-            print(f"\nno manager named {query}")
+            print(f"\nno manager named {sanitize_terminal_text(query)}")
             continue
         rows = search(
             sale,
@@ -463,7 +464,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             secondary_label=book.secondary_label,
             fc_only=args.fc_only,
         )
-        print(f"\n{roster.team_name}: {len(rows)} passing package(s)" + ("" if rows else " - none within the rule"))
+        safe_team = sanitize_terminal_text(roster.team_name)
+        print(f"\n{safe_team}: {len(rows)} passing package(s)" + ("" if rows else " - none within the rule"))
         for r in rows:
             for a in r["give_assets"] + r["assets"]:
                 if not a.is_pick:
@@ -475,7 +477,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sec_pct = r["secondary_pct"] if r["secondary_pct"] is not None else r["ktc_pct"]
             sec_pct_str = f"{sec_pct:.2f}%" if sec_pct is not None else "--%"
             ktc_site_str = f"{r['ktc_site_pct']:.1f}%" if r["ktc_site_pct"] is not None else "--%"
-            print(f"  give {' + '.join(r['give'])}  for  {' + '.join(r['get'])}")
+            give_names = " + ".join(sanitize_terminal_text(n) for n in r["give"])
+            get_names = " + ".join(sanitize_terminal_text(n) for n in r["get"])
+            print(f"  give {give_names}  for  {get_names}")
             if args.fc_only:
                 print(f"      FC {fc_give:,} vs {fc_get:,} ({fc_pct_str})   lineup {r['lineup_gain']:+,}")
             elif book.secondary_source == "dp":
@@ -490,13 +494,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             for a in r["assets"]:
                 age = f", {a.age:.0f}" if a.age and not a.is_pick else ""
-                warn = flags(a, dropped)
-                print(f"      - {a.name} ({a.position}{age}): {r['roles'][a.name]}"
+                warn = [sanitize_terminal_text(w) for w in flags(a, dropped)]
+                safe_name = sanitize_terminal_text(a.name)
+                safe_pos = sanitize_terminal_text(str(a.position))
+                safe_role = sanitize_terminal_text(r["roles"][a.name])
+                print(f"      - {safe_name} ({safe_pos}{age}): {safe_role}"
                       + (f"  [!] {'; '.join(warn)}" if warn else ""))
-            picks = [f"{n} = {my_origins[n]}" for n in r["give"] if n in my_origins]
-            picks += [f"{n} = {their_origins[n]}" for n in r["get"] if n in their_origins]
+            picks = [
+                f"{sanitize_terminal_text(n)} = {sanitize_terminal_text(my_origins[n])}"
+                for n in r["give"] if n in my_origins
+            ]
+            picks += [
+                f"{sanitize_terminal_text(n)} = {sanitize_terminal_text(their_origins[n])}"
+                for n in r["get"] if n in their_origins
+            ]
             if picks:
-                print("      picks: " + "; ".join(picks) + f" (tier from the original team's {basis})")
+                print(
+                    "      picks: " + "; ".join(picks)
+                    + f" (tier from the original team's {sanitize_terminal_text(basis)})"
+                )
     if offer_player_ids:
         news_rev = review_players(offer_player_ids, meta, "trade")
         render_news_review(news_rev, cli.console)

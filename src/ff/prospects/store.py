@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from ff.contracts import Prospect, ProspectSnapshot, ProspectTarget
 from ff.core.config import atomic_write, home
+from ff.core.text import sanitize_terminal_text
 from ff.values.normalize import normalize_name
 
 Priority = Literal["must", "target", "watch", "fade"]
@@ -96,17 +97,19 @@ class ProspectStore:
         board: Sequence[Prospect] = (),
     ) -> ProspectTarget:
         matched = self._match_prospect(name, board)
-        pos_override = position.strip().upper() if position and position.strip() else None
+        clean_pos = sanitize_terminal_text(position).strip().upper() if position else ""
+        pos_override = clean_pos or None
 
         if matched is not None:
             key = matched.prospect_key
-            display_name = matched.name
+            display_name = sanitize_terminal_text(matched.name).strip()
             resolved_pos: Optional[str] = pos_override or matched.position
         else:
-            key = normalize_name(name)
+            clean_name = sanitize_terminal_text(name).strip()
+            key = normalize_name(clean_name)
             if not key:
                 raise ValueError("Target name must not be empty.")
-            display_name = name.strip()
+            display_name = clean_name
             resolved_pos = pos_override
 
         targets = self.load_targets()
@@ -125,7 +128,7 @@ class ProspectStore:
             if my_rank is not None
             else (existing.my_rank if existing is not None else None)
         )
-        resolved_note = (
+        resolved_note = sanitize_terminal_text(
             note
             if note is not None
             else (existing.note if existing is not None else "")
@@ -173,7 +176,7 @@ class ProspectStore:
             raw_prospects = data.get("prospects", [])
             if not isinstance(raw_prospects, list):
                 raise ValueError(f"Corrupt imported board store {self._board_path}: 'prospects' must be a list.")
-            label = str(data.get("label") or "import")
+            label = sanitize_terminal_text(str(data.get("label") or "import")).strip() or "import"
             prospects = [Prospect.model_validate(item) for item in raw_prospects]
             return (label, prospects)
         except (json.JSONDecodeError, ValidationError, TypeError, OSError) as exc:

@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Set
 
 from ff.contracts import Asset, Format
 from ff.core.http import _cache_file, get_json
+from ff.core.text import sanitize_terminal_text
 from ff.values.dp import DynastyProcessClient
 from ff.values.ktc import KtcClient
 from ff.values.normalize import normalize_name, normalize_pick
@@ -32,9 +33,14 @@ def _asset_from_entry(
     approx_keys: Optional[Set[str]] = None,
 ) -> Asset:
     p = entry.get("player", {})
-    position = p.get("position")
+    raw_position = p.get("position")
+    position = sanitize_terminal_text(raw_position).strip() if isinstance(raw_position, str) else raw_position
     is_pick = position == "PICK"
-    name = p.get("name", "?")
+    raw_name = p.get("name", "?")
+    name = sanitize_terminal_text(str(raw_name)).strip() if raw_name is not None else "?"
+    name = name or "?"
+    raw_team = p.get("maybeTeam")
+    team = sanitize_terminal_text(raw_team).strip() if isinstance(raw_team, str) else raw_team
     if is_pick:
         ident = normalize_pick(name) or normalize_name(name)
     else:
@@ -65,7 +71,7 @@ def _asset_from_entry(
         name=name,
         kind="pick" if is_pick else "player",
         position=position,
-        team=p.get("maybeTeam"),
+        team=team,
         age=p.get("maybeAge"),
         value=int(entry.get("value", 0) or 0),
         secondary_value=sec_val,
