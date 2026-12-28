@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from typing import Any, Callable, Dict, List, Optional
 
 from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
 
+from ff.output import (
+    emit_json,
+    get_console,
+    is_json,
+    is_plain,
+    render_line,
+    render_panel,
+    render_table,
+    serialize_value,
+)
 from ff.qa.models import QACheck, QAInvariantError, QAReport
 from ff.qa.validators import (
     validate_ask,
@@ -100,33 +109,86 @@ def run_qa(command_name: str, **kwargs: Any) -> QAReport:
 
 
 
-def render_qa_footer(report: QAReport, console: Console, mode: Optional[str] = None) -> None:
+def _emit_qa_json(payload: Any, console: Optional[Console]) -> None:
+    if console is not None and console.record:
+        con = get_console(console)
+        con.print(json.dumps(serialize_value(payload), indent=2), markup=False, highlight=False)
+    else:
+        emit_json(payload)
+
+
+def render_qa_footer(
+    report: QAReport,
+    console: Optional[Console] = None,
+    mode: Optional[str] = None,
+) -> None:
     """Render the post-command QA status footer to the console."""
     resolved_mode = mode or get_qa_mode()
 
     if resolved_mode == "off":
         if not report.passed:
-            # If an error occurred even in off mode, surface a subtle warning
-            console.print(f"[dim red]⚠ QA Invariant Warning in {report.command}: {len(report.errors)} issue(s) detected[/]")
+            if is_json():
+                _emit_qa_json(report, console)
+                return
+            if is_plain():
+                render_line(
+                    f"WARNING: QA Invariant Warning in {report.command}: "
+                    f"{len(report.errors)} issue(s) detected",
+                    markup=False,
+                    console=console,
+                )
+            else:
+                render_line(
+                    f"[dim red]⚠ QA Invariant Warning in {report.command}: "
+                    f"{len(report.errors)} issue(s) detected[/]",
+                    console=console,
+                )
+        return
+
+    if is_json():
+        _emit_qa_json(report, console)
         return
 
     if resolved_mode in ("summary", "strict"):
         if report.passed:
-            console.print(f"[dim green]✔ QA: {report.checks_passed} checks passed ({report.duration_ms:.1f}ms)[/]")
+            if is_plain():
+                render_line(
+                    f"PASS: QA: {report.checks_passed} checks passed ({report.duration_ms:.1f}ms)",
+                    markup=False,
+                    console=console,
+                )
+            else:
+                render_line(
+                    f"[dim green]✔ QA: {report.checks_passed} checks passed ({report.duration_ms:.1f}ms)[/]",
+                    console=console,
+                )
         else:
-            console.print(f"[bold red]✖ QA: {report.checks_failed}/{len(report.checks)} checks failed ({report.duration_ms:.1f}ms)[/]")
-            for err in report.errors:
-                console.print(f"  [red]• {err}[/]")
+            if is_plain():
+                render_line(
+                    f"FAIL: QA: {report.checks_failed}/{len(report.checks)} "
+                    f"checks failed ({report.duration_ms:.1f}ms)",
+                    markup=False,
+                    console=console,
+                )
+                for err in report.errors:
+                    render_line(f"  - {err}", markup=False, console=console)
+            else:
+                render_line(
+                    f"[bold red]✖ QA: {report.checks_failed}/{len(report.checks)} "
+                    f"checks failed ({report.duration_ms:.1f}ms)[/]",
+                    console=console,
+                )
+                for err in report.errors:
+                    render_line(f"  [red]• {err}[/]", console=console)
         if report.warnings:
             for warn in report.warnings:
-                console.print(f"  [yellow]• {warn}[/]")
+                if is_plain():
+                    render_line(f"  - {warn}", markup=False, console=console)
+                else:
+                    render_line(f"  [yellow]• {warn}[/]", console=console)
 
     elif resolved_mode == "verbose":
-        t = Table(title=f"QA Inspection — {report.command} ({report.duration_ms:.1f}ms)", show_edge=False)
-        t.add_column("status", justify="center", width=8)
-        t.add_column("check name", style="bold")
-        t.add_column("details")
-
+        rows = []
         for c in report.checks:
             if c.passed:
                 status = "[green]PASS[/]"
@@ -137,12 +199,25 @@ def render_qa_footer(report: QAReport, console: Console, mode: Optional[str] = N
             else:
                 status = "[bold red]FAIL[/]"
                 details = f"[red]{c.message}[/]"
-            t.add_row(status, c.name, details)
+            rows.append((status, c.name, details))
 
-        console.print(t)
+        render_table(
+            f"QA Inspection — {report.command} ({report.duration_ms:.1f}ms)",
+            (
+                {"header": "status", "justify": "center", "width": 8},
+                {"header": "check name", "style": "bold"},
+                "details",
+            ),
+            rows,
+            show_edge=False,
+            console=console,
+        )
 
 
-def render_qa_full_report(reports: List[QAReport], console: Console) -> None:
+def render_qa_full_report(
+    reports: List[QAReport],
+    console: Optional[Console] = None,
+) -> None:
     """Render a comprehensive multi-command QA health scorecard."""
     total_checks = sum(len(r.checks) for r in reports)
     total_passed = sum(r.checks_passed for r in reports)
@@ -151,32 +226,60 @@ def render_qa_full_report(reports: List[QAReport], console: Console) -> None:
 
     all_passed = all(r.passed for r in reports)
 
-    t = Table(title=f"QA Health Scorecard — {len(reports)} Commands Audited")
-    t.add_column("command", style="bold")
-    t.add_column("status", justify="center")
-    t.add_column("passed", justify="right")
-    t.add_column("failed", justify="right")
-    t.add_column("latency", justify="right")
-    t.add_column("notes")
+    if is_json():
+        _emit_qa_json(
+            {
+                "passed": all_passed,
+                "total_checks": total_checks,
+                "checks_passed": total_passed,
+                "checks_failed": total_failed,
+                "total_duration_ms": round(total_duration, 2),
+                "reports": reports,
+            },
+            console,
+        )
+        return
 
+    rows = []
     for r in reports:
         status = "[green]PASS[/]" if r.passed else "[bold red]FAIL[/]"
-        notes = f"[red]{len(r.errors)} errors[/]" if r.errors else ("[yellow]warnings[/]" if r.warnings else "[dim]clean[/]")
-        t.add_row(
+        notes = (
+            f"[red]{len(r.errors)} errors[/]"
+            if r.errors
+            else ("[yellow]warnings[/]" if r.warnings else "[dim]clean[/]")
+        )
+        rows.append((
             r.command,
             status,
             str(r.checks_passed),
             str(r.checks_failed),
             f"{r.duration_ms:.1f}ms",
             notes,
-        )
+        ))
 
-    console.print(t)
+    render_table(
+        f"QA Health Scorecard — {len(reports)} Commands Audited",
+        (
+            {"header": "command", "style": "bold"},
+            ("status", "center"),
+            ("passed", "right"),
+            ("failed", "right"),
+            ("latency", "right"),
+            "notes",
+        ),
+        rows,
+        console=console,
+    )
 
-    badge = "[bold green]ALL INVARIANTS PASSED[/]" if all_passed else "[bold red]INVARIANT FAILURES DETECTED[/]"
-    console.print(Panel.fit(
+    badge = (
+        "[bold green]ALL INVARIANTS PASSED[/]"
+        if all_passed
+        else "[bold red]INVARIANT FAILURES DETECTED[/]"
+    )
+    render_panel(
         f"Result: {badge}\n"
         f"Checks: [green]{total_passed} passed[/] / [red]{total_failed} failed[/] ({total_checks} total)\n"
         f"Total Audit Latency: [cyan]{total_duration:.1f}ms[/]",
         title="QA Summary",
-    ))
+        console=console,
+    )

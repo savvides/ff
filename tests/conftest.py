@@ -19,11 +19,15 @@ def load(name: str):
 
 @pytest.fixture(autouse=True)
 def ff_home(tmp_path, monkeypatch, request):
+    from ff.output import reset_output
+
+    reset_output()
     monkeypatch.setenv("FF_HOME", str(tmp_path / ".ff"))
     if "live" not in request.keywords:
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.delenv("FF_DECISIONS", raising=False)
-    return tmp_path
+    yield tmp_path
+    reset_output()
 
 
 @pytest.fixture(autouse=True)

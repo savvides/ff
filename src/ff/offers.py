@@ -30,9 +30,18 @@ import argparse
 import itertools
 import sys
 from pathlib import Path
-from typing import AbstractSet, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypedDict
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 
 from ff import cli
+from ff.output import (
+    configure_output,
+    emit_error,
+    emit_json,
+    get_console,
+    is_json,
+    is_plain,
+    sanitize_plain,
+)
 from ff.analysis import apply_site_adjustments, offer_verdict, pick_ledger, pick_tier, value_all_rosters
 from ff.analysis.picks import find_team
 from ff.analysis.fit import positional_standing, startable_value, starting_assets
@@ -264,19 +273,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="load KeepTradeCut values from a local ktc_pool.json file")
     ap.add_argument("--fc-only", action="store_true",
                     help="evaluate using FantasyCalc only (skip secondary market)")
+    ap.add_argument("--format", dest="output_format", default=None,
+                    help="output format: rich, plain, or json")
+    ap.add_argument("--no-color", action="store_true",
+                    help="disable ANSI colors")
     args = ap.parse_args(argv)
+
+    if args.output_format is not None or args.no_color:
+        try:
+            configure_output(fmt=args.output_format, no_color=args.no_color)
+        except ValueError as err:
+            emit_error(str(err))
+            return 2
+
+    def _out(msg: str) -> None:
+        if not is_json():
+            print(sanitize_plain(msg, markup=False) if is_plain() else msg)
+
+    def _fail_offers(msg: str, code: int) -> int:
+        if is_json():
+            emit_error(msg)
+        else:
+            _out(msg)
+        return code
 
     market_clean = args.market.strip().lower()
     if market_clean not in ("dp", "ktc", "dealer"):
-        print("--market must be dp or ktc.")
-        return 2
+        return _fail_offers("--market must be dp or ktc.", 2)
     sec = "ktc" if (market_clean in ("ktc", "dealer") or args.ktc_file is not None) else "dp"
 
     try:
         cfg = load_config()
     except FileNotFoundError as err:
-        print(err)
-        return 1
+        return _fail_offers(str(err), 1)
     sc = SleeperClient()
     league = sc.league(cfg.league_id) or {}
     fmt = detect_format(league) if league else cfg.format
@@ -284,21 +313,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         client = ValuesClient(secondary=sec, ktc_file=args.ktc_file)
         book = client.fetch(fmt, include_secondary=not args.fc_only, fresh=True)
     except ValueError as err:
-        print(f"error: {err}")
-        return 1
+        return _fail_offers(f"error: {err}", 1)
     if not args.fc_only and not _has_secondary(book):
-        print(
+        return _fail_offers(
             f"{book.secondary_label} values unavailable — retry, "
-            "pass --ktc-file <path>, or pass --fc-only."
+            "pass --ktc-file <path>, or pass --fc-only.",
+            1,
         )
-        return 1
     problems = check_calculators(
         book.secondary_html,
         check_ktc=(not args.fc_only and book.secondary_source == "ktc"),
     )
     if problems:
-        print("cannot judge any offer: " + "; ".join(problems))
-        return 1
+        return _fail_offers("cannot judge any offer: " + "; ".join(problems), 1)
     users = sc.league_users(cfg.league_id)
     rosters = build_rosters(sc.rosters(cfg.league_id), users)
     meta = sc.players()
@@ -327,8 +354,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     mine = next((r for r in rosters if r.owner_id == cfg.user_id), None)
     if mine is None:
-        print("could not find your team in this league. Re-run `ff setup <sleeper-username>`.")
-        return 1
+        return _fail_offers("could not find your team in this league. Re-run `ff setup <sleeper-username>`.", 1)
     my_val = val_of[mine.roster_id]
     needs = {s.position for s in positional_standing(my_val, valuations, roster_positions) if s.is_hole}
     dropped = {str(t.get("player_id")) for t in sc.trending(kind="drop", limit=50)}
@@ -369,13 +395,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if a is None:
             if not args.fc_only and mine_named(tok, my_fc_assets) is not None:
                 hint = "--fc-only or --market dp" if book.secondary_source == "ktc" else "--fc-only or --market ktc"
-                print(
+                return _fail_offers(
                     f"{tok}: on your roster in FantasyCalc, but unpriced in "
-                    f"{book.secondary_label} (pass {hint})"
+                    f"{book.secondary_label} (pass {hint})",
+                    2,
                 )
-            else:
-                print(f"not on your roster (or unpriced): {tok}")
-            return 2
+            return _fail_offers(f"not on your roster (or unpriced): {tok}", 2)
         sale.append(a)
     if args.balancers:
         balancers = [a for a in (mine_named(t, my_assets) for t in args.balancers) if a is not None]
@@ -416,36 +441,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     offer_player_ids: List[str] = [a.id for a in sale if not a.is_pick]
     needs_str = ", ".join(sorted(needs)) or "none below the league median"
     if args.fc_only:
-        print(
+        _out(
             f"values live: FantasyCalc (FC-only mode); calculators verified; "
             f"rule: under 10% in FantasyCalc; your needs: {needs_str}"
         )
     elif book.secondary_source == "dp":
-        print(
+        _out(
             f"values live: FantasyCalc + {book.secondary_label}; calculators verified; "
             f"rule: under 10% in FantasyCalc and {book.secondary_label}; your needs: {needs_str}"
         )
     else:
         top_str = f" (top {book.secondary_top:,})" if book.secondary_top is not None else ""
-        print(
+        _out(
             f"values live: FantasyCalc + {book.secondary_label}{top_str}; calculators verified; "
             f"rule: under 10% in both markets and {book.secondary_label} says Fair; "
             f"your needs: {needs_str}"
         )
+    notes_list: List[str] = []
     if not args.fc_only:
         if book.secondary_source == "dp" and skipped_seasons:
             seasons_str = ", ".join(sorted(skipped_seasons))
-            print(
-                f"note: skipped {seasons_str} picks (unpriced in {book.secondary_label}; "
+            skip_note = (
+                f"skipped {seasons_str} picks (unpriced in {book.secondary_label}; "
                 "pass --fc-only to include)"
             )
+            notes_list.append(skip_note)
+            _out(f"note: {skip_note}")
         for note in dict.fromkeys(book.secondary_notes):
-            print(f"note: {note}")
+            notes_list.append(note)
+            _out(f"note: {note}")
 
     sec_tag = _secondary_short(book)
+    managers_json: List[Dict[str, Any]] = []
     for query, roster, theirs, their_origins in prepared:
         if roster is None:
-            print(f"\nno manager named {query}")
+            _out(f"\nno manager named {query}")
+            managers_json.append({"query": query, "team_name": None, "found": False, "packages": []})
             continue
         rows = search(
             sale,
@@ -463,7 +494,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             secondary_label=book.secondary_label,
             fc_only=args.fc_only,
         )
-        print(f"\n{roster.team_name}: {len(rows)} passing package(s)" + ("" if rows else " - none within the rule"))
+        _out(f"\n{roster.team_name}: {len(rows)} passing package(s)" + ("" if rows else " - none within the rule"))
+        pkg_list: List[Dict[str, Any]] = []
         for r in rows:
             for a in r["give_assets"] + r["assets"]:
                 if not a.is_pick:
@@ -475,32 +507,74 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             sec_pct = r["secondary_pct"] if r["secondary_pct"] is not None else r["ktc_pct"]
             sec_pct_str = f"{sec_pct:.2f}%" if sec_pct is not None else "--%"
             ktc_site_str = f"{r['ktc_site_pct']:.1f}%" if r["ktc_site_pct"] is not None else "--%"
-            print(f"  give {' + '.join(r['give'])}  for  {' + '.join(r['get'])}")
+            _out(f"  give {' + '.join(r['give'])}  for  {' + '.join(r['get'])}")
             if args.fc_only:
-                print(f"      FC {fc_give:,} vs {fc_get:,} ({fc_pct_str})   lineup {r['lineup_gain']:+,}")
+                _out(f"      FC {fc_give:,} vs {fc_get:,} ({fc_pct_str})   lineup {r['lineup_gain']:+,}")
             elif book.secondary_source == "dp":
-                print(
+                _out(
                     f"      FC {fc_give:,} vs {fc_get:,} ({fc_pct_str})   {sec_tag} {k_str} "
                     f"({sec_pct_str})   lineup {r['lineup_gain']:+,}"
                 )
             else:
-                print(
+                _out(
                     f"      FC {fc_give:,} vs {fc_get:,} ({fc_pct_str})   {sec_tag} {k_str} "
                     f"({sec_pct_str}, site {ktc_site_str})   lineup {r['lineup_gain']:+,}"
                 )
             for a in r["assets"]:
                 age = f", {a.age:.0f}" if a.age and not a.is_pick else ""
                 warn = flags(a, dropped)
-                print(f"      - {a.name} ({a.position}{age}): {r['roles'][a.name]}"
-                      + (f"  [!] {'; '.join(warn)}" if warn else ""))
+                _out(f"      - {a.name} ({a.position}{age}): {r['roles'][a.name]}"
+                     + (f"  [!] {'; '.join(warn)}" if warn else ""))
             picks = [f"{n} = {my_origins[n]}" for n in r["give"] if n in my_origins]
             picks += [f"{n} = {their_origins[n]}" for n in r["get"] if n in their_origins]
             if picks:
-                print("      picks: " + "; ".join(picks) + f" (tier from the original team's {basis})")
+                _out("      picks: " + "; ".join(picks) + f" (tier from the original team's {basis})")
+            pkg_list.append({
+                "give": r["give"],
+                "get": r["get"],
+                "give_assets": r["give_assets"],
+                "get_assets": r["assets"],
+                "roles": r["roles"],
+                "flags": {a.name: flags(a, dropped) for a in r["assets"]},
+                "lineup_gain": r["lineup_gain"],
+                "fc_pct": r["fc_pct"],
+                "secondary_pct": sec_pct,
+                "ktc_site_pct": r["ktc_site_pct"],
+                "fc_totals": {"give": fc_give, "get": fc_get},
+                "secondary_totals": {"give": k_give, "get": k_get},
+                "net_youth": r["net_youth"],
+                "their_winnow": r["their_winnow"],
+                "pick_origins": picks,
+            })
+        managers_json.append({
+            "query": query,
+            "team_name": roster.team_name,
+            "roster_id": roster.roster_id,
+            "found": True,
+            "packages": pkg_list,
+        })
+    news_rev = None
+    qa_rep = None
     if offer_player_ids:
         news_rev = review_players(offer_player_ids, meta, "trade")
-        render_news_review(news_rev, cli.console)
-        run_qa("news_review", review=news_rev)
+        if not is_json():
+            render_news_review(news_rev, get_console(cli.console))
+        qa_rep = run_qa("news_review", review=news_rev)
+    if is_json():
+        emit_json(
+            {
+                "sell": [a.name for a in sale],
+                "market": "fc" if args.fc_only else (book.secondary_source or sec),
+                "secondary_label": book.secondary_label,
+                "fc_only": args.fc_only,
+                "needs": sorted(needs),
+                "basis": basis,
+                "notes": notes_list,
+                "managers": managers_json,
+                "news_review": news_rev,
+            },
+            qa_report=qa_rep,
+        )
     return 0
 
 

@@ -11,8 +11,15 @@ from typing import Any, Callable, Dict, List, NoReturn, Optional, Sequence, Tupl
 import requests
 import typer
 from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
+
+from ff.output import (
+    emit_json,
+    get_console,
+    is_json,
+    render_line,
+    render_panel,
+    render_table,
+)
 
 from ff.analysis import positional_standing, value_all_rosters
 from ff.analysis.picks import (
@@ -80,7 +87,7 @@ def _cli() -> Any:
 
 
 def _console() -> Console:
-    return _cli().console
+    return get_console(_cli().console)
 
 
 def _fail(msg: str) -> NoReturn:
@@ -229,11 +236,12 @@ def _fetch_board_and_snapshots(
 def _print_warnings_and_empty(draft_year: int, warnings: Sequence[str], *, empty_board: bool) -> None:
     con = _console()
     for w in warnings:
-        con.print(f"[yellow]note: {w}[/]")
+        render_line(f"[yellow]note: {w}[/]", console=con)
     if empty_board:
-        con.print(
+        render_line(
             f"[yellow]No prospects available for the {draft_year} draft class.[/] "
-            "Import a custom board with `ff class import <file>` or retry when feeds are available."
+            "Import a custom board with `ff class import <file>` or retry when feeds are available.",
+            console=con,
         )
 
 
@@ -347,9 +355,7 @@ def _render_owned_picks_table(
     num_teams: int,
 ) -> None:
     con = _console()
-    ot = Table(title=title)
-    for col in ("Pick", "Origin", "Range", "Likely Prospects"):
-        ot.add_column(col)
+    rows = []
     for po in owned_outlooks:
         slot_int = max(1, min(num_teams, round(po.expected_slot)))
         pick_lbl = f"{po.round}.{slot_int:02d}"
@@ -361,8 +367,8 @@ def _render_owned_picks_table(
             f"{ppo.name} ({ppo.position}, {ppo.avail_pct:.0%} avail)"
             for ppo in po.prospects[:4]
         ) or "-"
-        ot.add_row(pick_lbl, origin_lbl, range_lbl, likely)
-    con.print(ot)
+        rows.append((pick_lbl, origin_lbl, range_lbl, likely))
+    render_table(title, ("Pick", "Origin", "Range", "Likely Prospects"), rows, console=con)
 
 # --- board ----------------------------------------------------------------
 
@@ -416,8 +422,21 @@ def _run_board(
     )
     all_warnings = extra_warnings + warnings
     if not board_list:
-        _print_warnings_and_empty(draft_year, all_warnings, empty_board=True)
         qa_rep = run_qa("prospect_board", board=board_list)
+        if is_json():
+            emit_json(
+                {
+                    "draft_year": draft_year,
+                    "source": src_clean,
+                    "format": cfg.format,
+                    "prospects": [],
+                    "total_prospects": 0,
+                    "warnings": all_warnings,
+                },
+                qa_report=qa_rep,
+            )
+            return
+        _print_warnings_and_empty(draft_year, all_warnings, empty_board=True)
         render_qa_footer(qa_rep, con)
         return
 
@@ -452,9 +471,26 @@ def _run_board(
         display = [p for p in display if p.prospect_key in targets_by_key]
     display = display[:limit]
 
+    qa_rep = run_qa("prospect_board", board=board_list)
+    if is_json():
+        emit_json(
+            {
+                "draft_year": draft_year,
+                "source": board_list[0].source,
+                "source_label": board_list[0].source_label,
+                "format": cfg.format,
+                "prospects": display,
+                "total_prospects": len(board_list),
+                "targets": targets,
+                "moves": moves,
+                "warnings": all_warnings,
+            },
+            qa_report=qa_rep,
+        )
+        return
+
     if not display:
-        con.print(f"[yellow]No {draft_year} prospects match the active filters.[/]")
-        qa_rep = run_qa("prospect_board", board=board_list)
+        render_line(f"[yellow]No {draft_year} prospects match the active filters.[/]", console=con)
         render_qa_footer(qa_rep, con)
         return
 
@@ -463,11 +499,12 @@ def _run_board(
         + (f" [{pos_clean}]" if pos_clean else "")
         + (" [targets only]" if targets_only else "")
     )
-    t = Table(title=title)
     right_cols = {"#", "MyRk", "NFL Rk", "Tier"}
-    for col in ("#", "MyRk", "Prospect", "Pos", "College", "NFL Rk", "Proj Pick Range", "Trend", "Tag", "Tier"):
-        t.add_column(col, justify="right" if col in right_cols else "left")
-
+    cols = [
+        (col, "right" if col in right_cols else "left")
+        for col in ("#", "MyRk", "Prospect", "Pos", "College", "NFL Rk", "Proj Pick Range", "Trend", "Tag", "Tier")
+    ]
+    rows = []
     for p in display:
         tgt = targets_by_key.get(p.prospect_key)
         my_rk = str(tgt.my_rank) if (tgt is not None and tgt.my_rank is not None) else "-"
@@ -476,7 +513,7 @@ def _run_board(
             if tgt is not None
             else "-"
         )
-        t.add_row(
+        rows.append((
             str(p.class_rank),
             my_rk,
             p.name,
@@ -487,13 +524,13 @@ def _run_board(
             _format_move(moves_by_key.get(p.prospect_key)),
             tag_cell,
             str(p.tier),
-        )
-    con.print(t)
-    con.print(
+        ))
+    render_table(title, cols, rows, console=con)
+    render_line(
         f"[dim]Showing {len(display)} of {len(board_list)} prospects ({board_list[0].source_label}). "
-        "Personal MyRk overrides reorder your board only.[/]"
+        "Personal MyRk overrides reorder your board only.[/]",
+        console=con,
     )
-    qa_rep = run_qa("prospect_board", board=board_list)
     render_qa_footer(qa_rep, con)
 
 
@@ -577,6 +614,9 @@ def mock(
         players_meta=players_meta,
     )
     if not board_list:
+        if is_json():
+            emit_json({"draft_year": draft_year, "mock": None, "warnings": warnings})
+            return
         _print_warnings_and_empty(draft_year, warnings, empty_board=True)
         return
     _print_warnings_and_empty(draft_year, warnings, empty_board=False)
@@ -599,21 +639,34 @@ def mock(
         sims=sims,
     )
 
-    mine = cli._pick_roster(rosters, None, cfg.user_id)
-    con.print(
-        Panel.fit(
-            f"[bold]{draft_year} Rookie Mock[/]   source: [cyan]{mock_res.source_label}[/]   "
-            f"rounds: {mock_res.rounds}   sims: {mock_res.sims:,}   "
-            f"prospects: {mock_res.prospect_count}\n"
-            f"[dim]draft order basis: {order_basis} ({cfg.format.label()})[/]",
-            title="ff class mock",
+    qa_rep = run_qa("rookie_mock", mock=mock_res, rosters=rosters)
+    if is_json():
+        emit_json(
+            {
+                "draft_year": draft_year,
+                "order_basis": order_basis,
+                "mock": mock_res,
+                "warnings": warnings,
+            },
+            qa_report=qa_rep,
         )
+        return
+
+    mine = cli._pick_roster(rosters, None, cfg.user_id)
+    render_panel(
+        f"[bold]{draft_year} Rookie Mock[/]   source: [cyan]{mock_res.source_label}[/]   "
+        f"rounds: {mock_res.rounds}   sims: {mock_res.sims:,}   "
+        f"prospects: {mock_res.prospect_count}\n"
+        f"[dim]draft order basis: {order_basis} ({cfg.format.label()})[/]",
+        title="ff class mock",
+        console=con,
     )
 
-    mt = Table(title=f"Illustrative Rookie Mock ({draft_year})")
-    for col in ("Pick", "Owner", "Origin", "Window", "Prospect", "Pos", "Rk", "Rationale"):
-        mt.add_column(col, justify="right" if col == "Rk" else "left")
-
+    mt_cols = [
+        (col, "right" if col == "Rk" else "left")
+        for col in ("Pick", "Owner", "Origin", "Window", "Prospect", "Pos", "Rk", "Rationale")
+    ]
+    mt_rows = []
     for mp in mock_res.illustrative:
         is_mine = bool(mine and mp.owner_roster_id == mine.roster_id)
         owner_cell = f"[bold]{mp.owner_team}[/]" if is_mine else mp.owner_team
@@ -630,7 +683,7 @@ def mock(
             if tgt is not None
             else mp.prospect_name
         )
-        mt.add_row(
+        mt_rows.append((
             mp.pick_label,
             owner_cell,
             origin_cell,
@@ -639,13 +692,14 @@ def mock(
             mp.position,
             str(mp.class_rank),
             mp.rationale,
-        )
-    con.print(mt)
+        ))
+    render_table(f"Illustrative Rookie Mock ({draft_year})", mt_cols, mt_rows, console=con)
 
     if mock_res.truncated:
-        con.print(
+        render_line(
             f"[yellow]note:[/] prospect pool ({mock_res.prospect_count}) is smaller than "
-            f"{mock_res.rounds * mock_res.num_teams} mock slots; mock capped at {len(mock_res.illustrative)} picks."
+            f"{mock_res.rounds * mock_res.num_teams} mock slots; mock capped at {len(mock_res.illustrative)} picks.",
+            console=con,
         )
 
     if mine is not None:
@@ -657,7 +711,6 @@ def mock(
                 mock_res.num_teams,
             )
 
-    qa_rep = run_qa("rookie_mock", mock=mock_res, rosters=rosters)
     render_qa_footer(qa_rep, con)
 
 
@@ -714,6 +767,9 @@ def pick(
         players_meta=players_meta,
     )
     if not board_list:
+        if is_json():
+            emit_json({"draft_year": draft_year, "query": query, "outlooks": [], "warnings": warnings})
+            return
         _print_warnings_and_empty(draft_year, warnings, empty_board=True)
         return
     _print_warnings_and_empty(draft_year, warnings, empty_board=False)
@@ -750,17 +806,42 @@ def pick(
             else (match_roster_by_query(team_frag, rosters) if team_frag else None)
         )
         if matched_team is not None:
-            con.print(
-                f"[yellow]{matched_team.team_name} currently owns no matching {draft_year} picks for '{query}'.[/]"
+            if is_json():
+                emit_json(
+                    {
+                        "draft_year": draft_year,
+                        "query": query,
+                        "team": matched_team.team_name,
+                        "order_basis": order_basis,
+                        "outlooks": [],
+                        "warnings": warnings,
+                    }
+                )
+                return
+            render_line(
+                f"[yellow]{matched_team.team_name} currently owns no matching {draft_year} picks for '{query}'.[/]",
+                console=con,
             )
             return
         _fail(f"no matching {draft_year} picks found for '{query}'.")
 
     outlook_by_key = {(po.round, po.original_roster_id): po for po in mock_res.pick_outlooks}
-    for rnd, orig_rid in matches:
-        po = outlook_by_key.get((rnd, orig_rid))
-        if po is None:
-            continue
+    matched_outlooks = [outlook_by_key[k] for k in matches if k in outlook_by_key]
+    qa_rep = run_qa("rookie_mock", mock=mock_res, rosters=rosters)
+    if is_json():
+        emit_json(
+            {
+                "draft_year": draft_year,
+                "query": query,
+                "order_basis": order_basis,
+                "outlooks": matched_outlooks,
+                "warnings": warnings,
+            },
+            qa_report=qa_rep,
+        )
+        return
+
+    for po in matched_outlooks:
         slot_int = max(1, min(mock_res.num_teams, round(po.expected_slot)))
         origin_txt = f"acquired from {po.original_team}" if po.acquired else "own pick"
         slot_dist = ", ".join(
@@ -778,7 +859,7 @@ def pick(
             header_lines.append(f"Slot distribution: {slot_dist}")
         if po.bubble_note:
             header_lines.append(f"[yellow]{po.bubble_note}[/]")
-        con.print(Panel.fit("\n".join(header_lines), title=f"Pick Outlook — {po.owner_team}"))
+        render_panel("\n".join(header_lines), title=f"Pick Outlook — {po.owner_team}", console=con)
 
         top_rows = list(po.prospects[:12])
         seen_keys = {ppo.prospect_key for ppo in top_rows}
@@ -788,13 +869,17 @@ def pick(
                 seen_keys.add(ppo.prospect_key)
 
         if not top_rows:
-            con.print("[dim]No prospects projected to reach this pick (board depth exhausted earlier).[/]")
+            render_line(
+                "[dim]No prospects projected to reach this pick (board depth exhausted earlier).[/]",
+                console=con,
+            )
             continue
 
-        pt = Table(title=f"Prospect Odds at {po.round}.{slot_int:02d} ({po.owner_team})")
-        for col in ("Prospect", "Pos", "Rk", "Tier", "% Avail", "% Taken Here", "Tag"):
-            pt.add_column(col, justify="right" if col in ("Rk", "Tier", "% Avail", "% Taken Here") else "left")
-
+        pt_cols = [
+            (col, "right" if col in ("Rk", "Tier", "% Avail", "% Taken Here") else "left")
+            for col in ("Prospect", "Pos", "Rk", "Tier", "% Avail", "% Taken Here", "Tag")
+        ]
+        pt_rows = []
         for ppo in top_rows:
             is_target = ppo.priority is not None
             name_cell = f"[bold]{ppo.name}[/]" if is_target else ppo.name
@@ -803,7 +888,7 @@ def pick(
                 if ppo.priority is not None and ppo.priority in TAG_STYLES
                 else "-"
             )
-            pt.add_row(
+            pt_rows.append((
                 name_cell,
                 ppo.position,
                 str(ppo.class_rank),
@@ -811,10 +896,9 @@ def pick(
                 f"{ppo.avail_pct:.0%}",
                 f"{ppo.taken_pct:.0%}",
                 tag_cell,
-            )
-        con.print(pt)
+            ))
+        render_table(f"Prospect Odds at {po.round}.{slot_int:02d} ({po.owner_team})", pt_cols, pt_rows, console=con)
 
-    qa_rep = run_qa("rookie_mock", mock=mock_res, rosters=rosters)
     render_qa_footer(qa_rep, con)
 
 
@@ -885,6 +969,9 @@ def target_add(
         position=pos_clean,
         board=board_list,
     )
+    if is_json():
+        emit_json({"draft_year": draft_year, "target": saved})
+        return
     details = [f"[{TAG_STYLES[saved.priority]}]{saved.priority}[/]"]
     if saved.position:
         details.append(saved.position)
@@ -892,7 +979,7 @@ def target_add(
         details.append(f"MyRk #{saved.my_rank}")
     if saved.note:
         details.append(f'"{saved.note}"')
-    con.print(f"[bold green]Saved target[/] ({draft_year}): [bold]{saved.name}[/] — " + " | ".join(details))
+    render_line(f"[bold green]Saved target[/] ({draft_year}): [bold]{saved.name}[/] — " + " | ".join(details), console=con)
 
 
 @target_app.command(name="remove")
@@ -905,10 +992,14 @@ def target_remove(
     con = _console()
     draft_year, _ = _resolve_year_only(year)
     store = ProspectStore(draft_year)
-    if store.remove_target(name):
-        con.print(f"[green]Removed[/] '{name}' from {draft_year} targets.")
+    removed = store.remove_target(name)
+    if is_json():
+        emit_json({"draft_year": draft_year, "name": name, "removed": removed})
+        return
+    if removed:
+        render_line(f"[green]Removed[/] '{name}' from {draft_year} targets.", console=con)
     else:
-        con.print(f"[yellow]No target matching '{name}' in {draft_year} watchlist.[/]")
+        render_line(f"[yellow]No target matching '{name}' in {draft_year} watchlist.[/]", console=con)
 
 
 @target_app.command(name="list")
@@ -925,7 +1016,10 @@ def target_list(
     store = ProspectStore(draft_year)
     targets = store.load_targets()
     if not targets:
-        con.print(f"[dim]No targets saved for {draft_year}. Add one with `ff class target add \"<name>\"`.[/]")
+        if is_json():
+            emit_json({"draft_year": draft_year, "targets": [], "reachability": {}, "moves": {}, "warnings": []})
+            return
+        render_line(f"[dim]No targets saved for {draft_year}. Add one with `ff class target add \"<name>\"`.[/]", console=con)
         return
 
     moves_by_key: Dict[str, StockMove] = {}
@@ -991,15 +1085,27 @@ def target_list(
         except requests.exceptions.RequestException as exc:
             warnings.append(f"League/market data unavailable ({exc}); showing saved watchlist.")
 
+    ordered_targets = sorted(targets, key=lambda tgt: _target_sort_key(tgt, board_by_key))
+    if is_json():
+        emit_json(
+            {
+                "draft_year": draft_year,
+                "targets": ordered_targets,
+                "reachability": reach_by_key,
+                "moves": moves_by_key,
+                "warnings": warnings,
+            }
+        )
+        return
+
     _print_warnings_and_empty(draft_year, warnings, empty_board=False)
 
-    t = Table(title=f"Target Watchlist ({draft_year})")
     right_cols = {"MyRk", "Rk", "Reachable"}
-    for col in ("Prospect", "Pos", "Tag", "MyRk", "Rk", "Move", "p10-p90", "Best Pick", "Reachable", "Note"):
-        t.add_column(col, justify="right" if col in right_cols else "left")
-
-    ordered_targets = sorted(targets, key=lambda tgt: _target_sort_key(tgt, board_by_key))
-
+    t_cols = [
+        (col, "right" if col in right_cols else "left")
+        for col in ("Prospect", "Pos", "Tag", "MyRk", "Rk", "Move", "p10-p90", "Best Pick", "Reachable", "Note")
+    ]
+    t_rows = []
     for tgt in ordered_targets:
         tr = reach_by_key.get(tgt.prospect_key)
         p = board_by_key.get(tgt.prospect_key)
@@ -1018,7 +1124,7 @@ def target_list(
             if (tr is not None and tr.best_owned_pick)
             else "-"
         )
-        t.add_row(
+        t_rows.append((
             tgt.name,
             tgt.position or (p.position if p is not None else "-"),
             f"[{TAG_STYLES[tgt.priority]}]{tgt.priority.upper()}[/]",
@@ -1029,8 +1135,8 @@ def target_list(
             best_pick,
             reach_pct,
             tgt.note or "-",
-        )
-    con.print(t)
+        ))
+    render_table(f"Target Watchlist ({draft_year})", t_cols, t_rows, console=con)
 
 
 # --- risers ---------------------------------------------------------------
@@ -1075,6 +1181,9 @@ def risers(
         players_meta=players_meta,
     )
     if not board_list:
+        if is_json():
+            emit_json({"draft_year": draft_year, "source": src_clean, "risers": [], "fallers": [], "new_entrants": [], "warnings": warnings})
+            return
         _print_warnings_and_empty(draft_year, warnings, empty_board=True)
         return
     _print_warnings_and_empty(draft_year, warnings, empty_board=False)
@@ -1088,9 +1197,23 @@ def risers(
         days=days,
     )
     if not moves:
-        con.print(
+        if is_json():
+            emit_json(
+                {
+                    "draft_year": draft_year,
+                    "source": active_source,
+                    "source_label": board_list[0].source_label,
+                    "risers": [],
+                    "fallers": [],
+                    "new_entrants": [],
+                    "warnings": warnings,
+                }
+            )
+            return
+        render_line(
             f"[dim]No prior '{active_source}' snapshots found for {draft_year}. "
-            "Today's snapshot is recorded — re-run later to track risers and fallers.[/]"
+            "Today's snapshot is recorded — re-run later to track risers and fallers.[/]",
+            console=con,
         )
         return
 
@@ -1104,36 +1227,49 @@ def risers(
     )
     new_entries = sorted((m for m in moves if m.is_new), key=lambda m: m.current_rank)
 
+    if is_json():
+        emit_json(
+            {
+                "draft_year": draft_year,
+                "source": active_source,
+                "source_label": board_list[0].source_label,
+                "risers": up,
+                "fallers": down,
+                "new_entrants": new_entries,
+                "warnings": warnings,
+            }
+        )
+        return
+
     if not up and not down and not new_entries:
-        con.print(f"[dim]No rank changes detected for {draft_year} ({board_list[0].source_label}).[/]")
+        render_line(f"[dim]No rank changes detected for {draft_year} ({board_list[0].source_label}).[/]", console=con)
         return
 
     def _render_move_table(title: str, rows: Sequence[StockMove], *, new_mode: bool = False) -> None:
         if not rows:
             return
-        tbl = Table(title=title)
         right = {"Curr Rk", "Prev Rk"}
-        cols = ("Prospect", "Pos", "Curr Rk", "Status") if new_mode else ("Prospect", "Pos", "Curr Rk", "Prev Rk", "Move", "NFL Move")
-        for c in cols:
-            tbl.add_column(c, justify="right" if c in right else "left")
+        cols_names = ("Prospect", "Pos", "Curr Rk", "Status") if new_mode else ("Prospect", "Pos", "Curr Rk", "Prev Rk", "Move", "NFL Move")
+        cols = [(c, "right" if c in right else "left") for c in cols_names]
+        tbl_rows: List[Tuple[str, ...]] = []
         for m in rows[:15]:
             if new_mode:
-                tbl.add_row(m.name, m.position, str(m.current_rank), "[bold cyan]NEW[/]")
+                tbl_rows.append((m.name, m.position, str(m.current_rank), "[bold cyan]NEW[/]"))
             else:
                 nfl_str = (
                     f"+{m.nfl_rank_delta}"
                     if (m.nfl_rank_delta is not None and m.nfl_rank_delta > 0)
                     else (str(m.nfl_rank_delta) if m.nfl_rank_delta is not None and m.nfl_rank_delta < 0 else "-")
                 )
-                tbl.add_row(
+                tbl_rows.append((
                     m.name,
                     m.position,
                     str(m.current_rank),
                     str(m.previous_rank) if m.previous_rank is not None else "-",
                     _format_move(m),
                     nfl_str,
-                )
-        con.print(tbl)
+                ))
+        render_table(title, cols, tbl_rows, console=con)
 
     _render_move_table(f"Risers — {board_list[0].source_label} ({draft_year})", up)
     _render_move_table(f"Fallers — {board_list[0].source_label} ({draft_year})", down)
@@ -1158,10 +1294,14 @@ def import_board(
     if clear:
         if file is not None:
             _fail("cannot combine a file path with --clear.")
-        if store.clear_imported_board():
-            con.print(f"[green]Cleared[/] imported prospect board for {draft_year}.")
+        cleared = store.clear_imported_board()
+        if is_json():
+            emit_json({"draft_year": draft_year, "cleared": cleared})
+            return
+        if cleared:
+            render_line(f"[green]Cleared[/] imported prospect board for {draft_year}.", console=con)
         else:
-            con.print(f"[dim]No imported prospect board saved for {draft_year}.[/]")
+            render_line(f"[dim]No imported prospect board saved for {draft_year}.[/]", console=con)
         return
 
     if file is None:
@@ -1185,10 +1325,22 @@ def import_board(
         import_label=source_label,
     )
     _record_board_snapshot(store, finalized, fmt)
+    if is_json():
+        emit_json(
+            {
+                "draft_year": draft_year,
+                "imported_count": len(prospects),
+                "skipped": skipped,
+                "source_label": source_label,
+                "saved_path": str(saved_path),
+            }
+        )
+        return
     skipped_note = f" ({skipped} row(s) skipped)" if skipped else ""
-    con.print(
+    render_line(
         f"[bold green]Imported[/] {len(prospects)} prospects for {draft_year} "
-        f"([cyan]{source_label}[/]){skipped_note}\nsaved: {saved_path}"
+        f"([cyan]{source_label}[/]){skipped_note}\nsaved: {saved_path}",
+        console=con,
     )
 
 
@@ -1229,6 +1381,9 @@ def strategy(
         players_meta=players_meta,
     )
     if not board_list:
+        if is_json():
+            emit_json({"draft_year": draft_year, "strategy": None, "warnings": warnings})
+            return
         _print_warnings_and_empty(draft_year, warnings, empty_board=True)
         return
     _print_warnings_and_empty(draft_year, warnings, empty_board=False)
@@ -1268,33 +1423,47 @@ def strategy(
         board_list,
     )
 
-    holes_txt = ", ".join(strat.positional_holes) if strat.positional_holes else "None"
-    con.print(
-        Panel.fit(
-            f"[bold]{mine.team_name}[/]   class: [bold]{strat.draft_year}[/]   "
-            f"source: [cyan]{strat.source_label}[/]\n"
-            f"Window: [bold]{strat.window_label}[/]   Positional Holes: [bold]{holes_txt}[/]\n"
-            f"[dim]draft order basis: {order_basis} ({mock_res.sims:,} sims)[/]",
-            title="Draft Class Strategy",
+    qa_rep = run_qa("rookie_mock", mock=mock_res, rosters=rosters)
+    if is_json():
+        emit_json(
+            {
+                "draft_year": draft_year,
+                "order_basis": order_basis,
+                "strategy": strat,
+                "warnings": warnings,
+            },
+            qa_report=qa_rep,
         )
+        return
+
+    holes_txt = ", ".join(strat.positional_holes) if strat.positional_holes else "None"
+    render_panel(
+        f"[bold]{mine.team_name}[/]   class: [bold]{strat.draft_year}[/]   "
+        f"source: [cyan]{strat.source_label}[/]\n"
+        f"Window: [bold]{strat.window_label}[/]   Positional Holes: [bold]{holes_txt}[/]\n"
+        f"[dim]draft order basis: {order_basis} ({mock_res.sims:,} sims)[/]",
+        title="Draft Class Strategy",
+        console=con,
     )
 
     if strat.owned_picks:
         _render_owned_picks_table("Owned Picks", strat.owned_picks, mock_res.num_teams)
     else:
-        con.print(f"[yellow]No owned {strat.draft_year} picks in Rounds 1-{mock_res.rounds}.[/]")
+        render_line(f"[yellow]No owned {strat.draft_year} picks in Rounds 1-{mock_res.rounds}.[/]", console=con)
 
     if strat.target_reachability:
-        tt = Table(title="Watchlist Reachability")
-        for col in ("Prospect", "Pos", "Tag", "Rk", "p10-p90", "Best Pick", "Avail", "Action"):
-            tt.add_column(col, justify="right" if col in ("Rk", "Avail") else "left")
+        tt_cols = [
+            (col, "right" if col in ("Rk", "Avail") else "left")
+            for col in ("Prospect", "Pos", "Tag", "Rk", "p10-p90", "Best Pick", "Avail", "Action")
+        ]
+        tt_rows = []
         for tr in strat.target_reachability:
             rng = (
                 _format_pick_range(tr.p10_pick, tr.p90_pick, mock_res.num_teams)
                 if (tr.p10_pick is not None and tr.p90_pick is not None)
                 else "-"
             )
-            tt.add_row(
+            tt_rows.append((
                 tr.target.name,
                 tr.target.position or "-",
                 f"[{TAG_STYLES[tr.target.priority]}]{tr.target.priority.upper()}[/]",
@@ -1303,17 +1472,16 @@ def strategy(
                 tr.best_owned_pick or "-",
                 f"{tr.avail_at_best_pick:.0%}" if tr.best_owned_pick else "-",
                 tr.action,
-            )
-        con.print(tt)
+            ))
+        render_table("Watchlist Reachability", tt_cols, tt_rows, console=con)
     else:
-        con.print("[dim]No watchlist targets yet. Add targets with `ff class target add \"<name>\"`.[/]")
+        render_line("[dim]No watchlist targets yet. Add targets with `ff class target add \"<name>\"`.[/]", console=con)
 
     if strat.tier_cliffs:
-        con.print("[bold]Tier Cliffs Near Your Picks:[/]")
+        render_line("[bold]Tier Cliffs Near Your Picks:[/]", console=con)
         for cliff in strat.tier_cliffs:
-            con.print(f"  • {cliff}")
+            render_line(f"  • {cliff}", console=con)
     else:
-        con.print("[dim]No positional tier cliffs within ±2 picks of your owned slots.[/]")
+        render_line("[dim]No positional tier cliffs within ±2 picks of your owned slots.[/]", console=con)
 
-    qa_rep = run_qa("rookie_mock", mock=mock_res, rosters=rosters)
     render_qa_footer(qa_rep, con)
