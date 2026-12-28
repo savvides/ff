@@ -42,10 +42,18 @@ import requests
 import typer
 from pydantic import ValidationError
 from rich.console import Console
-from rich.markdown import Markdown
-from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
+
+from ff.output import (
+    configure_output,
+    emit_error,
+    emit_json,
+    is_json,
+    render_line,
+    render_markdown,
+    render_panel,
+    render_table,
+)
 
 from ff import __version__
 from ff.analysis.fab import bid_summary, winning_bids
@@ -135,10 +143,32 @@ app.add_typer(class_app, name="class")
 console = Console()
 
 
+@app.callback()
+def main_callback(
+    output_format: Optional[str] = typer.Option(
+        None,
+        "--format",
+        envvar="FF_FORMAT",
+        help="Output format: rich, plain, or json.",
+    ),
+    no_color: bool = typer.Option(
+        False,
+        "--no-color",
+        help="Disable ANSI colors and styling (also honors NO_COLOR).",
+    ),
+) -> None:
+    """Manage a Sleeper dynasty league with free data."""
+    try:
+        configure_output(fmt=output_format, no_color=no_color)
+    except ValueError as e:
+        emit_error(str(e), console=console)
+        raise typer.Exit(1)
+
+
 # --- shared plumbing -----------------------------------------------------
 
 def _fail(msg: str) -> NoReturn:
-    console.print(f"[bold red]error[/] {msg}")
+    emit_error(msg, console=console)
     raise typer.Exit(1)
 
 
@@ -638,21 +668,23 @@ def _secondary_verdict(evaluation: Any) -> str:
     return _ktc_site_verdict(evaluation)
 
 
-def _print_offer_rule(evaluation: Any, book: ValueBook, *, fc_only: bool = False) -> None:
+def _print_offer_rule(evaluation: Any, book: ValueBook, *, fc_only: bool = False) -> Any:
     """The offer rule on site-matching numbers, or why it cannot be judged."""
     check_ktc = (not fc_only) and book.secondary_source == "ktc"
     problems = check_calculators(book.secondary_html, check_ktc=check_ktc)
     v = offer_verdict(evaluation, calculator_problems=problems, fc_only=fc_only)
+    if is_json():
+        return v
     sec_label = v.secondary_label or book.secondary_label or "KTC"
     sec_short = _secondary_short(book)
     if fc_only:
         rule = f"FC-only mode: under {v.threshold_pct:g}% in FantasyCalc"
         if v.status == "CANNOT_JUDGE":
-            console.print(f"[bold yellow]offer rule: cannot judge[/] ({rule}): " + "; ".join(v.reasons))
+            render_line(f"[bold yellow]offer rule: cannot judge[/] ({rule}): " + "; ".join(v.reasons), console=console)
         else:
             mark = "[bold green]PASS[/]" if v.passes else "[bold red]FAIL[/]"
-            console.print(f"offer rule: {mark} ({rule}): FC {v.fc_pct:.2f}%")
-        return
+            render_line(f"offer rule: {mark} ({rule}): FC {v.fc_pct:.2f}%", console=console)
+        return v
 
     is_dp = (v.secondary_source or book.secondary_source) == "dp"
     if is_dp:
@@ -661,18 +693,20 @@ def _print_offer_rule(evaluation: Any, book: ValueBook, *, fc_only: bool = False
         rule = f"under {v.threshold_pct:g}% in FantasyCalc and {sec_label}, and {sec_label} says Fair"
 
     if v.status == "CANNOT_JUDGE":
-        console.print(f"[bold yellow]offer rule: cannot judge[/] ({rule}): " + "; ".join(v.reasons))
+        render_line(f"[bold yellow]offer rule: cannot judge[/] ({rule}): " + "; ".join(v.reasons), console=console)
     else:
         mark = "[bold green]PASS[/]" if v.passes else "[bold red]FAIL[/]"
         sec_pct = v.secondary_pct if v.secondary_pct is not None else v.ktc_pct
         sec_pct_str = f"{sec_pct:.2f}%" if sec_pct is not None else "--%"
         if is_dp:
-            console.print(f"offer rule: {mark} ({rule}): FC {v.fc_pct:.2f}%, {sec_short} {sec_pct_str}")
+            render_line(f"offer rule: {mark} ({rule}): FC {v.fc_pct:.2f}%, {sec_short} {sec_pct_str}", console=console)
         else:
-            console.print(
+            render_line(
                 f"offer rule: {mark} ({rule}): FC {v.fc_pct:.2f}%, {sec_label} {sec_pct_str}, "
-                f"{sec_label} site {'Fair' if v.ktc_site_fair else 'Favors one side'}"
+                f"{sec_label} site {'Fair' if v.ktc_site_fair else 'Favors one side'}",
+                console=console,
             )
+    return v
 
 
 def _print_provenance(book: ValueBook, cfg: Config, include_secondary: bool) -> None:
@@ -694,13 +728,13 @@ def _print_provenance(book: ValueBook, cfg: Config, include_secondary: bool) -> 
                 f"{book.secondary_label} {at(book.secondary_fetched_at)} "
                 f"({'SF' if fmt.superflex else '1QB'}{tier}, top {book.secondary_top:,})"
             )
-    console.print("[dim]values: " + " | ".join(parts) + "[/]")
+    render_line("[dim]values: " + " | ".join(parts) + "[/]", console=console)
 
 
 def _print_secondary_notes(book: ValueBook) -> None:
     """Print secondary-market caveat notes once."""
     for note in dict.fromkeys(book.secondary_notes):
-        console.print(f"[yellow]note: {note}[/]")
+        render_line(f"[yellow]note: {note}[/]", console=console)
 
 
 def _ktc_missing(book: ValueBook) -> str:
@@ -755,10 +789,15 @@ def setup(
                 _fail(f"--league-index {league_index} out of range (0-{len(leagues) - 1}).")
             chosen = leagues[league_index]
         else:
-            console.print(f"[bold]{username}[/] is in {len(leagues)} leagues for {season_val}:")
+            if is_json():
+                _fail("multiple leagues found; --format json requires --league-index N or --league-id <id>.")
+            render_line(f"[bold]{username}[/] is in {len(leagues)} leagues for {season_val}:", console=console)
             for i, lg in enumerate(leagues):
-                console.print(f"  [cyan]{i}[/]  {lg.get('name')}  "
-                              f"({lg.get('total_rosters')} teams)  [dim]id={lg.get('league_id')}[/]")
+                render_line(
+                    f"  [cyan]{i}[/]  {lg.get('name')}  "
+                    f"({lg.get('total_rosters')} teams)  [dim]id={lg.get('league_id')}[/]",
+                    console=console,
+                )
             if not sys.stdin.isatty():
                 _fail("multiple leagues and no interactive terminal. "
                       "Re-run with --league-index N or --league-id <id>.")
@@ -786,14 +825,18 @@ def setup(
     )
     cfg = keep_saved_settings(cfg)
     path = save_config(cfg)
-    console.print(Panel.fit(
+    qa_rep = run_qa("setup", config=cfg)
+    if is_json():
+        emit_json({"config": cfg, "path": str(path)}, qa_report=qa_rep)
+        return
+    render_panel(
         f"[bold green]Saved[/] [bold]{cfg.name}[/]\n"
         f"format: [cyan]{fmt.label()}[/]\n"
         f"league_id: {cfg.league_id}\n"
         f"config: {path}",
         title="ff setup",
-    ))
-    qa_rep = run_qa("setup", config=cfg)
+        console=console,
+    )
     render_qa_footer(qa_rep, console)
 
 
@@ -820,34 +863,50 @@ def roster(
 
     valuations = value_all_rosters(rosters, book, players_meta)
     val = next(v for v in valuations if v.roster_id == target.roster_id)
+    qa_rep = run_qa("roster", valuation=val, target_roster=target)
+    if is_json():
+        emit_json(
+            {
+                "valuation": val,
+                "league_size": len(rosters),
+                "top": top,
+            },
+            qa_report=qa_rep,
+        )
+        return
 
     header = (f"[bold]{val.team_name}[/]   value [bold cyan]{val.total_value:,}[/]   "
               f"power rank [bold]#{val.power_rank}[/]/{len(rosters)}   "
               f"starters {val.starters_value:,}")
-    console.print(Panel.fit(header, title="roster"))
+    render_panel(header, title="roster", console=console)
 
-    pos_table = Table(title="by position", show_edge=False)
-    pos_table.add_column("pos")
-    pos_table.add_column("value", justify="right")
-    for pos, v in sorted(val.by_position.items(), key=lambda x: x[1], reverse=True):
-        if v:
-            pos_table.add_row(pos, f"{v:,}")
-    console.print(pos_table)
+    pos_rows = [
+        (pos, f"{v:,}")
+        for pos, v in sorted(val.by_position.items(), key=lambda x: x[1], reverse=True)
+        if v
+    ]
+    render_table("by position", ("pos", ("value", "right")), pos_rows, show_edge=False, console=console)
 
-    t = Table(title=f"top {top} assets")
-    for c in ("player", "pos", "role", "age", "value", "ovr", "30d"):
-        t.add_column(c, justify="right" if c in ("value", "ovr", "30d", "age") else "left")
+    t_cols = [
+        (c, "right" if c in ("value", "ovr", "30d", "age") else "left")
+        for c in ("player", "pos", "role", "age", "value", "ovr", "30d")
+    ]
+    t_rows = []
     for a in val.assets[:top]:
         name_cell = f"{a.name} [bold red]{a.injury_tag}[/]" if a.injury_tag else a.name
-        t.add_row(name_cell, a.position or "-", a.depth_role,
-                  f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
-                  str(a.overall_rank or "-"),
-                  _signed(a.trend_30day) if a.trend_30day else "-")
-    console.print(t)
+        t_rows.append((
+            name_cell,
+            a.position or "-",
+            a.depth_role,
+            f"{a.age:.0f}" if a.age else "-",
+            f"{a.value:,}",
+            str(a.overall_rank or "-"),
+            _signed(a.trend_30day) if a.trend_30day else "-",
+        ))
+    render_table(f"top {top} assets", t_cols, t_rows, console=console)
     if val.unvalued:
-        console.print(f"[dim]{len(val.unvalued)} unvalued (K/DEF/deep bench) not shown.[/]")
-    console.print("[dim]value counts rostered players only, not your draft picks.[/]")
-    qa_rep = run_qa("roster", valuation=val, target_roster=target)
+        render_line(f"[dim]{len(val.unvalued)} unvalued (K/DEF/deep bench) not shown.[/]", console=console)
+    render_line("[dim]value counts rostered players only, not your draft picks.[/]", console=console)
     render_qa_footer(qa_rep, console)
 
 
@@ -905,9 +964,45 @@ def power() -> None:
     total = {v.roster_id: v.total_value + pick_value.get(v.roster_id, 0) for v in valuations}
     total_rank = {rid: i for i, rid in enumerate(sorted(total, key=lambda k: -total[k]), 1)}
 
-    t = Table(title=f"{cfg.name} - power rankings ({cfg.format.label()})")
-    for c in ("#", "team", "players", "picks", "total", "total #", "record", "pts for", "max pf", "window"):
-        t.add_column(c, justify="left" if c in ("team", "record", "window") else "right")
+    qa_rep = run_qa("power", valuations=valuations, rosters=rosters)
+    if is_json():
+        rankings_json = []
+        for v in valuations:
+            r = by_id[v.roster_id]
+            w = win_by_id.get(v.roster_id)
+            rankings_json.append({
+                "power_rank": v.power_rank,
+                "roster_id": v.roster_id,
+                "team_name": v.team_name,
+                "player_value": v.total_value,
+                "pick_value": pick_value.get(v.roster_id, 0),
+                "total_value": total[v.roster_id],
+                "total_rank": total_rank[v.roster_id],
+                "wins": r.wins,
+                "losses": r.losses,
+                "ties": r.ties,
+                "points_for": r.points_for,
+                "max_pf": r.max_pf,
+                "window": w.effective_target if w is not None else None,
+                "window_source": w.target_source if w is not None else None,
+            })
+        emit_json(
+            {
+                "league": cfg.name,
+                "format": cfg.format,
+                "seasons": seasons,
+                "rankings": rankings_json,
+                "valuations": valuations,
+            },
+            qa_report=qa_rep,
+        )
+        return
+
+    t_cols = [
+        (c, "left" if c in ("team", "record", "window") else "right")
+        for c in ("#", "team", "players", "picks", "total", "total #", "record", "pts for", "max pf", "window")
+    ]
+    t_rows = []
     for v in valuations:
         r = by_id[v.roster_id]
         max_pf_cell = f"{r.max_pf:.0f}" if r.max_pf > 0 else "-"
@@ -918,16 +1013,25 @@ def power() -> None:
             win_cell = "MIDDLE" if w.effective_target == "middle_trap" else w.effective_target.upper()
             if w.target_source == "config":
                 win_cell += "*"
-        t.add_row(str(v.power_rank), v.team_name, f"{v.total_value:,}",
-                  f"{pick_value.get(v.roster_id, 0):,}", f"{total[v.roster_id]:,}",
-                  str(total_rank[v.roster_id]),
-                  f"{r.wins}-{r.losses}" + (f"-{r.ties}" if r.ties else ""),
-                  f"{r.points_for:.0f}", max_pf_cell, win_cell)
-    console.print(t)
-    console.print(f"[dim]# ranks rostered players (who wins now); picks = {seasons[0]}-{seasons[-1][2:]} "
-                  "draft capital (`ff picks`); total = both, the long-run asset base. "
-                  "Playoff odds: `ff standings`.[/]")
-    qa_rep = run_qa("power", valuations=valuations, rosters=rosters)
+        t_rows.append((
+            str(v.power_rank),
+            v.team_name,
+            f"{v.total_value:,}",
+            f"{pick_value.get(v.roster_id, 0):,}",
+            f"{total[v.roster_id]:,}",
+            str(total_rank[v.roster_id]),
+            f"{r.wins}-{r.losses}" + (f"-{r.ties}" if r.ties else ""),
+            f"{r.points_for:.0f}",
+            max_pf_cell,
+            win_cell,
+        ))
+    render_table(f"{cfg.name} - power rankings ({cfg.format.label()})", t_cols, t_rows, console=console)
+    render_line(
+        f"[dim]# ranks rostered players (who wins now); picks = {seasons[0]}-{seasons[-1][2:]} "
+        "draft capital (`ff picks`); total = both, the long-run asset base. "
+        "Playoff odds: `ff standings`.[/]",
+        console=console,
+    )
     render_qa_footer(qa_rep, console)
 
 
@@ -967,6 +1071,10 @@ def window(
         window_mode=cfg.window_mode if is_mine else "auto",
     )
     tw = next(w for w in windows if w.roster_id == target.roster_id)
+    qa_rep = run_qa("window", windows=windows, rosters=rosters)
+    if is_json():
+        emit_json({"window": tw, "league_size": len(windows)}, qa_report=qa_rep)
+        return
 
     diag_display = "MIDDLE TRAP" if tw.diagnosed == "MIDDLE_TRAP" else tw.diagnosed
     diag_style = {"CONTEND": "green", "MIDDLE TRAP": "yellow", "REBUILD": "cyan"}.get(diag_display, "white")
@@ -992,7 +1100,7 @@ def window(
         f"Picks: {tw.pick_value:,}",
         f"Seasonal Liquidity: [bold]{tw.season_phase.label}[/] — {tw.season_phase.summary}",
     ])
-    console.print(Panel.fit("\n".join(lines), title="Team Window"))
+    render_panel("\n".join(lines), title="Team Window", console=console)
 
     if tw.toilet_bowl is not None:
         tb = tw.toilet_bowl
@@ -1013,28 +1121,29 @@ def window(
         if tb.other_non_playoff_firsts:
             tb_lines.append(f"Other non-playoff 1sts held: {', '.join(tb.other_non_playoff_firsts)}")
         tb_lines.append(tb.summary)
-        console.print(Panel.fit("\n".join(tb_lines), title="Toilet Bowl Incentive"))
+        render_panel("\n".join(tb_lines), title="Toilet Bowl Incentive", console=console)
 
     if tw.flags:
-        ft = Table(title="Duration & RB Exposure")
-        for c in ("player", "pos", "age", "value", "flag", "reason"):
-            ft.add_column(c, justify="right" if c in ("age", "value") else "left")
+        ft_cols = [
+            (c, "right" if c in ("age", "value") else "left")
+            for c in ("player", "pos", "age", "value", "flag", "reason")
+        ]
         sev_styles = {"HIGH": "bold red", "MODERATE": "yellow", "INFO": "cyan"}
+        ft_rows = []
         for fl in tw.flags:
             sev_style = sev_styles.get(fl.severity, "white")
-            ft.add_row(
+            ft_rows.append((
                 fl.name,
                 fl.position or "-",
                 f"{fl.age:.0f}" if fl.age is not None else "-",
                 f"{fl.value:,}",
                 f"[{sev_style}]{fl.severity}[/] {fl.kind}",
                 fl.reason,
-            )
-        console.print(ft)
+            ))
+        render_table("Duration & RB Exposure", ft_cols, ft_rows, console=console)
     else:
-        console.print("[green]No duration or RB exposure flags — roster aligns with current target.[/]")
+        render_line("[green]No duration or RB exposure flags — roster aligns with current target.[/]", console=console)
 
-    qa_rep = run_qa("window", windows=windows, rosters=rosters)
     render_qa_footer(qa_rep, console)
 
 
@@ -1055,14 +1164,46 @@ def standings() -> None:
     is_lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery" or any(
         p.later_draft_slot is not None for p in sim
     )
-    t = Table(title=f"{cfg.name} - standings and outlook")
+    qa_rep = run_qa("standings", projections=sim, rosters=rosters)
+    if is_json():
+        standings_rows = []
+        for i, p in enumerate(sim, 1):
+            r = by_id[p.roster_id]
+            standings_rows.append({
+                "rank": i,
+                "roster_id": p.roster_id,
+                "team_name": p.team_name,
+                "wins": r.wins,
+                "losses": r.losses,
+                "ties": r.ties,
+                "points_for": r.points_for,
+                "exp_wins": p.exp_wins,
+                "playoff_odds": p.playoff_odds,
+                "title_odds": p.title_odds,
+                "draft_slot": p.draft_slot,
+                "later_draft_slot": p.later_draft_slot,
+                "lottery_odds_101": p.lottery_odds_101,
+            })
+        emit_json(
+            {
+                "league": cfg.name,
+                "is_lottery": is_lottery,
+                "regular_season_done": regular_done,
+                "live_bracket_used": live_bracket_used,
+                "standings": standings_rows,
+                "projections": sim,
+            },
+            qa_report=qa_rep,
+        )
+        return
+
     cols = (
         ("#", "team", "record", "pts for", "exp wins", "playoffs", "title", "r1 slot", "1.01 %", "r2-4 slot")
         if is_lottery
         else ("#", "team", "record", "pts for", "exp wins", "playoffs", "title", "draft slot")
     )
-    for c in cols:
-        t.add_column(c, justify="left" if c in ("team", "record") else "right")
+    t_cols = [(c, "left" if c in ("team", "record") else "right") for c in cols]
+    t_rows = []
     for i, p in enumerate(sim, 1):
         r = by_id[p.roster_id]
         mine = r.owner_id == cfg.user_id
@@ -1081,8 +1222,8 @@ def standings() -> None:
             base_cells.extend([f"{p.draft_slot:.1f}", odds_101_cell, later_cell])
         else:
             base_cells.append(f"{p.draft_slot:.1f}")
-        t.add_row(*base_cells)
-    console.print(t)
+        t_rows.append(base_cells)
+    render_table(f"{cfg.name} - standings and outlook", t_cols, t_rows, console=console)
     if is_lottery:
         weights_txt = "/".join(str(w) for w in cfg.draft_order.lottery_weights)
         adv_txt = (
@@ -1099,22 +1240,25 @@ def standings() -> None:
             )
         else:
             bracket_note = "Toilet bowl projected from simulated regular-season finishes and PPG."
-        console.print(
+        render_line(
             f"[dim]4,000 simulated finishes of the regular season (playoffs start week "
             f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
             f"Round 1 uses toilet-bowl lottery ({adv_txt}; weights {weights_txt}) for non-playoff teams; "
             f"Rounds 2-4 use strictly reverse regular-season standings (playoff teams last). "
             f"{bracket_note} Title plays a fixed bracket from the seeds (top seeds get byes). "
-            f"Pick tiers in `ff picks` track Round 1 vs Rounds 2-4.[/]"
+            f"Pick tiers in `ff picks` track Round 1 vs Rounds 2-4.[/]",
+            console=console,
         )
     else:
-        console.print(f"[dim]4,000 simulated finishes of the regular season (playoffs start week "
-                      f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
-                      "each team scores around its points per game, regressed toward the league "
-                      "average. Title plays a fixed bracket from the seeds (top seeds get byes). "
-                      "Draft slot assumes reverse order of standings, playoff teams last; "
-                      "it sets early/mid/late pick prices in `ff picks`.[/]")
-    qa_rep = run_qa("standings", projections=sim, rosters=rosters)
+        render_line(
+            f"[dim]4,000 simulated finishes of the regular season (playoffs start week "
+            f"{settings.get('playoff_week_start', '?')}, {settings.get('playoff_teams', '?')} teams): "
+            "each team scores around its points per game, regressed toward the league "
+            "average. Title plays a fixed bracket from the seeds (top seeds get byes). "
+            "Draft slot assumes reverse order of standings, playoff teams last; "
+            "it sets early/mid/late pick prices in `ff picks`.[/]",
+            console=console,
+        )
     render_qa_footer(qa_rep, console)
 
 
@@ -1196,9 +1340,11 @@ def plan() -> None:
             "for 1.01 lottery odds, then shop vets"
         ),
     }[stance])
-    console.print(Panel.fit("\n".join(head), title=f"plan - week {week}"))
+    render_panel("\n".join(head), title=f"plan - week {week}", console=console)
 
-    console.print("[bold]this week[/]")
+    render_line("[bold]this week[/]", console=console)
+    lu: Optional[Lineup] = None
+    lineup_error: Optional[str] = None
     try:
         target = _prepare_weekly(ctx, None)
         active_pids = _active_roster_pids(target)
@@ -1211,15 +1357,19 @@ def plan() -> None:
         empty = sum(p == "0" for p in target.starters)
         swaps = len({s.player_id for s in lu.slots if s.player_id} - set(target.starters))
         if empty or swaps:
-            console.print(f"  [yellow]lineup:[/] {swaps} better starter(s) on your bench"
-                          + (f", {empty} empty starting slot(s)" if empty else "") + " - run `ff lineup`")
+            render_line(
+                f"  [yellow]lineup:[/] {swaps} better starter(s) on your bench"
+                + (f", {empty} empty starting slot(s)" if empty else "") + " - run `ff lineup`",
+                console=console,
+            )
         else:
-            console.print("  [green]lineup:[/] already optimal")
+            render_line("  [green]lineup:[/] already optimal", console=console)
         for w in lu.warnings:
             if w.startswith("IR lock:") or "excluded by severe negative news" in w:
-                console.print(f"  [red]{w}[/]")
+                render_line(f"  [red]{w}[/]", console=console)
     except (ValueError, requests.RequestException) as e:
-        console.print(f"  [dim]lineup check unavailable: {e}[/]")
+        lineup_error = str(e)
+        render_line(f"  [dim]lineup check unavailable: {e}[/]", console=console)
     audit = audit_roster(
         me, book, meta, roster_positions=league.get("roster_positions") or [],
         taxi_slots=int(settings.get("taxi_slots") or 0), reserve_slots=int(settings.get("reserve_slots") or 0),
@@ -1227,17 +1377,27 @@ def plan() -> None:
         is_superflex=bool(cfg.format.superflex), ir_statuses=ir_eligible_statuses(settings))
     for label, moves in (("IR", audit.ir_candidates), ("taxi", audit.taxi_candidates)):
         if moves:
-            console.print(f"  [yellow]free roster room:[/] move {', '.join(s.name for s in moves)} to {label}")
+            render_line(f"  [yellow]free roster room:[/] move {', '.join(s.name for s in moves)} to {label}", console=console)
+    budget_info: Optional[Dict[str, Any]] = None
     if budget:
         left = sorted(((budget - r.fab_used, r.team_name) for r in rosters), reverse=True)
-        console.print(f"  waiver budget: ${budget - me.fab_used} left of ${budget} "
-                      f"(most in the league: ${left[0][0]}, {left[0][1]}) - bid history in `ff fab`")
+        budget_info = {
+            "remaining": budget - me.fab_used,
+            "total": budget,
+            "league_max": left[0][0],
+            "league_max_team": left[0][1],
+        }
+        render_line(
+            f"  waiver budget: ${budget - me.fab_used} left of ${budget} "
+            f"(most in the league: ${left[0][0]}, {left[0][1]}) - bid history in `ff fab`",
+            console=console,
+        )
 
-    console.print("[bold]trades[/]")
+    render_line("[bold]trades[/]", console=console)
     if deadline and week > deadline:
-        console.print(f"  [dim]the trade deadline (week {deadline}) has passed; this is your offseason list.[/]")
+        render_line(f"  [dim]the trade deadline (week {deadline}) has passed; this is your offseason list.[/]", console=console)
     elif deadline:
-        console.print(f"  trade deadline: week {deadline} ({deadline - week + 1} lineup week(s) left, this one included)")
+        render_line(f"  trade deadline: week {deadline} ({deadline - week + 1} lineup week(s) left, this one included)", console=console)
     owner = {pid: r.team_name for r in rosters for pid in r.player_ids}
     sells = sell_candidates(mine.assets, stance)
     # Deal with teams going the other way: a seller's partners are the buyers.
@@ -1255,24 +1415,64 @@ def plan() -> None:
                              (buy_title, buys, "owner")):
         if not rows:
             continue
-        t = Table(title=title, title_justify="left")
-        for c in ("player", "pos", "age", "value", "win-now", *([col] if col else []), "why"):
-            t.add_column(c, justify="right" if c in ("age", "value", "win-now") else "left")
-        for a, why in rows:
-            t.add_row(a.name, a.position or "-", f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
-                      f"{a.redraft_value:,}" if a.redraft_value else "-",
-                      *([owner.get(a.id, "free agent")] if col else []), why)
-        console.print(t)
+        col_names = ("player", "pos", "age", "value", "win-now", *([col] if col else []), "why")
+        t_cols = [(c, "right" if c in ("age", "value", "win-now") else "left") for c in col_names]
+        t_rows = [
+            (
+                a.name,
+                a.position or "-",
+                f"{a.age:.0f}" if a.age else "-",
+                f"{a.value:,}",
+                f"{a.redraft_value:,}" if a.redraft_value else "-",
+                *([owner.get(a.id, "free agent")] if col else []),
+                why,
+            )
+            for a, why in rows
+        ]
+        render_table(title, t_cols, t_rows, title_justify="left", console=console)
     if not sells and not buys:
-        console.print("  [dim]nothing on your roster or the market stands out for your stance.[/]")
+        render_line("  [dim]nothing on your roster or the market stands out for your stance.[/]", console=console)
     plan_pids = [a.id for a, _ in sells if not a.is_pick] + [a.id for a, _ in buys if not a.is_pick]
+    news_rev: Optional[NewsReview] = None
+    qa_rep = None
     if plan_pids:
         news_rev = review_players(plan_pids, meta, "trade")
-        render_news_review(news_rev, console)
-        run_qa("news_review", review=news_rev)
-    console.print("[dim]value = FantasyCalc dynasty value; win-now = its redraft value on the same scale. "
-                  "Price any deal with `ff trade`. Stance uses `ff standings` odds once games exist, "
-                  "else roster rank. ff is read-only.[/]")
+        if not is_json():
+            render_news_review(news_rev, console)
+        qa_rep = run_qa("news_review", review=news_rev)
+    if is_json():
+        emit_json(
+            {
+                "team": me,
+                "week": week,
+                "stance": stance,
+                "outlook": outlook,
+                "valuation": mine,
+                "pick_value": my_picks_value,
+                "pick_rank": pick_rank,
+                "league_size": len(rosters),
+                "toilet_bowl": my_tb,
+                "lineup": lu,
+                "lineup_error": lineup_error,
+                "audit": audit,
+                "waiver_budget": budget_info,
+                "trade_deadline": deadline,
+                "sell_candidates": [{"asset": a, "why": why} for a, why in sells],
+                "buy_candidates": [
+                    {"asset": a, "owner": owner.get(a.id, "free agent"), "why": why}
+                    for a, why in buys
+                ],
+                "news_review": news_rev,
+            },
+            qa_report=qa_rep,
+        )
+        return
+    render_line(
+        "[dim]value = FantasyCalc dynasty value; win-now = its redraft value on the same scale. "
+        "Price any deal with `ff trade`. Stance uses `ff standings` odds once games exist, "
+        "else roster rank. ff is read-only.[/]",
+        console=console,
+    )
 
 
 # --- fab -----------------------------------------------------------------
@@ -1296,46 +1496,93 @@ def fab(limit: int = typer.Option(12, help="How many recent contested claims to 
     claims = _fab_claims(cfg, sc)
     names = {r.roster_id: r.team_name for r in rosters}
 
-    t = Table(title=f"waiver budgets (of ${budget})")
-    for c in ("team", "left", "spent"):
-        t.add_column(c, justify="left" if c == "team" else "right")
-    for r in sorted(rosters, key=lambda r: r.fab_used):
-        mine = r.owner_id == cfg.user_id
-        t.add_row(f"[bold]{r.team_name}[/]" if mine else r.team_name,
-                  f"${budget - r.fab_used}", f"${r.fab_used}")
-    console.print(t)
-
-    if not claims:
-        console.print("[dim]no waiver bids recorded this season yet.[/]")
-        return
-    t = Table(title="winning bids this season")
-    for c in ("group", "claims", "median", "75th pct", "max"):
-        t.add_column(c, justify="left" if c == "group" else "right")
+    sorted_rosters = sorted(rosters, key=lambda r: r.fab_used)
     groups = [("all", claims), ("contested", [c for c in claims if c.bidders > 1])]
     groups += [(pos, [c for c in claims if (meta.get(c.player_id) or {}).get("position") == pos])
                for pos in ("QB", "RB", "WR", "TE")]
-    for label, group in groups:
-        s = bid_summary([c.bid for c in group])
-        if s:
-            t.add_row(label, str(s["n"]), f"${s['median']:g}", f"${s['p75']:g}", f"${s['max']:g}")
-    console.print(t)
-
+    summaries = {label: bid_summary([c.bid for c in group]) for label, group in groups}
     all_contested = [c for c in claims if c.runner_up is not None]
     contested = all_contested[:limit]
+    over = statistics.median(c.bid - (c.runner_up or 0) for c in all_contested) if all_contested else None
+
+    if is_json():
+        emit_json({
+            "budget": budget,
+            "budgets": [
+                {
+                    "roster_id": r.roster_id,
+                    "team_name": r.team_name,
+                    "left": budget - r.fab_used,
+                    "spent": r.fab_used,
+                }
+                for r in sorted_rosters
+            ],
+            "bid_summaries": {k: v for k, v in summaries.items() if v},
+            "claims": claims,
+            "contested_claims": [
+                {
+                    "week": c.week,
+                    "player_id": c.player_id,
+                    "player_name": player_name(c.player_id, meta),
+                    "position": (meta.get(c.player_id) or {}).get("position"),
+                    "winner": names.get(c.roster_id, "?"),
+                    "bid": c.bid,
+                    "runner_up": c.runner_up,
+                    "bidders": c.bidders,
+                }
+                for c in contested
+            ],
+            "median_overpay": over,
+        })
+        return
+
+    b_cols = [(c, "left" if c == "team" else "right") for c in ("team", "left", "spent")]
+    b_rows = [
+        (
+            f"[bold]{r.team_name}[/]" if r.owner_id == cfg.user_id else r.team_name,
+            f"${budget - r.fab_used}",
+            f"${r.fab_used}",
+        )
+        for r in sorted_rosters
+    ]
+    render_table(f"waiver budgets (of ${budget})", b_cols, b_rows, console=console)
+
+    if not claims:
+        render_line("[dim]no waiver bids recorded this season yet.[/]", console=console)
+        return
+    w_cols = [(c, "left" if c == "group" else "right") for c in ("group", "claims", "median", "75th pct", "max")]
+    w_rows = [
+        (label, str(s["n"]), f"${s['median']:g}", f"${s['p75']:g}", f"${s['max']:g}")
+        for label, s in summaries.items()
+        if s
+    ]
+    render_table("winning bids this season", w_cols, w_rows, console=console)
+
     if contested:
-        t = Table(title="recent contested claims")
-        for c in ("wk", "player", "pos", "winner", "bid", "next best", "bidders"):
-            t.add_column(c, justify="right" if c in ("bid", "next best", "bidders", "wk") else "left")
-        for c in contested:
-            t.add_row(str(c.week), player_name(c.player_id, meta),
-                      (meta.get(c.player_id) or {}).get("position") or "-",
-                      names.get(c.roster_id, "?"), f"${c.bid}", f"${c.runner_up}", str(c.bidders))
-        console.print(t)
-        over = statistics.median(c.bid - (c.runner_up or 0) for c in all_contested)
-        console.print(f"[dim]winners of contested claims paid a median ${over:g} more than they needed to.[/]")
-    console.print("[dim]Sleeper shows a losing bid only when another team won the player, so "
-                  "uncontested claims have no 'next best'. A rival can never bid more than "
-                  "their budget left. ff is read-only; place bids in Sleeper.[/]")
+        c_cols = [
+            (c, "right" if c in ("bid", "next best", "bidders", "wk") else "left")
+            for c in ("wk", "player", "pos", "winner", "bid", "next best", "bidders")
+        ]
+        c_rows = [
+            (
+                str(c.week),
+                player_name(c.player_id, meta),
+                (meta.get(c.player_id) or {}).get("position") or "-",
+                names.get(c.roster_id, "?"),
+                f"${c.bid}",
+                f"${c.runner_up}",
+                str(c.bidders),
+            )
+            for c in contested
+        ]
+        render_table("recent contested claims", c_cols, c_rows, console=console)
+        render_line(f"[dim]winners of contested claims paid a median ${over:g} more than they needed to.[/]", console=console)
+    render_line(
+        "[dim]Sleeper shows a losing bid only when another team won the player, so "
+        "uncontested claims have no 'next best'. A rival can never bid more than "
+        "their budget left. ff is read-only; place bids in Sleeper.[/]",
+        console=console,
+    )
 
 
 # --- picks ---------------------------------------------------------------
@@ -1363,43 +1610,77 @@ def picks(
     ledger = pick_ledger(rosters, traded, book, ranks,
                          seasons=seasons, rounds=rounds_n, round1_ranks=r1_ranks)
 
+    qa_rep = run_qa("picks", ledger=ledger, rosters=rosters)
     if team is None:
+        if is_json():
+            emit_json(
+                {
+                    "format": cfg.format,
+                    "seasons": seasons,
+                    "rounds": rounds_n,
+                    "basis": basis,
+                    "ledger": ledger,
+                },
+                qa_report=qa_rep,
+            )
+            return
         span = seasons[0] if len(seasons) == 1 else f"{seasons[0]}-{seasons[-1][2:]}"
-        t = Table(title=f"draft capital - {span} ({cfg.format.label()})")
-        for c in ("#", "team", *seasons, "pick value"):
-            t.add_column(c, justify="right" if c in ("#", "pick value") else "left")
+        t_cols = [(c, "right" if c in ("#", "pick value") else "left") for c in ("#", "team", *seasons, "pick value")]
+        t_rows = []
         for i, tp in enumerate(ledger, 1):
             cells = []
             for season in seasons:
                 have = [p.label.split()[1] + ("[cyan]*[/]" if p.acquired else "")
                         for p in tp.picks if p.season == season]
                 cells.append(", ".join(have) or "[dim]none[/]")
-            t.add_row(str(i), tp.team_name, *cells, f"{tp.total_value:,}")
-        console.print(t)
-        console.print("[dim]* acquired via trade.[/]")
+            t_rows.append((str(i), tp.team_name, *cells, f"{tp.total_value:,}"))
+        render_table(f"draft capital - {span} ({cfg.format.label()})", t_cols, t_rows, console=console)
+        render_line("[dim]* acquired via trade.[/]", console=console)
     else:
         target = _pick_roster(rosters, team, cfg.user_id)
         if target is None:
             _fail("could not find that team. Try `ff power` to list teams.")
         tp = next(x for x in ledger if x.roster_id == target.roster_id)
         rank = next((i for i, x in enumerate(ledger, 1) if x.roster_id == tp.roster_id))
-        console.print(Panel.fit(
+        if is_json():
+            emit_json(
+                {
+                    "format": cfg.format,
+                    "seasons": seasons,
+                    "rounds": rounds_n,
+                    "basis": basis,
+                    "rank": rank,
+                    "league_size": len(ledger),
+                    "team_picks": tp,
+                },
+                qa_report=qa_rep,
+            )
+            return
+        render_panel(
             f"[bold]{tp.team_name}[/]   pick value [bold cyan]{tp.total_value:,}[/]   "
-            f"draft capital rank [bold]#{rank}[/]/{len(ledger)}", title="picks"))
-        t = Table()
-        for c in ("pick", "origin", "tier", "value"):
-            t.add_column(c, justify="right" if c == "value" else "left")
-        for p in tp.picks:
-            t.add_row(p.label,
-                      f"[cyan]from {p.original_team}[/]" if p.acquired else "own",
-                      p.tier or "-", f"{p.value:,}")
-        console.print(t)
-    console.print("[dim]picks only - players are `ff power`. Picks FantasyCalc tiers are priced "
-                  f"early/mid/late by the ORIGINAL team's {basis} (a bad team's own "
-                  "1st is an early one; see `ff standings`); other picks use the flat round value; "
-                  "0 = FantasyCalc does not price that round. This year's board: "
-                  "`ff draft`.[/]")
-    qa_rep = run_qa("picks", ledger=ledger, rosters=rosters)
+            f"draft capital rank [bold]#{rank}[/]/{len(ledger)}",
+            title="picks",
+            console=console,
+        )
+        t_cols = [(c, "right" if c == "value" else "left") for c in ("pick", "origin", "tier", "value")]
+        t_rows = [
+            (
+                p.label,
+                f"[cyan]from {p.original_team}[/]" if p.acquired else "own",
+                p.tier or "-",
+                f"{p.value:,}",
+            )
+            for p in tp.picks
+        ]
+        render_table(None, t_cols, t_rows, console=console)
+    render_line(
+        "[dim]picks only - players are `ff power`. Picks FantasyCalc tiers are priced "
+        f"early/mid/late by the ORIGINAL team's {basis} (a bad team's own "
+        "1st is an early one; see `ff standings`); other picks use the flat round value; "
+        "0 = FantasyCalc does not price that round. This year's board: "
+        "`ff draft`.[/]",
+        console=console,
+    )
     render_qa_footer(qa_rep, console)
 
 
@@ -1441,46 +1722,64 @@ def values(
     dual_market = market == "both" and has_secondary
     sec_short = _secondary_short(book)
 
+    qa_rep = run_qa("values", assets=assets, position=position, market=market)
+    if is_json():
+        emit_json(
+            {
+                "format": cfg.format,
+                "market": market,
+                "position": position.upper() if position else None,
+                "secondary_label": book.secondary_label if include_secondary else None,
+                "has_secondary": has_secondary,
+                "assets": assets,
+                "notes": list(dict.fromkeys(book.secondary_notes)) if include_secondary else [],
+            },
+            qa_report=qa_rep,
+        )
+        return
+
     title = f"dynasty rankings - {cfg.format.label()}" + (f" - {position.upper()}" if position else "")
     if sec_only:
         title += f" - {_secondary_name(book)}"
 
-    t = Table(title=title)
+    t_rows: List[Tuple[str, ...]] = []
     if dual_market:
         right: Set[str] = {"FC", sec_short, "30d", "age", "#", "posrk"}
-        for c in ("#", "player", "pos", "posrk", "team", "age", "FC", sec_short, "30d"):
-            t.add_column(c, justify="right" if c in right else "left")
+        t_cols = [(c, "right" if c in right else "left") for c in ("#", "player", "pos", "posrk", "team", "age", "FC", sec_short, "30d")]
         for i, a in enumerate(assets, 1):
             posrk = f"{a.position}{a.position_rank}" if a.position_rank else "-"
             sec_str = f"{a.secondary_value:,}" if a.secondary_value is not None else "-"
-            t.add_row(str(i), a.name, a.position or "-", posrk, a.team or "-",
-                      f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
-                      sec_str,
-                      _signed(a.trend_30day) if a.trend_30day else "-")
+            t_rows.append((
+                str(i), a.name, a.position or "-", posrk, a.team or "-",
+                f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
+                sec_str,
+                _signed(a.trend_30day) if a.trend_30day else "-",
+            ))
     elif sec_only:
         # no posrk/30d here: both are FantasyCalc's and would contradict the secondary ordering
         right = {sec_short, "age", "#"}
-        for c in ("#", "player", "pos", "team", "age", sec_short):
-            t.add_column(c, justify="right" if c in right else "left")
+        t_cols = [(c, "right" if c in right else "left") for c in ("#", "player", "pos", "team", "age", sec_short)]
         for i, a in enumerate(assets, 1):
             sec_str = f"{a.secondary_value:,}" if a.secondary_value is not None else "-"
-            t.add_row(str(i), a.name, a.position or "-", a.team or "-",
-                      f"{a.age:.0f}" if a.age else "-", sec_str)
+            t_rows.append((
+                str(i), a.name, a.position or "-", a.team or "-",
+                f"{a.age:.0f}" if a.age else "-", sec_str,
+            ))
     else:
         right = {"value", "30d", "age", "#", "posrk"}
-        for c in ("#", "player", "pos", "posrk", "team", "age", "value", "30d"):
-            t.add_column(c, justify="right" if c in right else "left")
+        t_cols = [(c, "right" if c in right else "left") for c in ("#", "player", "pos", "posrk", "team", "age", "value", "30d")]
         for i, a in enumerate(assets, 1):
             posrk = f"{a.position}{a.position_rank}" if a.position_rank else "-"
-            t.add_row(str(i), a.name, a.position or "-", posrk, a.team or "-",
-                      f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
-                      _signed(a.trend_30day) if a.trend_30day else "-")
-    console.print(t)
+            t_rows.append((
+                str(i), a.name, a.position or "-", posrk, a.team or "-",
+                f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
+                _signed(a.trend_30day) if a.trend_30day else "-",
+            ))
+    render_table(title, t_cols, t_rows, console=console)
     if market != "fc" and not has_secondary:
-        console.print(f"[yellow]{_ktc_missing(book)}[/]")
+        render_line(f"[yellow]{_ktc_missing(book)}[/]", console=console)
     if include_secondary:
         _print_secondary_notes(book)
-    qa_rep = run_qa("values", assets=assets, position=position, market=market)
     render_qa_footer(qa_rep, console)
 
 
@@ -1673,7 +1972,7 @@ def _resolve_trade_pick_tokens(
                     else match_roster_by_query(team_frag, rosters)
                 )
                 if target_roster is None:
-                    console.print(f"[yellow]note: could not match team in '{tok}'; pricing without team link.[/]")
+                    render_line(f"[yellow]note: could not match team in '{tok}'; pricing without team link.[/]", console=console)
                     out.append(tok)
                     continue
             elif is_partner_bare:
@@ -1688,9 +1987,10 @@ def _resolve_trade_pick_tokens(
 
                 if not owned_matches:
                     tier_desc = f"{parsed_tier} " if parsed_tier else ""
-                    console.print(
+                    render_line(
                         f"[yellow]note: {target_roster.team_name} currently owns no "
-                        f"{target_year} {tier_desc}{ordinal_round(parsed_round)} pick; pricing '{tok}' generically.[/]"
+                        f"{target_year} {tier_desc}{ordinal_round(parsed_round)} pick; pricing '{tok}' generically.[/]",
+                        console=console,
                     )
                     generic_lbl = pick_label(target_year, parsed_round, parsed_tier)
                     out.append(generic_lbl)
@@ -1710,15 +2010,17 @@ def _resolve_trade_pick_tokens(
                 concrete_label, eff_tier = chosen_pick_label(chosen, eff_ranks, len(rosters), book.secondary_map)
                 origin = f"via {chosen.original_team}" if chosen.acquired else "own pick"
                 if len(owned_matches) > 1:
-                    console.print(
+                    render_line(
                         f"[dim]{target_roster.team_name} owns {len(owned_matches)} "
                         f"{target_year} {ordinal_round(parsed_round)} picks; "
-                        f"using highest-value: {concrete_label} ({origin}).[/]"
+                        f"using highest-value: {concrete_label} ({origin}).[/]",
+                        console=console,
                     )
                 else:
-                    console.print(
+                    render_line(
                         f"[dim]resolved '{tok}' -> {concrete_label} "
-                        f"({target_roster.team_name}, {origin})[/]"
+                        f"({target_roster.team_name}, {origin})[/]",
+                        console=console,
                     )
                 out.append(concrete_label)
                 if target_year == next_rookie_year:
@@ -1825,8 +2127,9 @@ def _render_upcoming_class_context(
         return
     next_year = pick_ctx.next_rookie_year
     if not pick_ctx.has_league_data or not pick_ctx.rosters or not pick_ctx.ledger or pick_ctx.league is None:
-        console.print(
-            f"[dim]Upcoming class context unavailable for {next_year} (league draft/pick data incomplete).[/]"
+        render_line(
+            f"[dim]Upcoming class context unavailable for {next_year} (league draft/pick data incomplete).[/]",
+            console=console,
         )
         return
 
@@ -1855,7 +2158,7 @@ def _render_upcoming_class_context(
         )
         if not board:
             reason = "; ".join(bundle.warnings) if bundle.warnings else "no prospect board available"
-            console.print(f"[dim]Upcoming class context unavailable for {next_year} ({reason}).[/]")
+            render_line(f"[dim]Upcoming class context unavailable for {next_year} ({reason}).[/]", console=console)
             return
 
         targets = store.load_targets()
@@ -1912,7 +2215,7 @@ def _render_upcoming_class_context(
             later_draft_orders=later_draft_orders,
         )
     except Exception as exc:
-        console.print(f"[dim]Upcoming class context unavailable for {next_year} ({exc}).[/]")
+        render_line(f"[dim]Upcoming class context unavailable for {next_year} ({exc}).[/]", console=console)
         return
 
     if mock_res is None:
@@ -1994,11 +2297,10 @@ def _render_upcoming_class_context(
         sections.append("\n".join(block_lines))
 
     if sections:
-        console.print(
-            Panel.fit(
-                "\n".join(sections),
-                title=f"Upcoming Class Context ({next_year} — {mock_res.source_label})",
-            )
+        render_panel(
+            "\n".join(sections),
+            title=f"Upcoming Class Context ({next_year} — {mock_res.source_label})",
+            console=console,
         )
 
 
@@ -2069,19 +2371,17 @@ def trade(
     sec_short = _secondary_short(book)
 
     show_ktc = (not fc_only) and market != "fc" and has_secondary
-    table = Table(title="trade")
-    table.add_column("side")
-    table.add_column("assets")
-    table.add_column("FC", justify="right")  # always: every market mode judges FC numbers below
+    t_cols: List[Any] = ["side", "assets", ("FC", "right")]
     if show_ktc:
-        table.add_column(sec_short, justify="right")
+        t_cols.append((sec_short, "right"))
+    t_rows: List[List[str]] = []
     for label, style, side in (("You get", "green", evaluation.side_a),
                                ("You give", "red", evaluation.side_b)):
         cells = [f"[{style}]{label}[/]", ", ".join(
             _fmt_trade_asset(x, x.value) for x in side.assets) or "-", f"{side.total:,}"]
         if show_ktc:
             cells.append(f"{side.secondary_total:,}" if side.secondary_total is not None else "-")
-        table.add_row(*cells)
+        t_rows.append(cells)
         fc_adj = side.adjustment
         ktc_adj = side.secondary_adjustment if show_ktc else None
         if fc_adj or ktc_adj:
@@ -2093,14 +2393,17 @@ def trade(
                 adj.append(f"{ktc_adj:+,}" if ktc_adj else "")
                 sec_total = side.secondary_adjusted_total
                 tot.append(f"[bold]{sec_total:,}[/]" if sec_total is not None else "-")
-            table.add_row(*adj)
-            table.add_row(*tot)
-    console.print(table)
+            t_rows.append(adj)
+            t_rows.append(tot)
+    render_table("trade", t_cols, t_rows, console=console)
     if include_secondary and not has_secondary:
-        console.print(f"[yellow]{_ktc_missing(book)}[/]")
+        render_line(f"[yellow]{_ktc_missing(book)}[/]", console=console)
     if show_ktc and evaluation.secondary_hidden:
-        console.print(f"[dim]{sec_short} counts its value adjustment in the verdict but hides it on its "
-                      "page, where the team totals show the raw sums.[/]")
+        render_line(
+            f"[dim]{sec_short} counts its value adjustment in the verdict but hides it on its "
+            "page, where the team totals show the raw sums.[/]",
+            console=console,
+        )
 
     if dual_market:
         net_fc = evaluation.delta
@@ -2122,11 +2425,12 @@ def trade(
         ]
         if arb_label:
             banner_lines.append(f"arbitrage: [bold cyan]{arb_label}[/]")
-        console.print(Panel.fit(
+        render_panel(
             "\n".join(banner_lines),
             title="verdict",
             subtitle=f"[bold cyan]{arb_label}[/]" if arb_label else None,
-        ))
+            console=console,
+        )
     else:
         net = evaluation.delta  # >0 = in your favor
         pct = evaluation.pct_diff
@@ -2142,14 +2446,15 @@ def trade(
             title = f"verdict (FantasyCalc - {sec_short} cannot price this)"
         else:
             title = "verdict"
-        console.print(Panel.fit(f"net {_signed(net)} value to you   |   {verdict}", title=title))
+        render_panel(f"net {_signed(net)} value to you   |   {verdict}", title=title, console=console)
 
+    offer_rule_verdict = None
     if fc_only:
-        _print_offer_rule(evaluation, book, fc_only=True)
+        offer_rule_verdict = _print_offer_rule(evaluation, book, fc_only=True)
     elif market in ("dp", "ktc", "dealer", "both"):
-        _print_offer_rule(evaluation, book)
+        offer_rule_verdict = _print_offer_rule(evaluation, book)
     else:
-        console.print("[dim]offer rule: needs both markets - omit --market (or pass --fc-only) to judge it.[/]")
+        render_line("[dim]offer rule: needs both markets - omit --market (or pass --fc-only) to judge it.[/]", console=console)
     _print_provenance(book, cfg, include_secondary)
     if include_secondary:
         _print_secondary_notes(book)
@@ -2227,17 +2532,14 @@ def trade(
         "NEUTRAL": "dim",
         "N/A": "dim",
     }
-    ft = Table(title="Strategy Filters")
-    ft.add_column("Filter")
-    ft.add_column("Signal")
-    ft.add_column("Summary")
+    ft_rows = []
     for fl in filters:
         st = signal_styles.get(fl.signal, "white")
         summary_cell = fl.summary
         if fl.details:
             summary_cell += f"\n[dim]{' | '.join(fl.details)}[/]"
-        ft.add_row(fl.name, f"[{st}]{fl.signal}[/]", summary_cell)
-    console.print(ft)
+        ft_rows.append((fl.name, f"[{st}]{fl.signal}[/]", summary_cell))
+    render_table("Strategy Filters", ("Filter", "Signal", "Summary"), ft_rows, console=console)
 
     if market in ("dealer", "ktc") and has_secondary:
         deltas = secondary_position_deltas(evaluation)
@@ -2247,26 +2549,33 @@ def trade(
         line = "   ".join(f"{p} {_signed(v)}" for p, v in
                           sorted(deltas.items(), key=lambda x: abs(x[1]), reverse=True) if v)
         if line:
-            console.print(f"[dim]positional swing (raw, before package adjustments):[/] {line}")
+            render_line(f"[dim]positional swing (raw, before package adjustments):[/] {line}", console=console)
     for tok, name in subs:
-        console.print(f"[dim]matched '{tok}' -> {name}[/]")
+        render_line(f"[dim]matched '{tok}' -> {name}[/]", console=console)
     _print_generic_pick_hints(cfg, sc, book, give_tokens + get_tokens)
     if unresolved:
-        console.print(f"[bold red]unmatched (ignored):[/] {', '.join(unresolved)} "
-                      f"[dim]- check spelling, or '2027 1st' / '2027 early 1st' for picks[/]")
+        render_line(
+            f"[bold red]unmatched (ignored):[/] {', '.join(unresolved)} "
+            f"[dim]- check spelling, or '2027 1st' / '2027 early 1st' for picks[/]",
+            console=console,
+        )
         for tok in unresolved:
             cands = book.suggest(tok)
             if cands:
-                console.print(f"[dim]  did you mean: "
-                              f"{', '.join(c.name for c in cands)}?[/]")
+                render_line(
+                    f"[dim]  did you mean: {', '.join(c.name for c in cands)}?[/]",
+                    console=console,
+                )
     trade_pids = [
         a.id for a in (evaluation.side_a.assets + evaluation.side_b.assets) if not a.is_pick
     ]
+    news_rev: Optional[NewsReview] = None
     if trade_pids:
         news_rev = review_players(trade_pids, sc.players() or {}, "trade")
-        render_news_review(news_rev, console)
+        if not is_json():
+            render_news_review(news_rev, console)
         run_qa("news_review", review=news_rev)
-    if not no_prospects:
+    if not no_prospects and not is_json():
         _render_upcoming_class_context(cfg, sc, book, players_meta, pick_ctx, windows)
     qa_rep = run_qa(
         "trade",
@@ -2275,6 +2584,20 @@ def trade(
         get_tokens=get_tokens,
         filters=filters,
     )
+    if is_json():
+        emit_json(
+            {
+                "evaluation": evaluation,
+                "offer_verdict": offer_rule_verdict,
+                "filters": filters,
+                "position_deltas": deltas,
+                "unresolved": unresolved,
+                "substitutions": [{"input": tok, "matched": name} for tok, name in subs],
+                "news_review": news_rev,
+            },
+            qa_report=qa_rep,
+        )
+        return
     render_qa_footer(qa_rep, console)
 
 
@@ -2282,6 +2605,8 @@ def _print_generic_pick_hints(cfg: Config, sc: SleeperClient, book: ValueBook,
                               tokens: List[str]) -> None:
     """A round pick typed without a tier is priced as nobody's pick in
     particular; when the market tiers that round, show what it is really worth."""
+    if is_json():
+        return
     keys = sorted({k for k in map(normalize_pick, tokens) if k and f"{k} early" in book.picks})
     if not keys:
         return
@@ -2300,8 +2625,11 @@ def _print_generic_pick_hints(cfg: Config, sc: SleeperClient, book: ValueBook,
         season, rnd = key.split()
         flat = book.picks.get(key)
         tiers = " / ".join(f"{t} {book.picks[f'{key} {t}'].value:,}" for t in ("early", "mid", "late"))
-        console.print(f"[yellow]'{flat.name if flat else key}' is priced as a generic pick"
-                      + (f" ({flat.value:,})" if flat else "") + f". By tier: {tiers}.[/]")
+        render_line(
+            f"[yellow]'{flat.name if flat else key}' is priced as a generic pick"
+            + (f" ({flat.value:,})" if flat else "") + f". By tier: {tiers}.[/]",
+            console=console,
+        )
         by_tier: Dict[str, List[str]] = {}
         for tp in ledger:
             for pk in tp.picks:
@@ -2312,9 +2640,12 @@ def _print_generic_pick_hints(cfg: Config, sc: SleeperClient, book: ValueBook,
                         pk.original_team + (f" ({held})" if pk.acquired or is_mine else ""))
         for t in ("early", "mid", "late"):
             if by_tier.get(t):
-                console.print(f"[dim]  {t} (original team, by {basis}): {', '.join(by_tier[t])}[/]")
-        console.print(f"[dim]  name the tier for an exact price, e.g. "
-                      f"'{season} early {flat.name.split()[1] if flat else 'round ' + rnd}'.[/]")
+                render_line(f"[dim]  {t} (original team, by {basis}): {', '.join(by_tier[t])}[/]", console=console)
+        render_line(
+            f"[dim]  name the tier for an exact price, e.g. "
+            f"'{season} early {flat.name.split()[1] if flat else 'round ' + rnd}'.[/]",
+            console=console,
+        )
 
 
 @app.command()
@@ -2353,17 +2684,11 @@ def offers(
 
 
 def _render_table(console: Console, title: str, columns: Sequence[str], rows: Iterable[Sequence[Any]]) -> None:
-    table = Table(title=Text(title))
-    for column in columns:
-        table.add_column(column)
-    count = 0
-    for row in rows:
-        table.add_row(*(Text(str(cell)) for cell in row))
-        count += 1
-    if count:
-        console.print(table)
+    row_list = list(rows)
+    if row_list:
+        render_table(title, columns, row_list, markup_cells=False, console=console)
     else:
-        console.print(f"{title}: no results.", markup=False)
+        render_line(f"{title}: no results.", markup=False, console=console)
 
 
 def render_news_review(
@@ -2374,31 +2699,31 @@ def render_news_review(
     show_details: bool = False,
 ) -> None:
     """Render degraded feed banner, decision warnings, and Latest News Review table."""
+    if is_json():
+        return
     if not review.briefs and not review.degraded_feeds and not review.warnings:
         return
     if review.degraded_feeds:
-        console.print(
-            Panel(
-                Text(
-                    f"News feed(s) degraded or unreachable: {', '.join(review.degraded_feeds)}. "
-                    "Showing available sources."
-                ),
-                title="News Verification Warning",
-                border_style="yellow",
-            )
+        render_panel(
+            Text(
+                f"News feed(s) degraded or unreachable: {', '.join(review.degraded_feeds)}. "
+                "Showing available sources."
+            ),
+            title="News Verification Warning",
+            border_style="yellow",
+            fit=False,
+            console=console,
         )
     for w in review.warnings:
         if review.degraded_feeds and w.startswith("News feed(s) degraded"):
             continue
-        console.print(f"! {w}", style="yellow", markup=False)
+        render_line(f"! {w}", style="yellow", markup=False, console=console)
 
     if not review.briefs:
         return
 
     title = "Latest News Review (semantic)" if review.semantic_status == "ok" else "Latest News Review"
-    t = Table(title=title)
-    for col in ("player", "flags", "date", "source", "headline"):
-        t.add_column(col, justify="left")
+    news_rows: List[Tuple[str, str, str, str, str]] = []
 
     for brief in review.briefs:
         flag_str = ", ".join(f"[{f.code}]" for f in brief.flags) if brief.flags else "-"
@@ -2406,13 +2731,13 @@ def render_news_review(
         if not items:
             all_failed = bool(brief.feeds) and all(not f.ok for f in brief.feeds)
             empty_msg = "News unavailable (all feeds failed)" if all_failed else "No recent news (14d)"
-            t.add_row(
-                Text(brief.player_name),
-                Text(flag_str),
-                Text("-"),
-                Text("-"),
-                Text(empty_msg),
-            )
+            news_rows.append((
+                brief.player_name,
+                flag_str,
+                "-",
+                "-",
+                empty_msg,
+            ))
         else:
             for idx, item in enumerate(items):
                 headline = item.title
@@ -2423,35 +2748,42 @@ def render_news_review(
                     if item.url:
                         parts.append(item.url)
                     headline = "\n".join(parts)
-                t.add_row(
-                    Text(brief.player_name if idx == 0 else ""),
-                    Text(flag_str if idx == 0 else ""),
-                    Text(item.published_date),
-                    Text(f"{item.source} ({item.provider})"),
-                    Text(headline),
-                )
+                news_rows.append((
+                    brief.player_name if idx == 0 else "",
+                    flag_str if idx == 0 else "",
+                    item.published_date,
+                    f"{item.source} ({item.provider})",
+                    headline,
+                ))
         if show_details and brief.feeds:
             feed_summary = ", ".join(
                 f"{f.provider}:{'ok' if f.ok else 'FAILED'}" for f in brief.feeds
             )
-            console.print(f"Feeds ({brief.player_name}): {feed_summary}", style="dim", markup=False)
+            render_line(f"Feeds ({brief.player_name}): {feed_summary}", style="dim", markup=False, console=console)
     if show_details and review.semantic_status == "fallback" and review.semantic_error:
-        console.print(
+        render_line(
             f"Semantic news triage unavailable ({review.semantic_error}); using keyword rules.",
             style="dim",
             markup=False,
+            console=console,
         )
-    console.print(t)
+    render_table(
+        title,
+        [(col, "left") for col in ("player", "flags", "date", "source", "headline")],
+        news_rows,
+        markup_cells=False,
+        console=console,
+    )
 
 
 def render_weekly_notes(lineup: Lineup, console: Console) -> None:
     if lineup.as_of:
-        console.print(f"Availability and schedule checked {lineup.as_of.isoformat()} (UTC).")
-        console.print("Live games show actual points so far; totals exclude their unplayed remainder. Recheck Sleeper before making changes.")
+        render_line(f"Availability and schedule checked {lineup.as_of.isoformat()} (UTC).", console=console)
+        render_line("Live games show actual points so far; totals exclude their unplayed remainder. Recheck Sleeper before making changes.", console=console)
     if any(w.startswith("Conditional:") for w in lineup.warnings):
-        console.print("Each injury scenario changes one player at a time; backups may overlap.")
+        render_line("Each injury scenario changes one player at a time; backups may overlap.", console=console)
     for warning in sorted(lineup.warnings, key=lambda w: 0 if w.startswith("Conditional:") else (2 if w.startswith("Reporting context") else 1)):
-        console.print(warning, markup=False)
+        render_line(warning, markup=False, console=console)
 
 
 def _active_roster_pids(roster: Roster) -> List[str]:
@@ -2507,7 +2839,19 @@ def render_comparison(
     *,
     news_rev: Optional[NewsReview] = None,
 ) -> None:
-    console.print(result.recommendation, markup=False)
+    if news_rev is None:
+        news_rev = review_players(
+            [o.player_id for o in result.options],
+            ctx["players_meta"],
+            "start",
+        )
+    if is_json():
+        run_qa("news_review", review=news_rev)
+        report = run_qa("compare", result=result, target_roster=target, weekly=ctx["weekly"])
+        emit_json({"comparison": result, "news_review": news_rev}, qa_report=report)
+        return
+
+    render_line(result.recommendation, markup=False, console=console)
     weekly = ctx.get("weekly")
 
     def _is_blocked(pid: str) -> bool:
@@ -2553,12 +2897,6 @@ def render_comparison(
             (o.name, f"{o.projected_points:.2f}", o.availability,
              f"{o.lineup.total:.2f}" if o.lineup else "-", o.reason or "other player sits") for o in result.options))
     render_weekly_notes(result.baseline, console)
-    if news_rev is None:
-        news_rev = review_players(
-            [o.player_id for o in result.options],
-            ctx["players_meta"],
-            "start",
-        )
     render_news_review(news_rev, console)
     run_qa("news_review", review=news_rev)
     report = run_qa("compare", result=result, target_roster=target, weekly=ctx["weekly"])
@@ -2573,12 +2911,34 @@ def render_weekly_waivers(
     *,
     news_rev: Optional[NewsReview] = None,
 ) -> None:
+    if news_rev is None:
+        news_rev = review_players(
+            [t.player_id for t in result.targets],
+            ctx["players_meta"],
+            "waiver",
+        )
+    if is_json():
+        run_qa("news_review", review=news_rev)
+        qa_rep = run_qa(
+            "weekly_waivers",
+            result=result,
+            target_roster=target,
+            rosters=ctx["rosters"],
+            weekly=ctx["weekly"],
+            roster_positions=ctx["roster_positions"],
+        )
+        emit_json({"mode": "weekly", "result": result, "news_review": news_rev}, qa_report=qa_rep)
+        return
+
     if result.baseline.adjusted_total != result.baseline.total:
         baseline_txt = f"baseline {result.baseline.adjusted_total:.2f} (raw {result.baseline.total:.2f})"
     else:
         baseline_txt = f"baseline {result.baseline.total:.2f}"
-    console.print(f"Weekly waiver lineup improvement: {result.baseline.season} week {result.baseline.week}; "
-                  f"{baseline_txt}; {result.candidates_evaluated} candidates evaluated.")
+    render_line(
+        f"Weekly waiver lineup improvement: {result.baseline.season} week {result.baseline.week}; "
+        f"{baseline_txt}; {result.candidates_evaluated} candidates evaluated.",
+        console=console,
+    )
     show_adj = any(
         t.adjusted_points is not None and t.adjusted_points != t.projected_points
         for t in result.targets
@@ -2598,19 +2958,16 @@ def render_weekly_waivers(
             (t.name, t.position, f"{t.projected_points:.2f}", f"+{t.lineup_gain:.2f}", ", ".join(t.displaced) or "-") for t in result.targets))
     for candidate in result.targets:
         kickoff = candidate.kickoff.strftime("%a %m-%d %H:%M UTC") if candidate.kickoff else "unverified"
-        console.print(f"{candidate.name}: {candidate.availability}; kickoff {kickoff}.", markup=False)
-    console.print("Gains assume acquisition before kickoff and room on the active roster. No drop is selected. "
-                  "Unrostered does not establish claim status, waiver clearance or immediate pickup eligibility; check Sleeper. "
-                  "Zero gain means depth only; questionable players and the baseline remain conditional.")
+        render_line(f"{candidate.name}: {candidate.availability}; kickoff {kickoff}.", markup=False, console=console)
+    render_line(
+        "Gains assume acquisition before kickoff and room on the active roster. No drop is selected. "
+        "Unrostered does not establish claim status, waiver clearance or immediate pickup eligibility; check Sleeper. "
+        "Zero gain means depth only; questionable players and the baseline remain conditional.",
+        console=console,
+    )
     render_weekly_notes(result.baseline, console)
     for warning in result.warnings:
-        console.print(warning, markup=False)
-    if news_rev is None:
-        news_rev = review_players(
-            [t.player_id for t in result.targets],
-            ctx["players_meta"],
-            "waiver",
-        )
+        render_line(warning, markup=False, console=console)
     render_news_review(news_rev, console)
     run_qa("news_review", review=news_rev)
     render_qa_footer(run_qa("weekly_waivers", result=result, target_roster=target, rosters=ctx["rosters"],
@@ -2669,19 +3026,26 @@ def waivers(
         trending_only=trending_only,
     )
 
-    t = Table(title="waiver targets - dynasty opportunity" + (" (trending only)" if trending_only else ""))
-    for c in ("player", "pos", "role", "value", "adds", "status"):
-        t.add_column(c, justify="right" if c in ("value", "adds") else "left")
+    news_rev = review_players([t.asset.id for t in targets], players_meta, "waiver")
+    run_qa("news_review", review=news_rev)
+    qa_rep = run_qa("waivers", targets=targets, rosters=rosters, roster_positions=roster_positions)
+    if is_json():
+        emit_json({"mode": "dynasty", "targets": targets, "news_review": news_rev}, qa_report=qa_rep)
+        return
+
+    w_rows = []
     for tgt in targets:
         a = tgt.asset
         status = "[yellow]rostered[/]" if tgt.is_rostered else "[green]unrostered[/]"
-        t.add_row(a.name, a.position or "-", tgt.depth_role, f"{a.value:,}", f"{tgt.add_count:,}" if tgt.add_count else "-", status)
-    console.print(t)
-    console.print("Unrostered does not establish waiver claim status or immediate pickup eligibility; check Sleeper. Adds: '-' means outside the trending sample. Rankings use dynasty opportunity, not weekly projected points.")
-    news_rev = review_players([t.asset.id for t in targets], players_meta, "waiver")
+        w_rows.append((a.name, a.position or "-", tgt.depth_role, f"{a.value:,}", f"{tgt.add_count:,}" if tgt.add_count else "-", status))
+    render_table(
+        "waiver targets - dynasty opportunity" + (" (trending only)" if trending_only else ""),
+        [(c, "right" if c in ("value", "adds") else "left") for c in ("player", "pos", "role", "value", "adds", "status")],
+        w_rows,
+        console=console,
+    )
+    render_line("Unrostered does not establish waiver claim status or immediate pickup eligibility; check Sleeper. Adds: '-' means outside the trending sample. Rankings use dynasty opportunity, not weekly projected points.", console=console)
     render_news_review(news_rev, console)
-    run_qa("news_review", review=news_rev)
-    qa_rep = run_qa("waivers", targets=targets, rosters=rosters, roster_positions=roster_positions)
     render_qa_footer(qa_rep, console)
 
 
@@ -2705,8 +3069,11 @@ def news(
     if player:
         pid = resolve_player(player, players_meta or {})
         news_rev = review_players([pid], players_meta or {}, "lookup", use_decisions=semantic)
-        render_news_review(news_rev, console, max_items_per_player=5, show_details=True)
         qa_rep = run_qa("news_review", review=news_rev)
+        if is_json():
+            emit_json({"mode": "player", "review": news_rev}, qa_report=qa_rep)
+            return
+        render_news_review(news_rev, console, max_items_per_player=5, show_details=True)
         render_qa_footer(qa_rep, console)
         return
     book = _book(cfg, include_secondary=False)
@@ -2727,24 +3094,6 @@ def news(
             if a.injury_tag or (a.status and a.status != "Active"):
                 injured_assets.append((val.team_name, a))
 
-    if injured_assets:
-        title = f"injuries & player status ({target_rosters[0].team_name if len(target_rosters) == 1 else 'league-wide'})"
-        t_inj = Table(title=title)
-        for c in ("team", "player", "depth", "injury", "status", "value"):
-            t_inj.add_column(c, justify="right" if c in ("value",) else "left")
-        for tname, a in sorted(injured_assets, key=lambda x: x[1].value, reverse=True):
-            t_inj.add_row(
-                tname,
-                a.name,
-                a.depth_tag or a.position or "-",
-                a.injury_tag or "-",
-                a.injury_status or a.status or "Active",
-                f"{a.value:,}",
-            )
-        console.print(t_inj)
-    else:
-        console.print("[dim]No reported injuries or reserve designations found.[/]")
-
     # Fetch the same superset `waivers` does and slice locally: the disk cache
     # keys on url+params, so a per-command --limit would mint its own entry and
     # its own round trip for what is one logical feed.
@@ -2752,25 +3101,86 @@ def news(
     adds = sc.trending(kind="add", lookback_hours=24, limit=fetch)[:limit]
     drops = sc.trending(kind="drop", lookback_hours=24, limit=fetch)[:limit]
 
+    qa_rep = run_qa("news", injured_assets=injured_assets, trending=(adds + drops))
+    if is_json():
+        def _trend_entry(item: Dict[str, Any]) -> Dict[str, Any]:
+            pid = str(item.get("player_id") or "")
+            meta = (players_meta or {}).get(pid, {})
+            asset = book.value_for_sleeper_id(pid)
+            return {
+                "player_id": pid,
+                "player": player_name(pid, players_meta),
+                "position": meta.get("position"),
+                "team": meta.get("team"),
+                "status": meta.get("injury_status") or meta.get("status") or "Active",
+                "count": item.get("count", 0),
+                "value": asset.value if asset else None,
+            }
+
+        emit_json(
+            {
+                "mode": "team" if team else "league",
+                "injuries": [
+                    {
+                        "team": tname,
+                        "player": a.name,
+                        "depth": a.depth_tag or a.position,
+                        "injury": a.injury_tag,
+                        "status": a.injury_status or a.status or "Active",
+                        "value": a.value,
+                    }
+                    for tname, a in sorted(injured_assets, key=lambda x: x[1].value, reverse=True)
+                ],
+                "trending_adds": [_trend_entry(i) for i in adds],
+                "trending_drops": [_trend_entry(i) for i in drops],
+            },
+            qa_report=qa_rep,
+        )
+        return
+
+    if injured_assets:
+        title = f"injuries & player status ({target_rosters[0].team_name if len(target_rosters) == 1 else 'league-wide'})"
+        inj_rows = [
+            (
+                tname,
+                a.name,
+                a.depth_tag or a.position or "-",
+                a.injury_tag or "-",
+                a.injury_status or a.status or "Active",
+                f"{a.value:,}",
+            )
+            for tname, a in sorted(injured_assets, key=lambda x: x[1].value, reverse=True)
+        ]
+        render_table(
+            title,
+            [(c, "right" if c in ("value",) else "left") for c in ("team", "player", "depth", "injury", "status", "value")],
+            inj_rows,
+            console=console,
+        )
+    else:
+        render_line("[dim]No reported injuries or reserve designations found.[/]", console=console)
+
     if adds or drops:
-        t_trend = Table(title="Sleeper trending movement (24h)")
-        for c in ("type", "player", "pos/team", "status", "count", "value"):
-            t_trend.add_column(c, justify="right" if c in ("count", "value") else "left")
+        trend_rows = []
         for label, items in (("[green]+ ADD[/]", adds), ("[red]- DROP[/]", drops)):
             for item in items:
                 pid = str(item.get("player_id") or "")
                 meta = (players_meta or {}).get(pid, {})
                 asset = book.value_for_sleeper_id(pid)
-                t_trend.add_row(
+                trend_rows.append((
                     label,
                     player_name(pid, players_meta),
                     f"{meta.get('position', '-')}/{meta.get('team', '-')}",
                     meta.get("injury_status") or meta.get("status") or "Active",
                     f"{item.get('count', 0):,}",
                     f"{asset.value:,}" if asset else "-",
-                )
-        console.print(t_trend)
-    qa_rep = run_qa("news", injured_assets=injured_assets, trending=(adds + drops))
+                ))
+        render_table(
+            "Sleeper trending movement (24h)",
+            [(c, "right" if c in ("count", "value") else "left") for c in ("type", "player", "pos/team", "status", "count", "value")],
+            trend_rows,
+            console=console,
+        )
     render_qa_footer(qa_rep, console)
 
 
@@ -2808,6 +3218,29 @@ def cleanup(
         ir_statuses=ir_eligible_statuses(settings),
     )
 
+    # Concrete "how to make room" line: IR moves, taxi stashes, and zero-value
+    # bench drops each open one active slot right now.
+    moved_ids = {s.player_id for s in audit.ir_candidates + audit.taxi_candidates}
+    bench_zeros = [s for s in audit.drop_candidates if s.is_active and s.value == 0 and s.player_id not in moved_ids]
+    openable = len(audit.ir_candidates) + len(audit.taxi_candidates) + len(bench_zeros)
+
+    cleanup_pids = [
+        s.player_id
+        for s in (audit.drop_candidates + audit.ir_candidates + audit.taxi_candidates)
+    ]
+    news_rev: Optional[NewsReview] = None
+    if cleanup_pids:
+        news_rev = review_players(cleanup_pids, players_meta, "drop")
+        run_qa("news_review", review=news_rev)
+    qa_rep = run_qa("cleanup", audit=audit)
+
+    if is_json():
+        emit_json(
+            {"audit": audit, "openable_active_slots": openable, "news_review": news_rev},
+            qa_report=qa_rep,
+        )
+        return
+
     if audit.active_open < 0:
         active_txt = (f"[bold red]{audit.active_count}/{audit.active_cap} "
                       f"- OVER by {-audit.active_open}[/]")
@@ -2816,80 +3249,92 @@ def cleanup(
     else:
         active_txt = (f"[green]{audit.active_count}/{audit.active_cap} "
                       f"- {audit.active_open} open[/]")
-    console.print(Panel.fit(
+    render_panel(
         f"[bold]{audit.team_name}[/]\n"
         f"active (start+bench) {active_txt}\n"
         f"taxi {len(audit.taxi)}/{audit.taxi_cap}   IR {len(audit.ir)}/{audit.ir_cap}",
-        title="roster cleanup"))
+        title="roster cleanup",
+        console=console,
+    )
 
-    # Concrete "how to make room" line: IR moves, taxi stashes, and zero-value
-    # bench drops each open one active slot right now.
-    moved_ids = {s.player_id for s in audit.ir_candidates + audit.taxi_candidates}
-    bench_zeros = [s for s in audit.drop_candidates if s.is_active and s.value == 0 and s.player_id not in moved_ids]
-    openable = len(audit.ir_candidates) + len(audit.taxi_candidates) + len(bench_zeros)
     if audit.active_open <= 0 and openable:
-        console.print(f"[bold]make room:[/] up to [bold]{openable}[/] active slot(s) "
-                      f"available now ([green]{len(audit.ir_candidates)} IR move[/], "
-                      f"[green]{len(audit.taxi_candidates)} taxi stash[/], "
-                      f"[green]{len(bench_zeros)} zero-value bench drop[/]).")
+        render_line(
+            f"[bold]make room:[/] up to [bold]{openable}[/] active slot(s) "
+            f"available now ([green]{len(audit.ir_candidates)} IR move[/], "
+            f"[green]{len(audit.taxi_candidates)} taxi stash[/], "
+            f"[green]{len(bench_zeros)} zero-value bench drop[/]).",
+            console=console,
+        )
 
-    dt = Table(title="drop candidates - worst value first")
     right = ("age", "exp", "value", "30d")
-    for c in ("player", "pos", "team", "role", "age", "exp", "value", "30d", "where", "frees"):
-        dt.add_column(c, justify="right" if c in right else "left")
+    drop_rows = []
     for s in audit.drop_candidates:
         frees = "[green]active slot[/]" if s.is_active else f"[dim]{s.slot.lower()} slot only[/]"
-        dt.add_row(
+        drop_rows.append((
             s.name, s.position or "-",
             s.team or "FA",
             s.depth_role,
             f"{s.age:.0f}" if s.age else "-",
             str(s.years_exp) if s.years_exp is not None else "-",
             f"{s.value:,}", _signed(s.trend_30day) if s.trend_30day else "-",
-            s.slot, frees
-        )
-    console.print(dt)
+            s.slot, frees,
+        ))
+    render_table(
+        "drop candidates - worst value first",
+        [(c, "right" if c in right else "left") for c in ("player", "pos", "team", "role", "age", "exp", "value", "30d", "where", "frees")],
+        drop_rows,
+        console=console,
+    )
 
     if audit.ir_candidates:
-        it = Table(title="move to IR - frees an active slot, keeps the player")
-        for c in ("player", "pos", "team", "status", "value", "where"):
-            it.add_column(c, justify="right" if c == "value" else "left")
-        for s in audit.ir_candidates:
-            it.add_row(s.name, s.position or "-", s.team or "FA", s.injury_status or "-",
-                       f"{s.value:,}", s.slot)
-        console.print(it)
-        console.print("[dim]If an IR player's designation clears, Sleeper blocks adds and drops "
-                      "until you move that player back to the active roster.[/]")
+        ir_rows = [
+            (s.name, s.position or "-", s.team or "FA", s.injury_status or "-", f"{s.value:,}", s.slot)
+            for s in audit.ir_candidates
+        ]
+        render_table(
+            "move to IR - frees an active slot, keeps the player",
+            [(c, "right" if c == "value" else "left") for c in ("player", "pos", "team", "status", "value", "where")],
+            ir_rows,
+            console=console,
+        )
+        render_line(
+            "[dim]If an IR player's designation clears, Sleeper blocks adds and drops "
+            "until you move that player back to the active roster.[/]",
+            console=console,
+        )
 
     if audit.taxi_candidates:
-        tt = Table(title="stash on taxi - frees an active slot, keeps the player")
-        for c in ("player", "pos", "team", "role", "age", "value", "30d"):
-            tt.add_column(c, justify="right" if c in ("age", "value", "30d") else "left")
-        for s in audit.taxi_candidates:
-            tt.add_row(
+        taxi_rows = [
+            (
                 s.name, s.position or "-",
                 s.team or "FA",
                 s.depth_role,
                 f"{s.age:.0f}" if s.age else "-",
                 f"{s.value:,}", _signed(s.trend_30day) if s.trend_30day else "-",
             )
-        console.print(tt)
+            for s in audit.taxi_candidates
+        ]
+        render_table(
+            "stash on taxi - frees an active slot, keeps the player",
+            [(c, "right" if c in ("age", "value", "30d") else "left") for c in ("player", "pos", "team", "role", "age", "value", "30d")],
+            taxi_rows,
+            console=console,
+        )
     elif audit.taxi_open > 0:
-        console.print(f"[dim]{audit.taxi_open} taxi slot(s) open, but no taxi-eligible "
-                      f"bench player to stash.[/]")
+        render_line(
+            f"[dim]{audit.taxi_open} taxi slot(s) open, but no taxi-eligible "
+            f"bench player to stash.[/]",
+            console=console,
+        )
 
-    console.print("[dim]Dropping a taxi/IR player frees a taxi/IR slot, not an active one; "
-                  "only a bench drop, a taxi stash, or an IR move opens room for a waiver add. "
-                  "ff is read-only - make the moves in Sleeper.[/]")
-    cleanup_pids = [
-        s.player_id
-        for s in (audit.drop_candidates + audit.ir_candidates + audit.taxi_candidates)
-    ]
-    if cleanup_pids:
-        news_rev = review_players(cleanup_pids, players_meta, "drop")
+    render_line(
+        "[dim]Dropping a taxi/IR player frees a taxi/IR slot, not an active one; "
+        "only a bench drop, a taxi stash, or an IR move opens room for a waiver add. "
+        "ff is read-only - make the moves in Sleeper.[/]",
+        console=console,
+    )
+    if news_rev is not None:
         render_news_review(news_rev, console)
-        run_qa("news_review", review=news_rev)
-    qa_rep = run_qa("cleanup", audit=audit)
     render_qa_footer(qa_rep, console)
 
 
@@ -2937,6 +3382,20 @@ def movers(
             market=market_filter,
         )
 
+        qa_rep = run_qa("movers", movers=arb_movers, mode="arbitrage")
+        if is_json():
+            emit_json(
+                {
+                    "mode": "arbitrage",
+                    "format": cfg.format,
+                    "market": market_clean,
+                    "movers": arb_movers,
+                    "notes": list(dict.fromkeys(book.secondary_notes)),
+                },
+                qa_report=qa_rep,
+            )
+            return
+
         if market_filter in ("dp", "dealer", "ktc"):
             kind = f"{sec_short} > FC (buy on FC / hype)"
         elif market_filter == "fc":
@@ -2944,10 +3403,8 @@ def movers(
         else:
             kind = f"market discrepancies (FC vs {sec_short})"
 
-        t = Table(title=f"arbitrage movers - {kind} - {cfg.format.label()}")
         right_arb: Set[str] = {"FC", sec_short, f"{sec_short}@FC", "diff", "gap%", "age"}
-        for c in ("player", "pos", "owner", "FC", sec_short, f"{sec_short}@FC", "diff", "gap%", "bias"):
-            t.add_column(c, justify="right" if c in right_arb else "left")
+        arb_rows = []
         for m in arb_movers:
             a = m.asset
             owner = m.team_name or "-"
@@ -2956,7 +3413,7 @@ def movers(
                 if m.market_bias in ("DP", "Dealer", "KTC")
                 else ("[yellow]FC[/]" if m.market_bias == "FC" else "EVEN")
             )
-            t.add_row(
+            arb_rows.append((
                 a.name,
                 a.position or "-",
                 owner,
@@ -2966,34 +3423,53 @@ def movers(
                 _signed(m.diff),
                 f"{m.pct_diff:.0f}%",
                 bias_color,
-            )
-        console.print(t)
+            ))
+        render_table(
+            f"arbitrage movers - {kind} - {cfg.format.label()}",
+            [(c, "right" if c in right_arb else "left") for c in ("player", "pos", "owner", "FC", sec_short, f"{sec_short}@FC", "diff", "gap%", "bias")],
+            arb_rows,
+            console=console,
+        )
         if not _has_secondary(book):
-            console.print(f"[yellow]{_secondary_down(book)}; there is nothing to compare.[/]")
+            render_line(f"[yellow]{_secondary_down(book)}; there is nothing to compare.[/]", console=console)
         elif not arb_movers:
-            console.print("[dim]No market arbitrage opportunities found above the value floor.[/]")
+            render_line("[dim]No market arbitrage opportunities found above the value floor.[/]", console=console)
         else:
-            console.print(
+            render_line(
                 f"[dim]{sec_short}@FC = FantasyCalc's value at the asset's {sec_short} rank, since the two "
                 f"markets use different scales. diff = {sec_short}@FC - FC; bias = the market that "
-                "ranks the asset higher.[/]"
+                "ranks the asset higher.[/]",
+                console=console,
             )
         _print_secondary_notes(book)
-        qa_rep = run_qa("movers", movers=arb_movers, mode="arbitrage")
         render_qa_footer(qa_rep, console)
         return
 
     rows = top_movers(book, buy=buy, limit=limit, min_value=min_value)
-    kind = "buy-low (dynasty > win-now)" if buy else "sell-high (win-now > dynasty)"
-    t = Table(title=f"movers - {kind} - {cfg.format.label()}")
-    right: Set[str] = {"dynasty", "redraft", "gap%", "age"}
-    for c in ("player", "pos", "age", "dynasty", "redraft", "gap%"):
-        t.add_column(c, justify="right" if c in right else "left")
-    for a, pct in rows:
-        t.add_row(a.name, a.position or "-", f"{a.age:.0f}" if a.age else "-",
-                  f"{a.value:,}", f"{a.redraft_value:,}", f"{pct:+.0f}%")
-    console.print(t)
     qa_rep = run_qa("movers", movers=rows, mode="gap")
+    if is_json():
+        emit_json(
+            {
+                "mode": "buy" if buy else "sell",
+                "format": cfg.format,
+                "movers": [{"asset": a, "gap_pct": pct} for a, pct in rows],
+            },
+            qa_report=qa_rep,
+        )
+        return
+
+    kind = "buy-low (dynasty > win-now)" if buy else "sell-high (win-now > dynasty)"
+    right: Set[str] = {"dynasty", "redraft", "gap%", "age"}
+    gap_rows = [
+        (a.name, a.position or "-", f"{a.age:.0f}" if a.age else "-", f"{a.value:,}", f"{a.redraft_value:,}", f"{pct:+.0f}%")
+        for a, pct in rows
+    ]
+    render_table(
+        f"movers - {kind} - {cfg.format.label()}",
+        [(c, "right" if c in right else "left") for c in ("player", "pos", "age", "dynasty", "redraft", "gap%")],
+        gap_rows,
+        console=console,
+    )
     render_qa_footer(qa_rep, console)
 
 
@@ -3039,7 +3515,7 @@ def lineup(
         if active_pids:
             weekly, news_rev = _with_weekly_news(weekly, active_pids, players_meta, "start")
     else:
-        console.print("Projection-only scenario: current injuries and game locks are not applied.")
+        render_line("Projection-only scenario: current injuries and game locks are not applied.", console=console)
     lu = optimal_lineup(target, proj, scoring, roster_positions, players_meta,
                         season=season, week=week, weekly=weekly)
     info = projected_points(target, proj, scoring, players_meta)
@@ -3047,6 +3523,26 @@ def lineup(
         if slot.player_id in info:
             info[slot.player_id]["points"] = slot.points
             info[slot.player_id]["adjusted_points"] = slot.adjusted_points
+
+    if active_pids and news_rev is None:
+        news_rev = review_players(active_pids, players_meta, "start")
+    if news_rev is not None:
+        run_qa("news_review", review=news_rev)
+    qa_rep = run_qa("lineup", lineup=lu, target_roster=target, scoring=scoring, weekly=weekly)
+
+    if is_json():
+        emit_json(
+            {
+                "team": target.team_name,
+                "season": season,
+                "week": week,
+                "is_weekly": weekly is not None,
+                "lineup": lu,
+                "news_review": news_rev,
+            },
+            qa_report=qa_rep,
+        )
+        return
 
     # Compute effective points for supported current starters so we know if any starter is blocked or adjusted.
     optimal_ids = {s.player_id for s in lu.slots if s.player_id}
@@ -3077,15 +3573,15 @@ def lineup(
         if lu.adjusted_total != lu.total
         else f"[bold cyan]{lu.total:g}[/]"
     )
-    console.print(Panel.fit(
+    render_panel(
         f"[bold]{target.team_name}[/]   {season} week {week}   "
         f"{'actual + remaining projections' if weekly else 'projected'} {total_display}   [dim]({cfg.format.label()})[/]",
-        title="optimal lineup"))
+        title="optimal lineup",
+        console=console,
+    )
 
-    t = Table()
     cols = ("slot", "player", "pos", "proj", "news-adj", "basis", "status") if show_adj else ("slot", "player", "pos", "proj", "basis", "status")
-    for c in cols:
-        t.add_column(c, justify="right" if c in ("proj", "news-adj") else "left")
+    lu_rows: List[Tuple[str, ...]] = []
     for s in lu.slots:
         status_str = ("LOCKED; " if s.locked else "") + s.availability
         if show_adj:
@@ -3094,15 +3590,23 @@ def lineup(
                 adj_str = f"{s.adjusted_points:g} ({tag})" if tag else f"{s.adjusted_points:g}"
             else:
                 adj_str = "-"
-            t.add_row(s.slot, s.name, s.position or "-", f"{s.points:g}", adj_str, s.points_kind, status_str)
+            lu_rows.append((s.slot, s.name, s.position or "-", f"{s.points:g}", adj_str, s.points_kind, status_str))
         else:
-            t.add_row(s.slot, s.name, s.position or "-", f"{s.points:g}", s.points_kind, status_str)
-    console.print(t)
+            lu_rows.append((s.slot, s.name, s.position or "-", f"{s.points:g}", s.points_kind, status_str))
+    render_table(
+        None,
+        [(c, "right" if c in ("proj", "news-adj") else "left") for c in cols],
+        lu_rows,
+        console=console,
+    )
     render_weekly_notes(lu, console)
     if lu.unsupported_slots:
-        console.print(f"[bold yellow]note:[/] this league uses slots the optimizer "
-                      f"can't place optimally ({', '.join(sorted(set(lu.unsupported_slots)))}); "
-                      f"they're left out of the lineup above.")
+        render_line(
+            f"[bold yellow]note:[/] this league uses slots the optimizer "
+            f"can't place optimally ({', '.join(sorted(set(lu.unsupported_slots)))}); "
+            f"they're left out of the lineup above.",
+            console=console,
+        )
 
     # Compare the same actual/projected basis on both sides, using effective adjusted totals.
     current = supported_starters
@@ -3119,15 +3623,18 @@ def lineup(
                 if (current_eff != current_raw or lu.adjusted_total != lu.total)
                 else ""
             )
-            console.print(f"[bold green]{gain_str} points[/] vs your current lineup "
-                          f"([dim]{current_eff:g} -> {lu.adjusted_total:g}[/]){raw_note}:")
+            render_line(
+                f"[bold green]{gain_str} points[/] vs your current lineup "
+                f"([dim]{current_eff:g} -> {lu.adjusted_total:g}[/]){raw_note}:",
+                console=console,
+            )
             for s in start:
                 pts_txt = (
                     f"{s.adjusted_points:g} adj, {s.points:g} raw"
                     if (s.adjusted_points is not None and s.adjusted_points != s.points)
                     else f"{s.points:g}"
                 )
-                console.print(f"  [green]START[/] {s.name} ({pts_txt}) in {s.slot}")
+                render_line(f"  [green]START[/] {s.name} ({pts_txt}) in {s.slot}", console=console)
             for p in sit:
                 if p in blocked_starters:
                     pts_txt = f"0 BLOCKED; {info[p]['points']:g} raw"
@@ -3135,22 +3642,18 @@ def lineup(
                     pts_txt = f"{eff_pts[p]:g} adj, {info[p]['points']:g} raw"
                 else:
                     pts_txt = f"{info[p]['points']:g}"
-                console.print(f"  [red]SIT[/]   {info[p]['name']} ({pts_txt})")
+                render_line(f"  [red]SIT[/]   {info[p]['name']} ({pts_txt})", console=console)
         else:
             if weekly and [s.player_id or "0" for s in lu.slots] != target.starters:
-                console.print("Selected starters are unchanged; use the slot assignments above to preserve late-game flexibility.")
+                render_line("Selected starters are unchanged; use the slot assignments above to preserve late-game flexibility.", console=console)
             else:
-                console.print("[dim]your current lineup is already optimal.[/]")
+                render_line("[dim]your current lineup is already optimal.[/]", console=console)
 
     if lu.bench:
         top_bench = ", ".join(f"{b.name} ({b.points:g})" for b in lu.bench[:5])
-        console.print(f"[dim]bench: {top_bench}[/]")
-    if active_pids:
-        if news_rev is None:
-            news_rev = review_players(active_pids, players_meta, "start")
+        render_line(f"[dim]bench: {top_bench}[/]", console=console)
+    if news_rev is not None:
         render_news_review(news_rev, console)
-        run_qa("news_review", review=news_rev)
-    qa_rep = run_qa("lineup", lineup=lu, target_roster=target, scoring=scoring, weekly=weekly)
     render_qa_footer(qa_rep, console)
 
 
@@ -3248,22 +3751,23 @@ def draft(
     made = len(picks)
     on_clock = made + 1
 
-    status = str(d.get("status") or "")
+    draft_status = str(d.get("status") or "")
     rnd_now = (on_clock - 1) // teams + 1 if teams else 0
     head_status = {"drafting": "[green]drafting[/]", "complete": "[dim]complete[/]"}.get(
-        status, status or "?")
-    progress = (f"complete ({made} picks)" if status == "complete"
+        draft_status, draft_status or "?")
+    progress = (f"complete ({made} picks)" if draft_status == "complete"
                 else f"round {rnd_now}/{rounds}, pick [bold]#{on_clock}[/] on the clock")
-    console.print(Panel.fit(
+    render_panel(
         f"[bold]{cfg.name.strip()}[/]   {head_status}   {dtype}   {progress}\n"
-        f"[dim]{cfg.format.label()}[/]", title="draft"))
+        f"[dim]{cfg.format.label()}[/]",
+        title="draft",
+        console=console,
+    )
 
     # your picks (made + upcoming, with gaps)
     owned = my_picks(mine.roster_id, slot_to_roster, traded, picks,
                      teams=teams, rounds=rounds, snake=snake, reversal_round=reversal)
-    pt = Table(title="your picks")
-    for c in ("pick", "rnd", "status", "when"):
-        pt.add_column(c, justify="right" if c in ("pick", "rnd") else "left")
+    pick_rows = []
     prev = made
     for p in owned:
         if p.used:
@@ -3272,14 +3776,19 @@ def draft(
         else:
             st = "[green]available[/]"
             gap = p.pick_no - prev - 1
-            is_active_draft = status in ("drafting", "in_progress")
+            is_active_draft = draft_status in ("drafting", "in_progress")
             if p.pick_no == on_clock:
                 when = "[bold green]ON THE CLOCK[/]" if is_active_draft else "upcoming"
             else:
                 when = f"{gap} pick{'s' if gap != 1 else ''} away"
             prev = p.pick_no
-        pt.add_row(f"#{p.pick_no}", str(p.round), st, when)
-    console.print(pt)
+        pick_rows.append((f"#{p.pick_no}", str(p.round), st, when))
+    render_table(
+        "your picks",
+        [(c, "right" if c in ("pick", "rnd") else "left") for c in ("pick", "rnd", "status", "when")],
+        pick_rows,
+        console=console,
+    )
 
     # taken = rostered league-wide + already drafted here
     players_meta = sc.players()
@@ -3334,52 +3843,89 @@ def draft(
                 if (players_meta.get(str(a.id)) or {}).get("years_exp") == 0]
     ctx, fits = rank_fits(pool, val, all_vals, roster_positions, status, limit)
 
+    qa_rep = run_qa("draft", my_picks=owned, taken=taken, fits=fits, team_val=val)
+    if is_json():
+        emit_json(
+            {
+                "draft_id": draft_id,
+                "status": draft_status,
+                "type": dtype,
+                "rounds": rounds,
+                "on_clock": on_clock,
+                "owned_picks": owned,
+                "team_status": status,
+                "team_context": ctx,
+                "fits": fits,
+            },
+            qa_report=qa_rep,
+        )
+        return
+
     badge = {"contend": "[green]CONTEND[/]", "rebuild": "[yellow]REBUILD[/]",
              "balanced": "[cyan]BALANCED[/]"}.get(status, status.upper())
     rank_txt = f"power rank {my_rank}/{len(all_vals)}" if my_rank else "power rank n/a"
-    console.print(Panel.fit(f"[bold]{val.team_name}[/]   status: {badge}   {rank_txt}",
-                            title="your team"))
+    render_panel(
+        f"[bold]{val.team_name}[/]   status: {badge}   {rank_txt}",
+        title="your team",
+        console=console,
+    )
     if not roster_positions:
-        console.print("[dim]roster slots unknown - showing market-anchored fit.[/]")
+        render_line("[dim]roster slots unknown - showing market-anchored fit.[/]", console=console)
 
-    stt = Table(title="where you stand")
-    for c in ("pos", "your startable", "league median", "gap"):
-        stt.add_column(c, justify="right" if c != "pos" else "left")
+    st_rows = []
     for s in ctx.standings:
         flag = " [yellow]thin[/]" if s.is_hole else ""
-        stt.add_row(s.position, f"{s.mine:,}", f"{s.median:,}", f"{_signed(s.gap)}{flag}")
-    console.print(stt)
+        st_rows.append((s.position, f"{s.mine:,}", f"{s.median:,}", f"{_signed(s.gap)}{flag}"))
+    render_table(
+        "where you stand",
+        [(c, "right" if c != "pos" else "left") for c in ("pos", "your startable", "league median", "gap")],
+        st_rows,
+        console=console,
+    )
 
     # recommended pick + best available FOR YOU
     if fits:
         top = fits[0]
-        console.print(f"[bold green]recommend[/] -> [bold]{top.asset.name}[/] "
-                      f"({top.asset.position or '-'}) - {top.why}")
+        render_line(
+            f"[bold green]recommend[/] -> [bold]{top.asset.name}[/] "
+            f"({top.asset.position or '-'}) - {top.why}",
+            console=console,
+        )
     title = "best available - FOR YOU" + (f" - {position.upper()}" if position else "") + \
             (" (rookies)" if rookies else "")
-    at = Table(title=title)
     right = ("fit#", "mkt#", "FitScore", "value", "30d", "posrk")
-    for c in ("fit#", "player", "pos", "posrk", "mkt#", "FitScore", "value", "30d", "why"):
-        at.add_column(c, justify="right" if c in right else "left")
     # FantasyCalc prices TE premium only as te+/te++; flag TEs when the league's
     # premium is one it cannot express (e.g. +0.25), so the gap stays visible.
     tep_on = cfg.format.tep > 0 and cfg.format.fantasycalc_tep() is None
+    fit_rows = []
     for i, f in enumerate(fits, 1):
         a = f.asset
         pos = (a.position or "-") + ("*" if tep_on and a.position == "TE" else "")
         posrk = f"{a.position}{a.position_rank}" if a.position_rank else "-"
-        at.add_row(str(i), a.name, pos, posrk, str(f.market_rank),
-                   f"{f.fit_score:,.0f}", f"{a.value:,}",
-                   _signed(a.trend_30day) if a.trend_30day else "-", f.why)
-    console.print(at)
+        fit_rows.append((
+            str(i), a.name, pos, posrk, str(f.market_rank),
+            f"{f.fit_score:,.0f}", f"{a.value:,}",
+            _signed(a.trend_30day) if a.trend_30day else "-", f.why,
+        ))
+    render_table(
+        title,
+        [(c, "right" if c in right else "left") for c in ("fit#", "player", "pos", "posrk", "mkt#", "FitScore", "value", "30d", "why")],
+        fit_rows,
+        console=console,
+    )
     if tep_on:
-        console.print(f"[dim]* TE value runs conservative: FantasyCalc's TE premium "
-                      f"starts at +0.5, but your league scores +{cfg.format.tep:g} TEP, "
-                      f"so TEs are worth a bit more than shown.[/]")
-    console.print("[dim]FitScore = market value adjusted for YOUR roster fit + "
-                  "win-now/rebuild horizon. mkt# is the raw dynasty-value rank. "
-                  "The pick call is yours.[/]")
-    qa_rep = run_qa("draft", my_picks=owned, taken=taken, fits=fits, team_val=val)
+        render_line(
+            f"[dim]* TE value runs conservative: FantasyCalc's TE premium "
+            f"starts at +0.5, but your league scores +{cfg.format.tep:g} TEP, "
+            f"so TEs are worth a bit more than shown.[/]",
+            console=console,
+        )
+    render_line(
+        "[dim]FitScore = market value adjusted for YOUR roster fit + "
+        "win-now/rebuild horizon. mkt# is the raw dynasty-value rank. "
+        "The pick call is yours.[/]",
+        console=console,
+    )
     render_qa_footer(qa_rep, console)
 
 
@@ -3432,6 +3978,8 @@ def ask(
     backend: Optional[str] = typer.Option(None, "--backend", help="Override backend (agy, gemini, claude, ollama)"),
 ) -> None:
     """Ask natural language questions about trades, lineups, waivers, or league setup."""
+    if is_json() and not query.strip():
+        _fail("query cannot be empty.")
     cfg = load_config() if config_exists() else None
     target_backend = (backend or (cfg.llm_backend if cfg else "auto")).lower()
     if target_backend not in _LLM_BACKENDS:
@@ -3461,45 +4009,95 @@ def ask(
 
     raw_calls = _parse_ask_calls(first_response)
     if not raw_calls:
-        console.print(Markdown(first_response))
         qa_rep = run_qa("ask", tool_name=None, result={}, query=query)
+        if is_json():
+            emit_json({"query": query, "tools": [], "response": first_response}, qa_report=qa_rep)
+            return
+        render_markdown(first_response, console=console)
         render_qa_footer(qa_rep, console)
         return
 
     unknown = [name for name, _ in raw_calls if not isinstance(name, str) or name not in ALLOWED_TOOLS]
     if unknown:
         bad = unknown[0]
-        console.print(f"[red]Unknown tool '{bad}'.[/] Known tools: {', '.join(sorted(ALLOWED_TOOLS))}.")
         qa_rep = run_qa("ask", tool_name=str(bad), result={"error": f"Unknown tool: {bad}"}, query=query)
+        if is_json():
+            emit_json(
+                {
+                    "query": query,
+                    "error": f"Unknown tool '{bad}'.",
+                    "known_tools": sorted(ALLOWED_TOOLS),
+                },
+                qa_report=qa_rep,
+            )
+            return
+        render_line(f"[red]Unknown tool '{bad}'.[/] Known tools: {', '.join(sorted(ALLOWED_TOOLS))}.", console=console)
         render_qa_footer(qa_rep, console)
         return
 
     setup_call = next(((n, kw) for n, kw in raw_calls if n == "setup_league"), None)
     if setup_call is not None and cfg:
         # a model's tool choice must never switch leagues (and drop draft_order) under a saved config
-        console.print("Already configured; run `ff setup <username>` to switch leagues.")
+        if is_json():
+            emit_json(
+                {
+                    "query": query,
+                    "tool": "setup_league",
+                    "already_configured": True,
+                    "message": "Already configured; run `ff setup <username>` to switch leagues.",
+                }
+            )
+            return
+        render_line("Already configured; run `ff setup <username>` to switch leagues.", console=console)
         return
     if setup_call is not None:
         _, setup_kwargs = setup_call
         username = setup_kwargs.get("username")
         if not username:
-            console.print("[yellow]Please provide your Sleeper username to complete onboarding.[/]")
+            if is_json():
+                emit_json(
+                    {
+                        "query": query,
+                        "tool": "setup_league",
+                        "error": "Please provide your Sleeper username to complete onboarding.",
+                    }
+                )
+                return
+            render_line("[yellow]Please provide your Sleeper username to complete onboarding.[/]", console=console)
             return
         try:
             cfg = onboard_user(username=username, league_id=setup_kwargs.get("league_id"))
         except ValueError as e:
-            console.print(f"[red]{e}[/]")
+            if is_json():
+                emit_json({"query": query, "tool": "setup_league", "error": str(e)})
+                return
+            render_line(f"[red]{e}[/]", console=console)
             return
-        console.print(
-            f"[bold green]Successfully onboarded Sleeper league[/] "
-            f"[cyan]{cfg.league_name or cfg.league_id}[/] for user [bold]{username}[/]!"
-        )
         qa_rep = run_qa("ask", tool_name="setup_league", result={"username": username}, query=query)
+        if is_json():
+            emit_json(
+                {"query": query, "tool": "setup_league", "username": username, "config": cfg},
+                qa_report=qa_rep,
+            )
+            return
+        render_line(
+            f"[bold green]Successfully onboarded Sleeper league[/] "
+            f"[cyan]{cfg.league_name or cfg.league_id}[/] for user [bold]{username}[/]!",
+            console=console,
+        )
         render_qa_footer(qa_rep, console)
         return
 
     if not cfg:
-        console.print("[yellow]No league configured yet.[/] Please provide your Sleeper username to get started (e.g. `ff ask 'setup league for username'`).")
+        if is_json():
+            emit_json(
+                {
+                    "query": query,
+                    "error": "No league configured yet. Please provide your Sleeper username to get started.",
+                }
+            )
+            return
+        render_line("[yellow]No league configured yet.[/] Please provide your Sleeper username to get started (e.g. `ff ask 'setup league for username'`).", console=console)
         return
 
     calls: List[Tuple[str, Dict[str, Any]]] = []
@@ -3535,7 +4133,6 @@ def ask(
         if len(calls) == 1:
             only_name = executed_names[0]
             only_err = batch_results[0]["error"]
-            console.print(f"[red]Error executing tool calculation '{only_name}':[/] {only_err}")
             qa_rep = run_qa(
                 "ask",
                 tool_name=only_name,
@@ -3543,9 +4140,20 @@ def ask(
                 result={"error": only_err},
                 query=query,
             )
+            if is_json():
+                emit_json(
+                    {
+                        "query": query,
+                        "tools": executed_names,
+                        "results": batch_results,
+                        "error": only_err,
+                    },
+                    qa_report=qa_rep,
+                )
+                return
+            render_line(f"[red]Error executing tool calculation '{only_name}':[/] {only_err}", console=console)
         else:
             details = "; ".join(f"{r['tool']}: {r['error']}" for r in batch_results)
-            console.print(f"[red]Error executing tool calculation:[/] {details}")
             qa_rep = run_qa(
                 "ask",
                 tool_name=None,
@@ -3553,6 +4161,18 @@ def ask(
                 result=batch_results,
                 query=query,
             )
+            if is_json():
+                emit_json(
+                    {
+                        "query": query,
+                        "tools": executed_names,
+                        "results": batch_results,
+                        "error": details,
+                    },
+                    qa_report=qa_rep,
+                )
+                return
+            render_line(f"[red]Error executing tool calculation:[/] {details}", console=console)
         render_qa_footer(qa_rep, console)
         return
 
@@ -3581,7 +4201,6 @@ def ask(
         final_response = runner_inst.run(prompt=synthesis_prompt)
     except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError) as e:
         _fail(f"LLM runner failed ({e}).")
-    console.print(Markdown(final_response))
     qa_rep = run_qa(
         "ask",
         tool_name=qa_tool_name,
@@ -3589,6 +4208,18 @@ def ask(
         result=qa_result,
         query=query,
     )
+    if is_json():
+        emit_json(
+            {
+                "query": query,
+                "tools": executed_names,
+                "results": batch_results,
+                "response": final_response,
+            },
+            qa_report=qa_rep,
+        )
+        return
+    render_markdown(final_response, console=console)
     render_qa_footer(qa_rep, console)
 
 
@@ -3612,9 +4243,15 @@ def set_llm(
     if model:
         cfg.ollama_model = model
     path = save_config(cfg)
-    console.print(f"[bold green]Updated LLM backend[/] to [cyan]{backend_clean}[/]"
-                  + (f" (model: [cyan]{model}[/])" if model else "")
-                  + f"\nconfig: {path}")
+    if is_json():
+        emit_json({"llm_backend": backend_clean, "ollama_model": cfg.ollama_model, "config_path": path})
+        return
+    render_line(
+        f"[bold green]Updated LLM backend[/] to [cyan]{backend_clean}[/]"
+        + (f" (model: [cyan]{model}[/])" if model else "")
+        + f"\nconfig: {path}",
+        console=console,
+    )
 
 
 _DECISIONS_MODES = ("auto", "off")
@@ -3637,7 +4274,10 @@ def set_decisions(
         _fail(f"Invalid decisions mode '{mode}'. Must be one of: {', '.join(_DECISIONS_MODES)}")
     cfg.decisions_mode = mode_clean  # type: ignore[assignment]
     path = save_config(cfg)
-    console.print(f"[bold green]Updated decisions mode[/] to [cyan]{mode_clean}[/]\nconfig: {path}")
+    if is_json():
+        emit_json({"decisions_mode": mode_clean, "config_path": path})
+        return
+    render_line(f"[bold green]Updated decisions mode[/] to [cyan]{mode_clean}[/]\nconfig: {path}", console=console)
 
 
 @config_app.command(name="set-window")
@@ -3657,7 +4297,10 @@ def set_window(
         _fail(f"Invalid window mode '{mode}'. Must be one of: {', '.join(_WINDOW_MODES)}")
     cfg.window_mode = mode_clean
     path = save_config(cfg)
-    console.print(f"[bold green]Updated window mode[/] to [cyan]{mode_clean}[/]\nconfig: {path}")
+    if is_json():
+        emit_json({"window_mode": mode_clean, "config_path": path})
+        return
+    render_line(f"[bold green]Updated window mode[/] to [cyan]{mode_clean}[/]\nconfig: {path}", console=console)
 
 
 _DRAFT_ORDER_MODES: Dict[str, Literal["reverse_standings", "toilet_bowl_lottery"]] = {
@@ -3752,13 +4395,17 @@ def set_draft_order(
 
     cfg.draft_order = rules
     path = save_config(cfg)
+    if is_json():
+        emit_json({"draft_order": rules, "config_path": path})
+        return
     weights_str = ", ".join(str(w) for w in rules.lottery_weights)
-    console.print(
+    render_line(
         f"[bold green]Updated draft order[/] Round 1: [cyan]{rules.round1_mode}[/] | "
         f"Rounds 2+: [cyan]{rules.later_rounds_mode}[/] | "
         f"advances: [cyan]{rules.toilet_bowl_advances}[/] | "
         f"weights: [cyan][{weights_str}][/] ({sum(rules.lottery_weights)} balls)\n"
-        f"config: {path}"
+        f"config: {path}",
+        console=console,
     )
 
 
@@ -3841,7 +4488,7 @@ def qa_cmd(
     )
     reports.append(run_qa("window", windows=windows, rosters=rosters))
 
-    if verbose:
+    if verbose and not is_json():
         for r in reports:
             render_qa_footer(r, console, mode="verbose")
     render_qa_full_report(reports, console)
@@ -3859,7 +4506,10 @@ def doctor_cmd(
 @app.command()
 def version() -> None:
     """Print the ff version."""
-    console.print(f"ff {__version__}")
+    if is_json():
+        emit_json({"version": __version__})
+        return
+    render_line(f"ff {__version__}", console=console)
 
 
 if __name__ == "__main__":
