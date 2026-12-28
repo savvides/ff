@@ -28,6 +28,32 @@ def test_setup_writes_config(fake_clients):
     assert load_config().format.superflex is True
 
 
+def test_setup_interactive_prompt_validates_range(fake_clients, league, monkeypatch):
+    from types import SimpleNamespace
+    import ff.cli as cli
+    from ff.core.config import load_config
+
+    league_0 = dict(league, league_id="LG1", name="Test Dynasty")
+    league_1 = dict(league, league_id="LG2", name="Second Dynasty")
+    leagues_by_id = {"LG1": league_0, "LG2": league_1}
+
+    sc = cli.SleeperClient()
+    monkeypatch.setattr(sc, "user_leagues", lambda uid, season, sport="nfl": [league_0, league_1])
+    monkeypatch.setattr(sc, "league", lambda lid, *, fresh=False: leagues_by_id[lid])
+    monkeypatch.setattr(cli, "SleeperClient", lambda: sc)
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True)))
+
+    result = runner.invoke(app, ["setup", "alice"], input="2\n-1\nabc\n1\n")
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Select league (0-1)") == 4
+    assert "2 is not in the range 0-1" in result.output
+    assert "-1 is not in the range 0-1" in result.output
+    assert "'abc' is not a valid integer" in result.output
+    cfg = load_config()
+    assert cfg.league_id == "LG2"
+    assert cfg.name == "Second Dynasty"
+
+
 def test_roster_defaults_to_my_team(fake_clients, league):
     _write_config(league)
     result = runner.invoke(app, ["roster"])
