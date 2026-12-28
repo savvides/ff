@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -26,32 +27,58 @@ from urllib3.util.retry import Retry
 from ff.core.config import atomic_write, cache_dir
 
 DEFAULT_TIMEOUT = 30  # seconds
+POOL_SIZE = 16
+USER_AGENT = "ff/0.1 (+https://github.com/savvides/ff)"
 
 
-def _build_session() -> requests.Session:
+def _build_session(*, retries: bool = True) -> requests.Session:
     session = requests.Session()
-    retry = Retry(
-        total=4,
-        backoff_factor=0.5,  # 0.5, 1, 2, 4s between tries
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=frozenset(["GET"]),
-        respect_retry_after_header=True,
-    )
-    adapter = HTTPAdapter(max_retries=retry)
+    if retries:
+        retry = Retry(
+            total=4,
+            backoff_factor=0.5,  # 0.5, 1, 2, 4s between tries
+            status_forcelist=(429, 500, 502, 503, 504),
+            allowed_methods=frozenset(["GET"]),
+            respect_retry_after_header=True,
+        )
+        adapter = HTTPAdapter(
+            max_retries=retry,
+            pool_connections=POOL_SIZE,
+            pool_maxsize=POOL_SIZE,
+        )
+    else:
+        adapter = HTTPAdapter(
+            max_retries=0,
+            pool_connections=POOL_SIZE,
+            pool_maxsize=POOL_SIZE,
+        )
     session.mount("https://", adapter)
     session.mount("http://", adapter)
-    session.headers.update({"User-Agent": "ff/0.1 (+https://github.com/savvides/ff)"})
+    session.headers.update({"User-Agent": USER_AGENT})
     return session
 
 
 _SESSION: Optional[requests.Session] = None
+_NO_RETRY_SESSION: Optional[requests.Session] = None
+_SESSION_LOCK = threading.Lock()
 
 
 def _session() -> requests.Session:
     global _SESSION
     if _SESSION is None:
-        _SESSION = _build_session()
+        with _SESSION_LOCK:
+            if _SESSION is None:
+                _SESSION = _build_session(retries=True)
     return _SESSION
+
+
+def _no_retry_session() -> requests.Session:
+    global _NO_RETRY_SESSION
+    if _NO_RETRY_SESSION is None:
+        with _SESSION_LOCK:
+            if _NO_RETRY_SESSION is None:
+                _NO_RETRY_SESSION = _build_session(retries=False)
+    return _NO_RETRY_SESSION
 
 
 def _cache_file(url: str, params: Optional[Dict[str, Any]]) -> Path:
@@ -95,15 +122,8 @@ def get_json(
             # (it would be misreported as a bad config). Ignore it and refetch.
             pass
 
-    if retries:
-        resp = _session().get(url, params=params, timeout=timeout)
-    else:
-        resp = requests.get(
-            url,
-            params=params,
-            headers={"User-Agent": "ff/0.1 (+https://github.com/savvides/ff)"},
-            timeout=timeout,
-        )
+    session = _session() if retries else _no_retry_session()
+    resp = session.get(url, params=params, timeout=timeout)
     resp.raise_for_status()
     data = resp.json()
 

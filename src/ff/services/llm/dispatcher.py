@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
 import requests
 
@@ -23,10 +23,22 @@ from ff.analysis.standings import (
 from ff.analysis.news import attach_news_impacts
 from ff.analysis.weekly_waivers import weekly_waiver_shortlist, weekly_waivers
 from ff.contracts import DraftOrderRules, Format, NewsReview, PickOutlook, Prospect, ProspectTarget, TradeEvaluation
-from ff.news import review_players
+from ff.news import PrefetchedNews, review_players
+from ff.news.review import review_players as _real_review_players
 from ff.prospects import ProspectClient, ProspectStore
 from ff.services.llm.tools import ALLOWED_TOOLS
 from ff.values import ValueBook
+
+
+def _review_with_prefetched(
+    player_ids: Sequence[str],
+    players_meta: Dict[str, Any],
+    decision: Literal["start", "trade", "drop", "waiver", "lookup"],
+    prefetched_news: Optional[PrefetchedNews],
+) -> NewsReview:
+    if prefetched_news is not None:
+        return review_players(player_ids, players_meta, decision, prefetched_news=prefetched_news)
+    return review_players(player_ids, players_meta, decision)
 
 
 def _find_roster(rosters: List[Any], team_query: Optional[str], ctx: Dict[str, Any]) -> Any:
@@ -823,8 +835,9 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
     elif tool_name == "get_weekly_waivers":
         team = kwargs.get("team")
         ctx["weekly_candidates"] = True
+        ctx.setdefault("prefetch_weekly_news", review_players is _real_review_players)
         prepare = ctx.get("prepare_weekly")
-        r = prepare(team) if prepare and ctx.get("weekly_team") != team else _require_roster(ctx.get("rosters", []), team, ctx)
+        r = prepare(team) if prepare and (not ctx.get("weekly") or ctx.get("weekly_team") != team) else _require_roster(ctx.get("rosters", []), team, ctx)
         if not ctx.get("weekly"):
             raise ValueError("Fresh weekly context is required for weekly waivers")
         trending_ids = {str(t["player_id"]) for t in ctx.get("trending", [])} if kwargs.get("trending_only") else None
@@ -847,7 +860,7 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
             and pid not in set(getattr(r, "taxi", None) or [])
         ]
         news_pids = list(dict.fromkeys(active_pids + shortlist))
-        news_rev = review_players(news_pids, players_meta, "waiver")
+        news_rev = _review_with_prefetched(news_pids, players_meta, "waiver", ctx.get("weekly_prefetched_news"))
         updated_weekly = attach_news_impacts(ctx["weekly"], news_rev)
         ctx["weekly"] = updated_weekly
         res = weekly_waivers(r, rosters, projections, scoring,
@@ -860,8 +873,9 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
 
     elif tool_name == "get_player_comparison":
         team = kwargs.get("team")
+        ctx.setdefault("prefetch_weekly_news", review_players is _real_review_players)
         prepare = ctx.get("prepare_weekly")
-        r = prepare(team) if prepare and ctx.get("weekly_team") != team else _require_roster(ctx.get("rosters", []), team, ctx)
+        r = prepare(team) if prepare and (not ctx.get("weekly") or ctx.get("weekly_team") != team) else _require_roster(ctx.get("rosters", []), team, ctx)
         if not ctx.get("weekly"):
             raise ValueError("Fresh weekly context is required for comparisons")
         players_meta = ctx.get("players_meta") or {}
@@ -876,7 +890,7 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
             and pid not in set(getattr(r, "taxi", None) or [])
         ]
         news_pids = list(dict.fromkeys(active_pids + player_ids))
-        news_rev = review_players(news_pids, players_meta, "start")
+        news_rev = _review_with_prefetched(news_pids, players_meta, "start", ctx.get("weekly_prefetched_news"))
         updated_weekly = attach_news_impacts(ctx["weekly"], news_rev)
         ctx["weekly"] = updated_weekly
         res = compare_players(player_ids, r, ctx.get("projections", {}), ctx.get("scoring", {}),
@@ -889,8 +903,9 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
     elif tool_name == "get_lineup":
         rosters = ctx.get("rosters", [])
         team = kwargs.get("team")
+        ctx.setdefault("prefetch_weekly_news", review_players is _real_review_players)
         prepare = ctx.get("prepare_weekly")
-        if prepare and ctx.get("weekly_team") != team:
+        if prepare and (not ctx.get("weekly") or ctx.get("weekly_team") != team):
             r = prepare(team)
         else:
             r = _require_roster(rosters, team, ctx)
@@ -910,14 +925,20 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         weekly = ctx.get("weekly")
         lineup_news_rev: Optional[NewsReview] = None
         if weekly is not None and active_pids:
-            lineup_news_rev = review_players(list(dict.fromkeys(active_pids)), players_meta or {}, "start")
+            lineup_news_rev = _review_with_prefetched(
+                list(dict.fromkeys(active_pids)), players_meta or {}, "start",
+                ctx.get("weekly_prefetched_news"),
+            )
             weekly = attach_news_impacts(weekly, lineup_news_rev)
             ctx["weekly"] = weekly
         res = lineup.optimal_lineup(r, projections, scoring, roster_positions, players_meta, season=season, week=week, weekly=weekly)
         out = res.model_dump() if hasattr(res, "model_dump") else res
         if isinstance(out, dict):
             if lineup_news_rev is None:
-                lineup_news_rev = review_players(active_pids, players_meta or {}, "start")
+                lineup_news_rev = _review_with_prefetched(
+                    active_pids, players_meta or {}, "start",
+                    ctx.get("weekly_prefetched_news"),
+                )
             out["news_review"] = _compact_news_review(lineup_news_rev)
         return out
 

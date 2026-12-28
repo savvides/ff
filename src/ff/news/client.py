@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -16,7 +17,7 @@ from ff.core.http import get_json, get_text
 
 NEWS_TTL = 300.0
 NEWS_TIMEOUT = 10
-MAX_WORKERS = 6
+MAX_WORKERS = 12
 
 SLEEPER_PLAYER_NEWS_URL = "https://api.sleeper.com/players/nfl/{pid}/news"
 ESPN_PLAYER_NEWS_URL = "https://site.api.espn.com/apis/fantasy/v2/games/ffl/news/players"
@@ -149,6 +150,15 @@ def _ambiguous_name_set(players_meta: Dict[str, Any]) -> set[str]:
     return {name for name, count in counts.items() if count > 1}
 
 
+@dataclass
+class PrefetchedNews:
+    """Reusable news fetch results across overlapping Wave 2 and waiver delta fetches."""
+
+    rss: Optional[Tuple[List[Tuple[NewsItem, str, str]], FeedStatus]] = None
+    league_espn: Optional[Tuple[List[Dict[str, Any]], Optional[str]]] = None
+    players: Dict[str, Tuple[List[NewsItem], List[FeedStatus]]] = field(default_factory=dict)
+
+
 class NewsClient:
     """Fetches and normalizes player news from Sleeper, ESPN, and NFL RSS feeds."""
 
@@ -234,36 +244,47 @@ class NewsClient:
         except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
             return [], str(exc)
 
-    def fetch_rss(self) -> Tuple[List[Tuple[NewsItem, str, str]], FeedStatus]:
-        """Fetch configured NFL RSS feeds and return (NewsItem, normalized_text, raw_text) tuples."""
+    def _fetch_one_rss(
+        self,
+        source_name: str,
+        url: str,
+    ) -> Tuple[List[Tuple[NewsItem, str, str]], Optional[str]]:
+        parsed_items: List[Tuple[NewsItem, str, str]] = []
+        try:
+            body = get_text(url, ttl=NEWS_TTL, timeout=NEWS_TIMEOUT)
+            if "<!ENTITY" in body:  # entity expansion can blow up memory on older expat
+                raise ValueError("feed declares XML entities")
+            root = ET.fromstring(body)
+            label = "ESPN" if source_name == "espn_rss" else "ProFootballTalk"
+            for elem in root.findall(".//item"):
+                title = (elem.findtext("title") or "").strip() or "(untitled)"
+                desc = (elem.findtext("description") or "").strip()
+                link = (elem.findtext("link") or "").strip() or None
+                pub_ms = _parse_rfc822_ms(elem.findtext("pubDate"))
+                item = NewsItem(
+                    provider="rss",
+                    published=pub_ms,
+                    source=label,
+                    title=title,
+                    description=desc,
+                    url=link,
+                )
+                raw_text = f"{title} {desc}"
+                parsed_items.append((item, _norm_text(raw_text), raw_text))
+            return parsed_items, None
+        except (requests.RequestException, ET.ParseError, ValueError) as exc:
+            return parsed_items, f"{source_name}: {exc}"
+
+    @staticmethod
+    def _combine_rss(
+        feed_results: Sequence[Tuple[List[Tuple[NewsItem, str, str]], Optional[str]]],
+    ) -> Tuple[List[Tuple[NewsItem, str, str]], FeedStatus]:
         parsed_items: List[Tuple[NewsItem, str, str]] = []
         errors: List[str] = []
-
-        for source_name, url in RSS_FEEDS:
-            try:
-                body = get_text(url, ttl=NEWS_TTL, timeout=NEWS_TIMEOUT)
-                if "<!ENTITY" in body:  # entity expansion can blow up memory on older expat
-                    raise ValueError("feed declares XML entities")
-                root = ET.fromstring(body)
-                label = "ESPN" if source_name == "espn_rss" else "ProFootballTalk"
-                for elem in root.findall(".//item"):
-                    title = (elem.findtext("title") or "").strip() or "(untitled)"
-                    desc = (elem.findtext("description") or "").strip()
-                    link = (elem.findtext("link") or "").strip() or None
-                    pub_ms = _parse_rfc822_ms(elem.findtext("pubDate"))
-                    item = NewsItem(
-                        provider="rss",
-                        published=pub_ms,
-                        source=label,
-                        title=title,
-                        description=desc,
-                        url=link,
-                    )
-                    raw_text = f"{title} {desc}"
-                    parsed_items.append((item, _norm_text(raw_text), raw_text))
-            except (requests.RequestException, ET.ParseError, ValueError) as exc:
-                errors.append(f"{source_name}: {exc}")
-
+        for items, err in feed_results:
+            parsed_items.extend(items)
+            if err is not None:
+                errors.append(err)
         if errors:
             return parsed_items, FeedStatus(
                 provider="rss",
@@ -273,51 +294,112 @@ class NewsClient:
             )
         return parsed_items, FeedStatus(provider="rss", ok=True, item_count=len(parsed_items))
 
+    def fetch_rss(self) -> Tuple[List[Tuple[NewsItem, str, str]], FeedStatus]:
+        """Fetch configured NFL RSS feeds and return (NewsItem, normalized_text, raw_text) tuples."""
+        if len(RSS_FEEDS) <= 1:
+            results = [self._fetch_one_rss(name, url) for name, url in RSS_FEEDS]
+            return self._combine_rss(results)
+        with ThreadPoolExecutor(max_workers=len(RSS_FEEDS)) as pool:
+            futs = [pool.submit(self._fetch_one_rss, name, url) for name, url in RSS_FEEDS]
+            return self._combine_rss([f.result() for f in futs])
+
+    def prefetch(
+        self,
+        player_ids: Sequence[str],
+        players_meta: Dict[str, Any],
+        *,
+        prefetched: Optional[PrefetchedNews] = None,
+    ) -> PrefetchedNews:
+        """Fetch RSS, optional league ESPN, and per-player Sleeper/ESPN news in one bounded wave."""
+        unique_ids = list(dict.fromkeys(player_ids))
+        rss = prefetched.rss if prefetched is not None else None
+        league_espn = prefetched.league_espn if prefetched is not None else None
+        existing_players = dict(prefetched.players) if prefetched is not None else {}
+
+        if not unique_ids:
+            return PrefetchedNews(rss=rss, league_espn=league_espn, players=existing_players)
+
+        missing_pids = [pid for pid in unique_ids if pid not in existing_players]
+        need_rss = rss is None
+        need_league_espn = league_espn is None and any(
+            not (players_meta.get(pid) or {}).get("espn_id") for pid in missing_pids
+        )
+        direct_espn_pids = [
+            pid for pid in missing_pids if (players_meta.get(pid) or {}).get("espn_id")
+        ]
+
+        total_tasks = (
+            (len(RSS_FEEDS) if need_rss else 0)
+            + (1 if need_league_espn else 0)
+            + len(missing_pids)
+            + len(direct_espn_pids)
+        )
+
+        rss_futs: List[Future[Tuple[List[Tuple[NewsItem, str, str]], Optional[str]]]] = []
+        league_espn_fut: Optional[Future[Tuple[List[Dict[str, Any]], Optional[str]]]] = None
+        sleeper_futs: Dict[str, Future[Tuple[List[NewsItem], FeedStatus]]] = {}
+        espn_futs: Dict[str, Future[Tuple[List[NewsItem], FeedStatus]]] = {}
+
+        if total_tasks > 0:
+            workers = min(MAX_WORKERS, total_tasks)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                if need_rss:
+                    rss_futs = [
+                        pool.submit(self._fetch_one_rss, source_name, url)
+                        for source_name, url in RSS_FEEDS
+                    ]
+                if need_league_espn:
+                    league_espn_fut = pool.submit(self._fetch_espn_league_feed)
+                for pid in missing_pids:
+                    sleeper_futs[pid] = pool.submit(self.fetch_sleeper, pid)
+                    meta = players_meta.get(pid) or {}
+                    if meta.get("espn_id"):
+                        espn_futs[pid] = pool.submit(self.fetch_espn, pid, meta)
+
+        if need_rss:
+            rss = self._combine_rss([fut.result() for fut in rss_futs])
+        if league_espn_fut is not None:
+            league_espn = league_espn_fut.result()
+
+        if missing_pids:
+            ambiguous = _ambiguous_name_set(players_meta)
+            rss_items, rss_status = rss if rss is not None else ([], FeedStatus(provider="rss", ok=True, item_count=0))
+            for pid in missing_pids:
+                meta = players_meta.get(pid) or {}
+                sleeper_items, sleeper_status = sleeper_futs[pid].result()
+                if pid in espn_futs:
+                    espn_items, espn_status = espn_futs[pid].result()
+                else:
+                    espn_items, espn_status = self.fetch_espn(
+                        pid, meta, league_espn=league_espn, ambiguous_names=ambiguous
+                    )
+                matched_rss = [
+                    item
+                    for item, text_norm, raw_text in rss_items
+                    if _matches_player(text_norm, raw_text, meta, pid, ambiguous)
+                ]
+                player_rss_status = FeedStatus(
+                    provider="rss",
+                    ok=rss_status.ok,
+                    item_count=len(matched_rss),
+                    error=rss_status.error,
+                )
+                existing_players[pid] = (
+                    sleeper_items + espn_items + matched_rss,
+                    [sleeper_status, espn_status, player_rss_status],
+                )
+
+        return PrefetchedNews(rss=rss, league_espn=league_espn, players=existing_players)
+
     def fetch_for_players(
         self,
         player_ids: Sequence[str],
         players_meta: Dict[str, Any],
+        *,
+        prefetched: Optional[PrefetchedNews] = None,
     ) -> Dict[str, Tuple[List[NewsItem], List[FeedStatus]]]:
         """Fetch Sleeper, ESPN, and RSS news for the given players with bounded concurrency."""
         if not player_ids:
             return {}
-
-        ambiguous = _ambiguous_name_set(players_meta)
-        rss_items, rss_status = self.fetch_rss()
-
-        needs_league_espn = any(
-            not (players_meta.get(pid) or {}).get("espn_id") for pid in player_ids
-        )
-        league_espn: Optional[Tuple[List[Dict[str, Any]], Optional[str]]] = (
-            self._fetch_espn_league_feed() if needs_league_espn else None
-        )
-
-        def _fetch_one(pid: str) -> Tuple[str, List[NewsItem], List[FeedStatus]]:
-            meta = players_meta.get(pid) or {}
-            sleeper_items, sleeper_status = self.fetch_sleeper(pid)
-            espn_items, espn_status = self.fetch_espn(
-                pid, meta, league_espn=league_espn, ambiguous_names=ambiguous
-            )
-            matched_rss = [
-                item
-                for item, text_norm, raw_text in rss_items
-                if _matches_player(text_norm, raw_text, meta, pid, ambiguous)
-            ]
-            player_rss_status = FeedStatus(
-                provider="rss",
-                ok=rss_status.ok,
-                item_count=len(matched_rss),
-                error=rss_status.error,
-            )
-            return (
-                pid,
-                sleeper_items + espn_items + matched_rss,
-                [sleeper_status, espn_status, player_rss_status],
-            )
-
-        results: Dict[str, Tuple[List[NewsItem], List[FeedStatus]]] = {}
-        workers = min(MAX_WORKERS, max(1, len(player_ids)))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for pid, items, statuses in pool.map(_fetch_one, player_ids):
-                results[pid] = (items, statuses)
-        return results
+        bundle = self.prefetch(player_ids, players_meta, prefetched=prefetched)
+        return {pid: bundle.players[pid] for pid in player_ids if pid in bundle.players}

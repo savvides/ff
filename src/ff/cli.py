@@ -115,7 +115,8 @@ from ff.contracts import (
 )
 from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyWaivers
 from ff.core.config import Config, config_exists, keep_saved_settings, load_config, save_config
-from ff.news import review_players
+from ff.news import PrefetchedNews, review_players
+from ff.news.review import review_players as _real_review_players
 from ff.projections import ProjectionsClient
 from ff.prospects import ProspectClient, ProspectStore
 from ff.qa import render_qa_footer, render_qa_full_report, run_qa
@@ -123,7 +124,7 @@ from ff.services.llm.dispatcher import dispatch_tool
 from ff.services.llm.onboarding import onboard_user
 from ff.services.llm.runner import SUPPORTED_BACKENDS, TerminalRunner
 from ff.services.llm.tools import ALLOWED_TOOLS, TOOL_SCHEMAS
-from ff.services.weekly import load_weekly
+from ff.services.weekly import WeeklyWave1, load_weekly, load_weekly_snapshot
 from ff.sleeper import SleeperClient, build_rosters, detect_format, player_name
 from ff.values import ValueBook, ValuesClient, normalize_name, normalize_pick
 from ff.values.calculators_live import check_calculators
@@ -562,30 +563,40 @@ def _analysis_ctx(cfg: Config, sc: SleeperClient, include_secondary: bool = True
 def _prepare_weekly(ctx: _LazyContext, team: Optional[str]) -> Roster:
     """Refresh one consistent current-week snapshot for every weekly entry point."""
     cfg, sc = ctx._cfg, ctx._sc
-    ctx._cache["_state"] = state = sc.state(fresh=True) or {}
-    ctx._cache["_league"] = sc.league(cfg.league_id, fresh=True)
-    ctx["week"] = _current_week(state)
-    if str(state.get("season")) != str(cfg.season):
-        raise ValueError("The configured season is not current. Run `ff setup <username>`.")
-    if ctx._get_league().get("season_type", "regular") != "regular":
-        raise ValueError("Weekly advice supports regular-season leagues only.")
-    ctx["rosters"] = build_rosters(sc.rosters(cfg.league_id, fresh=True), sc.league_users(cfg.league_id))
-    target = next((r for r in ctx["rosters"] if str(r.roster_id) == team), None)
-    if target is None:
-        target = _pick_roster(ctx["rosters"], team, cfg.user_id)
-    if target is None:
-        raise ValueError("Could not find that team in the fresh roster snapshot.")
-    candidates = None
-    if ctx.get("weekly_candidates", False):
-        ctx["projections"], candidates = ProjectionsClient().snapshot(str(cfg.season), ctx["week"], fresh=True)
-    else:
-        ctx["projections"] = ProjectionsClient().week(str(cfg.season), ctx["week"], fresh=True)
-    if not ctx["projections"]:
-        raise ValueError(f"No projections available for {cfg.season} week {ctx['week']}.")
-    ctx["weekly"], ctx["players_meta"] = load_weekly(
-        sc, cfg.league_id, target, str(cfg.season), ctx["week"], ctx._get_league(), ctx["players_meta"], candidate_meta=candidates)
-    ctx["weekly_team"] = str(target.roster_id)
-    return target
+
+    def _on_wave1(wave1: WeeklyWave1) -> None:
+        ctx._cache["_state"] = wave1.state
+        ctx._cache["_league"] = wave1.league
+        ctx["week"] = wave1.week
+        ctx["rosters"] = wave1.rosters
+
+    def _resolve_target(rosters: List[Roster]) -> Roster:
+        target = next((r for r in rosters if str(r.roster_id) == team), None)
+        if target is None:
+            target = _pick_roster(rosters, team, cfg.user_id)
+        if target is None:
+            raise ValueError("Could not find that team in the fresh roster snapshot.")
+        return target
+
+    prefetch = bool(ctx.get("prefetch_weekly_news", review_players is _real_review_players))
+    snapshot = load_weekly_snapshot(
+        sc,
+        cfg.league_id,
+        str(cfg.season),
+        resolve_roster=_resolve_target,
+        players_meta_fn=lambda: ctx["players_meta"],
+        projections_client=ProjectionsClient(),
+        include_candidates=bool(ctx.get("weekly_candidates", False)),
+        prefetch_news=prefetch,
+        load_weekly_fn=load_weekly,
+        on_wave1=_on_wave1,
+    )
+    ctx["projections"] = snapshot.projections
+    ctx["weekly"] = snapshot.weekly
+    ctx["players_meta"] = snapshot.players_meta
+    ctx["weekly_team"] = str(snapshot.target.roster_id)
+    ctx["weekly_prefetched_news"] = snapshot.prefetched_news
+    return snapshot.target
 
 
 def _signed(n: int) -> str:
@@ -1139,14 +1150,14 @@ def plan() -> None:
     sim = ctx["season_sim"]
     outlook = next((p for p in sim if p.roster_id == me.roster_id), None)
     later_ranks, r1_ranks, _ = _finish_ranks_by_round(sim, valuations)
-    seasons, _ = _pick_window(sc, cfg, league, 3)
+    seasons, rounds = _pick_window(sc, cfg, league, 3)
     ledger = pick_ledger(
         rosters,
         ctx["traded_picks"],
         book,
         later_ranks,
         seasons=seasons,
-        rounds=ctx["rounds"],
+        rounds=rounds,
         round1_ranks=r1_ranks,
     )
     pick_rank = next(i for i, tp in enumerate(ledger, 1) if tp.roster_id == me.roster_id)
@@ -1204,7 +1215,10 @@ def plan() -> None:
         active_pids = _active_roster_pids(target)
         weekly = ctx["weekly"]
         if weekly is not None and active_pids:
-            weekly, _ = _with_weekly_news(weekly, active_pids, ctx["players_meta"], "start")
+            weekly, _ = _with_weekly_news(
+                weekly, active_pids, ctx["players_meta"], "start",
+                prefetched_news=ctx.get("weekly_prefetched_news"),
+            )
             ctx["weekly"] = weekly
         lu = optimal_lineup(target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
                             ctx["players_meta"], season=str(cfg.season), week=week, weekly=weekly)
@@ -1267,7 +1281,11 @@ def plan() -> None:
         console.print("  [dim]nothing on your roster or the market stands out for your stance.[/]")
     plan_pids = [a.id for a, _ in sells if not a.is_pick] + [a.id for a, _ in buys if not a.is_pick]
     if plan_pids:
-        news_rev = review_players(plan_pids, meta, "trade")
+        plan_prefetched = ctx.get("weekly_prefetched_news")
+        if plan_prefetched is not None:
+            news_rev = review_players(plan_pids, meta, "trade", prefetched_news=plan_prefetched)
+        else:
+            news_rev = review_players(plan_pids, meta, "trade")
         render_news_review(news_rev, console)
         run_qa("news_review", review=news_rev)
     console.print("[dim]value = FantasyCalc dynasty value; win-now = its redraft value on the same scale. "
@@ -2465,9 +2483,14 @@ def _with_weekly_news(
     pids: Sequence[str],
     players_meta: Dict[str, Any],
     decision: Literal["start", "trade", "drop", "waiver", "lookup"],
+    *,
+    prefetched_news: Optional[PrefetchedNews] = None,
 ) -> Tuple[WeeklyContext, NewsReview]:
     deduped = list(dict.fromkeys(pids))
-    news_rev = review_players(deduped, players_meta, decision)
+    if prefetched_news is not None:
+        news_rev = review_players(deduped, players_meta, decision, prefetched_news=prefetched_news)
+    else:
+        news_rev = review_players(deduped, players_meta, decision)
     return attach_news_impacts(weekly, news_rev), news_rev
 
 
@@ -2644,7 +2667,10 @@ def waivers(
             trending_ids=trending_ids,
         )
         news_pids = _active_roster_pids(target) + shortlist
-        updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], news_pids, ctx["players_meta"], "waiver")
+        updated_weekly, news_rev = _with_weekly_news(
+            ctx["weekly"], news_pids, ctx["players_meta"], "waiver",
+            prefetched_news=ctx.get("weekly_prefetched_news"),
+        )
         ctx["weekly"] = updated_weekly
         result = weekly_waivers(target, ctx["rosters"], ctx["projections"], ctx["scoring"],
                                 ctx["roster_positions"], ctx["players_meta"], ctx["weekly"], str(cfg.season),
@@ -3009,35 +3035,47 @@ def lineup(
     if team is None and not cfg.user_id:
         _fail("your team is unknown. Re-run `ff setup <username>`, or pass a team name.")
 
-    league = sc.league(cfg.league_id, fresh=True) or {}
+    def _resolve_lineup_roster(rosters: List[Roster]) -> Roster:
+        found = _pick_roster(rosters, team, cfg.user_id)
+        if found is None:
+            raise ValueError("could not find that team. Try `ff power` to list teams.")
+        return found
+
+    snapshot = load_weekly_snapshot(
+        sc,
+        cfg.league_id,
+        str(cfg.season),
+        resolve_roster=_resolve_lineup_roster,
+        players_meta_fn=sc.players,
+        projections_client=ProjectionsClient(),
+        requested_season=season,
+        requested_week=week,
+        allow_projection_only=True,
+        empty_projections_error=lambda s, w: (
+            f"no projections published for {s} week {w} yet. "
+            f"Try a different --week, or wait until they post."
+        ),
+        prefetch_news=(review_players is _real_review_players),
+        load_weekly_fn=load_weekly,
+    )
+    league = snapshot.league
     scoring = league.get("scoring_settings") or {}
     roster_positions = league.get("roster_positions") or []
-    rosters = build_rosters(sc.rosters(cfg.league_id, fresh=True), sc.league_users(cfg.league_id))
-    target = _pick_roster(rosters, team, cfg.user_id)
-    if target is None:
-        _fail("could not find that team. Try `ff power` to list teams.")
-
-    state = sc.state(fresh=True) or {}
-    season = season or str(cfg.season)
-    week = week or _current_week(state)
-    if week < 1:
-        week = 1
-
-    proj = ProjectionsClient().week(season, week, fresh=True)
-    if not proj:
-        _fail(f"no projections published for {season} week {week} yet. "
-              f"Try a different --week, or wait until they post.")
-    players_meta = sc.players()
+    target = snapshot.target
+    season = snapshot.season
+    week = snapshot.week
+    proj = snapshot.projections
+    players_meta = snapshot.players_meta
 
     active_pids = _active_roster_pids(target)
     news_rev: Optional[NewsReview] = None
-    weekly = None
-    if season == str(state.get("season")) and week == _current_week(state):
-        if league.get("season_type", "regular") != "regular":
-            _fail("Weekly advice supports regular-season leagues only.")
-        weekly, players_meta = load_weekly(sc, cfg.league_id, target, season, week, league, players_meta)
+    weekly = snapshot.weekly
+    if weekly is not None:
         if active_pids:
-            weekly, news_rev = _with_weekly_news(weekly, active_pids, players_meta, "start")
+            weekly, news_rev = _with_weekly_news(
+                weekly, active_pids, players_meta, "start",
+                prefetched_news=snapshot.prefetched_news,
+            )
     else:
         console.print("Projection-only scenario: current injuries and game locks are not applied.")
     lu = optimal_lineup(target, proj, scoring, roster_positions, players_meta,
@@ -3169,7 +3207,10 @@ def compare(
     if any(pid not in target.player_ids for pid in ids):
         raise ValueError("Start/sit comparisons require both players on the selected roster")
     news_pids = list(dict.fromkeys(_active_roster_pids(target) + ids))
-    updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], news_pids, ctx["players_meta"], "start")
+    updated_weekly, news_rev = _with_weekly_news(
+        ctx["weekly"], news_pids, ctx["players_meta"], "start",
+        prefetched_news=ctx.get("weekly_prefetched_news"),
+    )
     ctx["weekly"] = updated_weekly
     result = compare_players(ids, target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
                              ctx["players_meta"], ctx["weekly"], str(cfg.season), ctx["week"])

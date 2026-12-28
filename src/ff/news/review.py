@@ -13,7 +13,7 @@ from ff.analysis.news import (
     recent_news_items,
 )
 from ff.contracts import NewsItem, NewsReview, PlayerNewsBrief, SemanticNewsVerdict
-from ff.news.client import NewsClient
+from ff.news.client import NewsClient, PrefetchedNews
 from ff.services.decisions import DecisionsClient, decisions_enabled, get_gemini_api_key
 
 _MAX_ITEMS_FOR_TRIAGE = 5
@@ -28,6 +28,7 @@ def review_players(
     decisions_client: Optional[DecisionsClient] = None,
     use_decisions: Optional[bool] = None,
     as_of: Optional[datetime] = None,
+    prefetched_news: Optional[PrefetchedNews] = None,
 ) -> NewsReview:
     """Fetch multi-source news for unique player IDs and build a flagged NewsReview."""
     now = as_of or datetime.now(timezone.utc)
@@ -43,7 +44,10 @@ def review_players(
         clean_ids.append(pid)
 
     client = news_client or NewsClient()
-    fetched = client.fetch_for_players(clean_ids, players_meta)
+    if prefetched_news is not None:
+        fetched = client.fetch_for_players(clean_ids, players_meta, prefetched=prefetched_news)
+    else:
+        fetched = client.fetch_for_players(clean_ids, players_meta)
 
     recent_by_pid: Dict[str, Tuple[Dict[str, Any], List[NewsItem]]] = {}
     for pid in clean_ids:
