@@ -54,6 +54,7 @@ def resolve_home(*, warn: bool = True) -> Tuple[Path, HomeSource]:
                     f"note: using legacy state in {legacy_home}. "
                     f"Move it to {user_home} or export FF_HOME={legacy_home}.\n"
                 )
+                sys.stderr.flush()
         return legacy_home, "legacy ./.ff"
 
     return user_home, user_source

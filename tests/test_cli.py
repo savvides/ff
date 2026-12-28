@@ -1586,7 +1586,12 @@ def test_cli_legacy_fallback_loads_config_and_warns_stderr(
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
     monkeypatch.chdir(work_dir)
 
-    res = runner.invoke(app, ["roster"])
+    try:
+        separate_runner = CliRunner(mix_stderr=False)
+    except TypeError:
+        separate_runner = CliRunner()
+
+    res = separate_runner.invoke(app, ["roster"])
     assert res.exit_code == 0, res.output
     assert "Dynasty Warriors" in res.stdout
     assert str(work_dir / ".ff") in res.stderr
