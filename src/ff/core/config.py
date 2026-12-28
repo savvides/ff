@@ -11,9 +11,10 @@ import threading
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from ff.contracts import DraftOrderRules, Format
+from ff.core.errors import ConfigError
 
 
 def home() -> Path:
@@ -58,7 +59,13 @@ def load_config(path: Optional[Path] = None) -> Config:
         raise FileNotFoundError(
             "No league configured yet. Run `ff setup <sleeper-username>` first."
         )
-    return Config.model_validate_json(p.read_text(encoding="utf-8"))
+    raw = p.read_text(encoding="utf-8")
+    try:
+        return Config.model_validate_json(raw)
+    except (ValidationError, ValueError) as e:
+        raise ConfigError(
+            "config is corrupt or out of date. Run `ff setup <sleeper-username>` to rebuild it."
+        ) from e
 
 
 def keep_saved_settings(cfg: Config, path: Optional[Path] = None) -> Config:
@@ -69,7 +76,7 @@ def keep_saved_settings(cfg: Config, path: Optional[Path] = None) -> Config:
         return cfg
     try:
         old = load_config(p)
-    except (ValueError, OSError):  # corrupt config is what setup is rebuilding
+    except (ConfigError, ValueError, OSError):  # corrupt config is what setup is rebuilding
         return cfg
     keep = {k: getattr(old, k) for k in
             ("llm_backend", "ollama_model", "window_mode", "decisions_mode", "decisions_model")}

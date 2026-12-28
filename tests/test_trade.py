@@ -678,7 +678,7 @@ def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
     assert "Projected slot: 1.01 (~1.01)" in res_single.output
     assert "1.01-1.01" not in res_single.output
 
-    # 4. QAInvariantError from rookie_mock propagates under FF_QA=strict
+    # 4. QAInvariantError from rookie_mock is caught cleanly by _guard under FF_QA=strict
     monkeypatch.setenv("FF_QA", "strict")
     orig_run_qa = cli_mod.run_qa
 
@@ -692,8 +692,9 @@ def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
         app,
         ["trade", "--give", "Trey McBride", "--get", "Troy Harris 2027 1st"],
     )
-    assert res_qa.exit_code != 0
-    assert isinstance(res_qa.exception, QAInvariantError)
+    assert res_qa.exit_code == 1
+    assert not isinstance(res_qa.exception, QAInvariantError)
+    assert "forced rookie_mock strict failure" in res_qa.stderr
 
 
 def test_trade_toilet_bowl_first_origins_and_non_playoff_filter(monkeypatch):

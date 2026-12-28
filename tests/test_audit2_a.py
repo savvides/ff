@@ -124,8 +124,9 @@ def test_ask_setup_league_keeps_existing_config():
     with patch("ff.cli.TerminalRunner") as MockRunner, patch("ff.cli.onboard_user") as onboard:
         MockRunner.return_value.run.return_value = '{"tool": "setup_league", "kwargs": {"username": "alice"}}'
         res = runner.invoke(app, ["ask", "how does alice's team look?"])
-    assert res.exit_code == 0, res.output
-    assert "Already configured" in res.output
+    assert res.exit_code == 1, res.output
+    assert "Already configured" in res.stderr
+    assert res.stdout == ""
     onboard.assert_not_called()
     cfg = load_config()
     assert cfg.league_id == "A" and cfg.draft_order == rules

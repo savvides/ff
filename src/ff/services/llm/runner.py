@@ -4,8 +4,21 @@ import shutil
 import subprocess
 from typing import List
 
+from ff.core.errors import RunnerError
+
 SUPPORTED_BACKENDS = ["agy", "gemini", "claude", "ollama"]
 RUN_TIMEOUT = 120  # seconds; a hung local model must not block the CLI forever
+_MAX_STDERR_CHARS = 300
+
+
+def _trim_stderr(raw: object) -> str:
+    if raw is None:
+        return ""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
+    cleaned = " ".join(text.strip().split())
+    if len(cleaned) > _MAX_STDERR_CHARS:
+        return cleaned[: _MAX_STDERR_CHARS - 3].rstrip() + "..."
+    return cleaned
 
 
 class TerminalRunner:
@@ -41,14 +54,39 @@ class TerminalRunner:
 
     def run(self, prompt: str, system_prompt: str = "") -> str:
         if self.backend == "none":
-            raise RuntimeError("No supported terminal AI runner (agy, gemini, claude, ollama) found in PATH.")
+            raise RunnerError(
+                "No supported terminal AI runner (agy, gemini, claude, ollama) found in PATH.",
+                backend=self.backend,
+            )
 
         full_prompt = f"System: {system_prompt}\nUser: {prompt}" if system_prompt else prompt
-        res = subprocess.run(
-            self._cmd(full_prompt),
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=RUN_TIMEOUT,
-        )
+        try:
+            res = subprocess.run(
+                self._cmd(full_prompt),
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=RUN_TIMEOUT,
+            )
+        except subprocess.CalledProcessError as e:
+            detail = _trim_stderr(e.stderr)
+            msg = f"LLM runner '{self.backend}' exited with status {e.returncode}"
+            if detail:
+                msg += f": {detail}"
+            raise RunnerError(
+                msg,
+                backend=self.backend,
+                returncode=e.returncode,
+                stderr=detail,
+            ) from None
+        except subprocess.TimeoutExpired as e:
+            detail = _trim_stderr(e.stderr)
+            msg = f"LLM runner '{self.backend}' timed out after {e.timeout}s"
+            if detail:
+                msg += f": {detail}"
+            raise RunnerError(
+                msg,
+                backend=self.backend,
+                stderr=detail,
+            ) from None
         return res.stdout.strip()

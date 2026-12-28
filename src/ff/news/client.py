@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import requests
 
 from ff.contracts import FeedStatus, NewsItem
+from ff.core.errors import ProviderError
 from ff.core.http import get_json, get_text
 
 NEWS_TTL = 300.0
@@ -164,7 +165,7 @@ class NewsClient:
                 if isinstance(row, dict)
             ]
             return items, FeedStatus(provider="sleeper", ok=True, item_count=len(items))
-        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+        except (requests.RequestException, ProviderError, ValueError, TypeError, AttributeError) as exc:
             return [], FeedStatus(provider="sleeper", ok=False, error=str(exc))
 
     def fetch_espn(
@@ -191,7 +192,7 @@ class NewsClient:
                     raise ValueError("Unexpected ESPN feed payload shape")
                 items = [_espn_article_to_item(a) for a in articles if isinstance(a, dict)]
                 return items, FeedStatus(provider="espn", ok=True, item_count=len(items))
-            except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+            except (requests.RequestException, ProviderError, ValueError, TypeError, AttributeError) as exc:
                 return [], FeedStatus(provider="espn", ok=False, error=str(exc))
 
         if league_espn is None:
@@ -231,7 +232,7 @@ class NewsClient:
             if not isinstance(articles, list):
                 return [], "Unexpected ESPN news payload shape"
             return articles, None
-        except (requests.RequestException, ValueError, TypeError, AttributeError) as exc:
+        except (requests.RequestException, ProviderError, ValueError, TypeError, AttributeError) as exc:
             return [], str(exc)
 
     def fetch_rss(self) -> Tuple[List[Tuple[NewsItem, str, str]], FeedStatus]:

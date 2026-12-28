@@ -30,7 +30,9 @@ def test_offers_without_config_is_a_message_not_a_traceback(capsys):
     from ff import offers
 
     assert offers.main(["--sell", "Anyone"]) == 1
-    assert "ff setup" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "ff setup" in captured.err
 
 
 def _snap(day: str) -> ProspectSnapshot:
