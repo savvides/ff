@@ -139,3 +139,185 @@ def test_constrained_solver_matches_exhaustive_legal_lineups():
         legal = [order for order in itertools.permutations([p for p in positions if p != "e"], 4)
                  if order[1] == "b" and "f" in order and all(positions[p] in SLOT_ELIGIBILITY[s] for p, s in zip(order, slots))]
         assert result.total == max(sum(scores[p] for p in order) for order in legal)
+
+
+def test_active_roster_pids_filters_reserve_and_taxi_for_roster_and_mocks():
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+    from ff.services.weekly import active_roster_pids
+
+    real_roster = Roster(
+        roster_id=1,
+        player_ids=["p1", "p2", "p3", "p4", "p5"],
+        reserve=["p2"],
+        taxi=["p4"],
+    )
+    assert active_roster_pids(real_roster) == ["p1", "p3", "p5"]
+
+    duck_no_reserve_or_taxi = SimpleNamespace(player_ids=["p1", "p2"])
+    assert active_roster_pids(duck_no_reserve_or_taxi) == ["p1", "p2"]
+
+    duck_none_fields = SimpleNamespace(player_ids=["p1", "p2"], reserve=None, taxi=None)
+    assert active_roster_pids(duck_none_fields) == ["p1", "p2"]
+
+    mock_roster = MagicMock()
+    mock_roster.player_ids = ["p1", "p2"]
+    assert active_roster_pids(mock_roster) == ["p1", "p2"]
+
+
+def test_apply_weekly_news_deduplicates_in_order_and_attaches_impacts():
+    from ff.contracts import NewsImpact, NewsReview, PlayerNewsBrief
+    from ff.services.weekly import apply_weekly_news
+
+    context = facts()
+    seen = []
+
+    def fake_reviewer(pids, meta, decision):
+        seen.append((list(pids), decision))
+        return NewsReview(
+            decision=decision,
+            as_of=NOW,
+            briefs=[
+                PlayerNewsBrief(
+                    player_id="a",
+                    player_name="Player A",
+                    impact=NewsImpact(
+                        sentiment="positive",
+                        block_weekly=False,
+                        multiplier=1.1,
+                        reason="Upgraded",
+                        source="rules",
+                    ),
+                )
+            ],
+        )
+
+    updated, rev = apply_weekly_news(
+        context, ["b", "a", "b", "c", "a"], {"a": {"full_name": "Player A"}}, "start", reviewer=fake_reviewer
+    )
+    assert seen == [(["b", "a", "c"], "start")]
+    assert rev.decision == "start"
+    assert updated.players["a"].news_impact is not None
+    assert updated.players["a"].news_impact.multiplier == 1.1
+    assert context.players["a"].news_impact is None
+
+    # Calling without explicit reviewer uses module-level review_players (stubbed offline by conftest).
+    default_updated, default_rev = apply_weekly_news(context, ["a", "a"], {"a": {"full_name": "Player A"}}, "start")
+    assert default_rev.decision == "start"
+    assert default_updated.players["a"].news_impact is None
+
+
+def test_run_weekly_waivers_orchestrates_shortlist_news_and_ranking():
+    from ff.contracts import NewsImpact, NewsReview, PlayerNewsBrief
+    from ff.services.weekly import run_weekly_waivers
+
+    roster = Roster(roster_id=1, player_ids=["a", "ir1"], starters=["a"], reserve=["ir1"])
+    meta = {
+        "a": {"position": "WR", "full_name": "Starter WR"},
+        "ir1": {"position": "WR", "full_name": "IR WR"},
+        "fa1": {"position": "WR", "full_name": "Blocked FA"},
+        "fa2": {"position": "WR", "full_name": "Good FA"},
+    }
+    projections = {
+        "a": {"rec": 5},
+        "fa1": {"rec": 20},
+        "fa2": {"rec": 15},
+    }
+    context = WeeklyContext(
+        as_of=NOW,
+        players={
+            pid: WeeklyPlayer(kickoff=NOW + timedelta(hours=2), game_status="scheduled")
+            for pid in ("a", "ir1", "fa1", "fa2")
+        },
+    )
+    calls = []
+
+    def fake_reviewer(pids, players_meta, decision):
+        calls.append((list(pids), decision))
+        return NewsReview(
+            decision=decision,
+            as_of=NOW,
+            briefs=[
+                PlayerNewsBrief(
+                    player_id="fa1",
+                    player_name="Blocked FA",
+                    impact=NewsImpact(
+                        sentiment="negative",
+                        block_weekly=True,
+                        multiplier=0.0,
+                        reason="Ruled out",
+                        source="rules",
+                    ),
+                )
+            ],
+        )
+
+    res, updated_weekly, rev = run_weekly_waivers(
+        roster, [roster], projections, {"rec": 1}, ["WR", "BN"], meta, context, "2026", 1, reviewer=fake_reviewer
+    )
+    assert len(calls) == 1
+    assert calls[0][1] == "waiver"
+    assert "a" in calls[0][0]
+    assert "ir1" not in calls[0][0]
+    assert "fa1" in calls[0][0]
+    assert updated_weekly.players["fa1"].news_impact is not None
+    assert rev.decision == "waiver"
+    assert [t.player_id for t in res.targets] == ["fa2"]
+
+
+def test_run_player_comparison_validates_and_orchestrates_news():
+    from ff.contracts import NewsImpact, NewsReview, PlayerNewsBrief
+    from ff.services.weekly import run_player_comparison
+
+    roster = Roster(roster_id=1, player_ids=["a", "b", "taxi1"], starters=["a"], taxi=["taxi1"])
+    meta = {
+        "a": {"position": "WR", "full_name": "Player A"},
+        "b": {"position": "WR", "full_name": "Player B"},
+        "taxi1": {"position": "WR", "full_name": "Taxi WR"},
+    }
+    projections = {"a": {"rec": 10}, "b": {"rec": 12}}
+    context = WeeklyContext(
+        as_of=NOW,
+        players={
+            pid: WeeklyPlayer(kickoff=NOW + timedelta(hours=2), game_status="scheduled")
+            for pid in ("a", "b", "taxi1")
+        },
+    )
+    calls = []
+
+    def fake_reviewer(pids, players_meta, decision):
+        calls.append((list(pids), decision))
+        return NewsReview(
+            decision=decision,
+            as_of=NOW,
+            briefs=[
+                PlayerNewsBrief(
+                    player_id="b",
+                    player_name="Player B",
+                    impact=NewsImpact(
+                        sentiment="negative",
+                        block_weekly=True,
+                        multiplier=0.0,
+                        reason="Ruled out",
+                        source="rules",
+                    ),
+                )
+            ],
+        )
+
+    with pytest.raises(ValueError, match="two different players"):
+        run_player_comparison(["a", "a"], roster, projections, {"rec": 1}, ["WR", "BN"], meta, context, "2026", 1, reviewer=fake_reviewer)
+    with pytest.raises(ValueError, match="both players on the selected roster"):
+        run_player_comparison(["a", "other"], roster, projections, {"rec": 1}, ["WR", "BN"], meta, context, "2026", 1, reviewer=fake_reviewer)
+    assert calls == []
+
+    res, updated_weekly, rev = run_player_comparison(
+        ["a", "b"], roster, projections, {"rec": 1}, ["WR", "BN"], meta, context, "2026", 1, reviewer=fake_reviewer
+    )
+    assert calls == [(["a", "b"], "start")]
+    assert "taxi1" not in calls[0][0]
+    assert updated_weekly.players["b"].news_impact is not None
+    assert rev.decision == "start"
+    assert "Start Player A" in res.recommendation
+    assert "Excluded by severe negative news" in (res.options[1].reason or "")
+

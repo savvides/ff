@@ -54,6 +54,7 @@ def offline_news_review(monkeypatch):
         "ff.cli.review_players",
         "ff.offers.review_players",
         "ff.services.llm.dispatcher.review_players",
+        "ff.services.weekly.review_players",
     ):
         try:
             monkeypatch.setattr(target, _stub_review, raising=False)

@@ -63,7 +63,7 @@ from ff.analysis.picks import (
 )
 from ff.analysis.plan import buy_candidates, sell_candidates, trade_partner_ids, trade_stance
 from ff.analysis.prospects import _PRIORITY_ORDER, build_prospect_board, simulate_rookie_mock
-from ff.analysis.compare import compare_players, resolve_player
+from ff.analysis.compare import resolve_player
 from ff.analysis.standings import (
     _valid_live_bracket_rows,
     _validate_draft_order,
@@ -71,8 +71,6 @@ from ff.analysis.standings import (
     league_draft_orders,
 )
 from ff.analysis.lineup import game_locked
-from ff.analysis.news import attach_news_impacts
-from ff.analysis.weekly_waivers import weekly_waiver_shortlist, weekly_waivers
 from ff.analysis import (
     analyze_league_windows,
     analyze_trade,
@@ -123,7 +121,13 @@ from ff.services.llm.dispatcher import dispatch_tool
 from ff.services.llm.onboarding import onboard_user
 from ff.services.llm.runner import SUPPORTED_BACKENDS, TerminalRunner
 from ff.services.llm.tools import ALLOWED_TOOLS, TOOL_SCHEMAS
-from ff.services.weekly import load_weekly
+from ff.services.weekly import (
+    active_roster_pids,
+    apply_weekly_news,
+    load_weekly,
+    run_player_comparison,
+    run_weekly_waivers,
+)
 from ff.sleeper import SleeperClient, build_rosters, detect_format, player_name
 from ff.values import ValueBook, ValuesClient, normalize_name, normalize_pick
 from ff.values.calculators_live import check_calculators
@@ -1201,10 +1205,12 @@ def plan() -> None:
     console.print("[bold]this week[/]")
     try:
         target = _prepare_weekly(ctx, None)
-        active_pids = _active_roster_pids(target)
+        active_pids = active_roster_pids(target)
         weekly = ctx["weekly"]
         if weekly is not None and active_pids:
-            weekly, _ = _with_weekly_news(weekly, active_pids, ctx["players_meta"], "start")
+            weekly, _ = apply_weekly_news(
+                weekly, active_pids, ctx["players_meta"], "start", reviewer=review_players
+            )
             ctx["weekly"] = weekly
         lu = optimal_lineup(target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
                             ctx["players_meta"], season=str(cfg.season), week=week, weekly=weekly)
@@ -2454,23 +2460,6 @@ def render_weekly_notes(lineup: Lineup, console: Console) -> None:
         console.print(warning, markup=False)
 
 
-def _active_roster_pids(roster: Roster) -> List[str]:
-    reserve = set(roster.reserve)
-    taxi = set(roster.taxi)
-    return [pid for pid in roster.player_ids if pid not in reserve and pid not in taxi]
-
-
-def _with_weekly_news(
-    weekly: WeeklyContext,
-    pids: Sequence[str],
-    players_meta: Dict[str, Any],
-    decision: Literal["start", "trade", "drop", "waiver", "lookup"],
-) -> Tuple[WeeklyContext, NewsReview]:
-    deduped = list(dict.fromkeys(pids))
-    news_rev = review_players(deduped, players_meta, decision)
-    return attach_news_impacts(weekly, news_rev), news_rev
-
-
 def _news_sentiment_tag(sentiment: Optional[str], *, blocked: bool = False) -> str:
     if blocked:
         return "BLOCKED"
@@ -2637,18 +2626,13 @@ def waivers(
         ctx["weekly_candidates"] = True
         target = _prepare_weekly(ctx, None)
         trending_ids = {str(t["player_id"]) for t in _trending_adds(sc, limit)} if trending_only else None
-        shortlist = weekly_waiver_shortlist(
+        result, updated_weekly, news_rev = run_weekly_waivers(
             target, ctx["rosters"], ctx["projections"], ctx["scoring"],
             ctx["roster_positions"], ctx["players_meta"], ctx["weekly"],
             str(cfg.season), ctx["week"], position=position, limit=limit,
-            trending_ids=trending_ids,
+            trending_ids=trending_ids, reviewer=review_players,
         )
-        news_pids = _active_roster_pids(target) + shortlist
-        updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], news_pids, ctx["players_meta"], "waiver")
         ctx["weekly"] = updated_weekly
-        result = weekly_waivers(target, ctx["rosters"], ctx["projections"], ctx["scoring"],
-                                ctx["roster_positions"], ctx["players_meta"], ctx["weekly"], str(cfg.season),
-                                ctx["week"], position=position, limit=limit, trending_ids=trending_ids)
         render_weekly_waivers(result, target, ctx, console, news_rev=news_rev)
         return
     book = _book(cfg, include_secondary=False)
@@ -3029,7 +3013,7 @@ def lineup(
               f"Try a different --week, or wait until they post.")
     players_meta = sc.players()
 
-    active_pids = _active_roster_pids(target)
+    active_pids = active_roster_pids(target)
     news_rev: Optional[NewsReview] = None
     weekly = None
     if season == str(state.get("season")) and week == _current_week(state):
@@ -3037,7 +3021,9 @@ def lineup(
             _fail("Weekly advice supports regular-season leagues only.")
         weekly, players_meta = load_weekly(sc, cfg.league_id, target, season, week, league, players_meta)
         if active_pids:
-            weekly, news_rev = _with_weekly_news(weekly, active_pids, players_meta, "start")
+            weekly, news_rev = apply_weekly_news(
+                weekly, active_pids, players_meta, "start", reviewer=review_players
+            )
     else:
         console.print("Projection-only scenario: current injuries and game locks are not applied.")
     lu = optimal_lineup(target, proj, scoring, roster_positions, players_meta,
@@ -3166,13 +3152,12 @@ def compare(
     ctx = _analysis_ctx(cfg, sc, include_secondary=False)
     ids = [resolve_player(p, ctx["players_meta"]) for p in (player_a, player_b)]
     target = _prepare_weekly(ctx, team)
-    if any(pid not in target.player_ids for pid in ids):
-        raise ValueError("Start/sit comparisons require both players on the selected roster")
-    news_pids = list(dict.fromkeys(_active_roster_pids(target) + ids))
-    updated_weekly, news_rev = _with_weekly_news(ctx["weekly"], news_pids, ctx["players_meta"], "start")
+    result, updated_weekly, news_rev = run_player_comparison(
+        ids, target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
+        ctx["players_meta"], ctx["weekly"], str(cfg.season), ctx["week"],
+        reviewer=review_players,
+    )
     ctx["weekly"] = updated_weekly
-    result = compare_players(ids, target, ctx["projections"], ctx["scoring"], ctx["roster_positions"],
-                             ctx["players_meta"], ctx["weekly"], str(cfg.season), ctx["week"])
     render_comparison(result, target, ctx, console, news_rev=news_rev)
 
 

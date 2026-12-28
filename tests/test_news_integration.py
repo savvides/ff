@@ -838,7 +838,7 @@ def test_plan_surfaces_severe_negative_news_exclusion_warning(
     monkeypatch.setattr("ff.cli._book", lambda *a, **k: book)
     monkeypatch.setattr("ff.cli.load_weekly", lambda *a, **k: (weekly, players_meta))
     monkeypatch.setattr("ff.cli.ProjectionsClient.week", lambda *a, **k: {"7564": {"rec": 5.0}, "9221": {"rec": 5.0}})
-    monkeypatch.setattr("ff.cli._with_weekly_news", _mock_with_news)
+    monkeypatch.setattr("ff.cli.apply_weekly_news", _mock_with_news)
     monkeypatch.setattr("ff.cli.console", Console(width=200))
 
     res = CliRunner().invoke(app, ["plan"])

@@ -7,7 +7,7 @@ import requests
 
 from ff.analysis import cleanup, fit, lineup, movers, picks, plan, roster, trade, waivers, window
 from ff.analysis.draft import available
-from ff.analysis.compare import compare_players, resolve_player
+from ff.analysis.compare import resolve_player
 from ff.analysis.picks import find_team, match_roster_by_query, parse_pick_query, resolve_pick_query
 from ff.analysis.prospects import (
     build_class_strategy,
@@ -20,12 +20,16 @@ from ff.analysis.standings import (
     finish_ranks_by_round,
     league_draft_orders,
 )
-from ff.analysis.news import attach_news_impacts
-from ff.analysis.weekly_waivers import weekly_waiver_shortlist, weekly_waivers
 from ff.contracts import DraftOrderRules, Format, NewsReview, PickOutlook, Prospect, ProspectTarget, TradeEvaluation
 from ff.news import review_players
 from ff.prospects import ProspectClient, ProspectStore
 from ff.services.llm.tools import ALLOWED_TOOLS
+from ff.services.weekly import (
+    active_roster_pids,
+    apply_weekly_news,
+    run_player_comparison,
+    run_weekly_waivers,
+)
 from ff.values import ValueBook
 
 
@@ -837,23 +841,12 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         week = ctx.get("week", 0)
         position = kwargs.get("position")
         limit = kwargs.get("limit", 20)
-        shortlist = weekly_waiver_shortlist(
-            r, rosters, projections, scoring, roster_positions, players_meta, ctx["weekly"],
-            season, week, position=position, limit=limit, trending_ids=trending_ids,
+        res, updated_weekly, news_rev = run_weekly_waivers(
+            r, rosters, projections, scoring, roster_positions, players_meta,
+            ctx["weekly"], season, week, position=position, limit=limit,
+            trending_ids=trending_ids, reviewer=review_players,
         )
-        active_pids = [
-            pid for pid in (getattr(r, "player_ids", None) or [])
-            if pid not in set(getattr(r, "reserve", None) or [])
-            and pid not in set(getattr(r, "taxi", None) or [])
-        ]
-        news_pids = list(dict.fromkeys(active_pids + shortlist))
-        news_rev = review_players(news_pids, players_meta, "waiver")
-        updated_weekly = attach_news_impacts(ctx["weekly"], news_rev)
         ctx["weekly"] = updated_weekly
-        res = weekly_waivers(r, rosters, projections, scoring,
-                             roster_positions, players_meta, updated_weekly,
-                             season, week, position=position,
-                             limit=limit, trending_ids=trending_ids)
         out = res.model_dump()
         out["news_review"] = _compact_news_review(news_rev)
         return out
@@ -866,22 +859,12 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
             raise ValueError("Fresh weekly context is required for comparisons")
         players_meta = ctx.get("players_meta") or {}
         player_ids = list(kwargs.get("player_ids", []))
-        if len(player_ids) != 2 or len(set(player_ids)) != 2:
-            raise ValueError("A comparison requires two different players")
-        if any(pid not in r.player_ids for pid in player_ids):
-            raise ValueError("Start/sit comparisons require both players on the selected roster")
-        active_pids = [
-            pid for pid in (getattr(r, "player_ids", None) or [])
-            if pid not in set(getattr(r, "reserve", None) or [])
-            and pid not in set(getattr(r, "taxi", None) or [])
-        ]
-        news_pids = list(dict.fromkeys(active_pids + player_ids))
-        news_rev = review_players(news_pids, players_meta, "start")
-        updated_weekly = attach_news_impacts(ctx["weekly"], news_rev)
+        res, updated_weekly, news_rev = run_player_comparison(
+            player_ids, r, ctx.get("projections", {}), ctx.get("scoring", {}),
+            ctx.get("roster_positions", []), players_meta, ctx["weekly"],
+            ctx.get("season", ""), ctx.get("week", 0), reviewer=review_players,
+        )
         ctx["weekly"] = updated_weekly
-        res = compare_players(player_ids, r, ctx.get("projections", {}), ctx.get("scoring", {}),
-                              ctx.get("roster_positions", []), players_meta, updated_weekly,
-                              ctx.get("season", ""), ctx.get("week", 0))
         out = res.model_dump()
         out["news_review"] = _compact_news_review(news_rev)
         return out
@@ -902,16 +885,13 @@ def dispatch_tool(tool_name: str, kwargs: Dict[str, Any], ctx: Dict[str, Any]) -
         players_meta = ctx.get("players_meta")
         season = ctx.get("season", "")
         week = kwargs.get("week") or ctx.get("week", 0)
-        active_pids = [
-            pid for pid in (getattr(r, "player_ids", None) or [])
-            if pid not in set(getattr(r, "reserve", None) or [])
-            and pid not in set(getattr(r, "taxi", None) or [])
-        ]
+        active_pids = active_roster_pids(r)
         weekly = ctx.get("weekly")
         lineup_news_rev: Optional[NewsReview] = None
         if weekly is not None and active_pids:
-            lineup_news_rev = review_players(list(dict.fromkeys(active_pids)), players_meta or {}, "start")
-            weekly = attach_news_impacts(weekly, lineup_news_rev)
+            weekly, lineup_news_rev = apply_weekly_news(
+                weekly, active_pids, players_meta or {}, "start", reviewer=review_players
+            )
             ctx["weekly"] = weekly
         res = lineup.optimal_lineup(r, projections, scoring, roster_positions, players_meta, season=season, week=week, weekly=weekly)
         out = res.model_dump() if hasattr(res, "model_dump") else res
