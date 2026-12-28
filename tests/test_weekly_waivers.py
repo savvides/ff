@@ -223,3 +223,125 @@ def test_weekly_waiver_shortlist_prioritizes_lineup_gain_over_raw_qb_points():
         limit=1,
     )
     assert shortlist == ["waiver_te", "waiver_qb"]
+
+
+def test_weekly_waiver_shortlist_strips_news_for_ranking_but_excludes_blocked():
+    from ff.analysis import weekly_waiver_shortlist
+
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    meta = {
+        "own": {"position": "WR", "full_name": "Own WR"},
+        "raw_hi": {"position": "WR", "full_name": "Raw High"},
+        "adj_hi": {"position": "WR", "full_name": "Adjusted High"},
+        "blocked": {"position": "WR", "full_name": "Blocked WR"},
+    }
+    projections = {
+        "own": {"rec": 5},
+        "raw_hi": {"rec": 12},
+        "adj_hi": {"rec": 10},
+        "blocked": {"rec": 20},
+    }
+    facts = {
+        "own": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2)),
+        "raw_hi": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=now + timedelta(hours=2),
+            news_impact=NewsImpact(
+                sentiment="negative",
+                multiplier=0.5,
+                reason="snap count limit",
+                headline="Raw High on pitch count",
+                source="rules",
+            ),
+        ),
+        "adj_hi": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=now + timedelta(hours=2),
+            news_impact=NewsImpact(
+                sentiment="positive",
+                multiplier=1.5,
+                reason="WR1 injured",
+                headline="Adjusted High promoted to WR1",
+                source="rules",
+            ),
+        ),
+        "blocked": WeeklyPlayer(
+            game_status="scheduled",
+            kickoff=now + timedelta(hours=2),
+            news_impact=NewsImpact(
+                sentiment="negative",
+                block_weekly=True,
+                multiplier=0.0,
+                reason="ruled out",
+                headline="Blocked WR ruled out",
+                source="rules",
+            ),
+        ),
+    }
+    roster = Roster(roster_id=1, player_ids=["own"], starters=["own"])
+    shortlist = weekly_waiver_shortlist(
+        roster,
+        [roster],
+        projections,
+        {"rec": 1},
+        ["WR", "BN"],
+        meta,
+        WeeklyContext(as_of=now, players=facts),
+        "2026",
+        3,
+    )
+    assert shortlist == ["raw_hi", "adj_hi"]
+
+
+def test_weekly_waiver_shortlist_rejects_invalid_position():
+    from ff.analysis import weekly_waiver_shortlist
+
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    meta = {"own": {"position": "WR", "full_name": "Own WR"}}
+    projections = {"own": {"rec": 5}}
+    facts = {"own": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2))}
+    roster = Roster(roster_id=1, player_ids=["own"], starters=["own"])
+    with pytest.raises(ValueError, match="Requested position is not a starting position"):
+        weekly_waiver_shortlist(
+            roster,
+            [roster],
+            projections,
+            {"rec": 1},
+            ["WR", "BN"],
+            meta,
+            WeeklyContext(as_of=now, players=facts),
+            "2026",
+            3,
+            position="K",
+        )
+
+
+def test_weekly_waiver_shortlist_respects_max_limit_cap():
+    from ff.analysis import weekly_waiver_shortlist
+
+    now = datetime(2026, 9, 27, tzinfo=timezone.utc)
+    meta = {"own": {"position": "WR", "full_name": "Own WR"}}
+    projections = {"own": {"rec": 5}}
+    facts = {"own": WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2))}
+    for i in range(45):
+        pid = f"wr_{i:02d}"
+        meta[pid] = {"position": "WR", "full_name": f"WR {i:02d}"}
+        projections[pid] = {"rec": 100 - i}
+        facts[pid] = WeeklyPlayer(game_status="scheduled", kickoff=now + timedelta(hours=2))
+    roster = Roster(roster_id=1, player_ids=["own"], starters=["own"])
+    weekly = WeeklyContext(as_of=now, players=facts)
+
+    default_floor = weekly_waiver_shortlist(
+        roster, [roster], projections, {"rec": 1}, ["WR", "BN"], meta, weekly, "2026", 3, limit=5
+    )
+    assert len(default_floor) == 30
+    assert default_floor[0] == "wr_00"
+    assert default_floor[-1] == "wr_29"
+
+    expanded = weekly_waiver_shortlist(
+        roster, [roster], projections, {"rec": 1}, ["WR", "BN"], meta, weekly, "2026", 3, limit=20
+    )
+    assert len(expanded) == 40
+    assert expanded[0] == "wr_00"
+    assert expanded[-1] == "wr_39"
+
