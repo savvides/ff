@@ -7,7 +7,8 @@ our `Format` so FantasyCalc gets queried correctly.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, Iterable, List, Optional
 
 from ff.contracts import Format, Roster
 from ff.core.http import get_json
@@ -18,6 +19,7 @@ BASE = "https://api.sleeper.app/v1"
 PLAYERS_TTL = 24 * 3600
 TRENDING_TTL = 3600
 LEAGUE_TTL = 1800  # rosters/transactions move during the season
+DEFAULT_MAX_WORKERS = 8
 
 
 class SleeperClient:
@@ -52,8 +54,47 @@ class SleeperClient:
     def matchups(self, league_id: str, week: int, *, ttl: float = 0) -> List[Dict[str, Any]]:
         return self._get(f"league/{league_id}/matchups/{week}", ttl=ttl) or []
 
+    def matchups_for_weeks(
+        self,
+        league_id: str,
+        weeks: Iterable[int],
+        *,
+        ttl: float = 0,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+    ) -> Dict[int, List[Dict[str, Any]]]:
+        """Fetch matchups for multiple weeks in parallel, preserving input week order."""
+        week_list = list(weeks)
+        if not week_list:
+            return {}
+        if len(week_list) == 1:
+            w = week_list[0]
+            return {w: self.matchups(league_id, w, ttl=ttl)}
+        workers = max(1, min(max_workers, len(week_list)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            rows = list(pool.map(lambda w: self.matchups(league_id, w, ttl=ttl), week_list))
+        return dict(zip(week_list, rows))
+
     def transactions(self, league_id: str, week: int) -> List[Dict[str, Any]]:
         return self._get(f"league/{league_id}/transactions/{week}", ttl=LEAGUE_TTL) or []
+
+    def transactions_for_weeks(
+        self,
+        league_id: str,
+        weeks: Iterable[int],
+        *,
+        max_workers: int = DEFAULT_MAX_WORKERS,
+    ) -> Dict[int, List[Dict[str, Any]]]:
+        """Fetch transactions for multiple weeks in parallel, preserving input week order."""
+        week_list = list(weeks)
+        if not week_list:
+            return {}
+        if len(week_list) == 1:
+            w = week_list[0]
+            return {w: self.transactions(league_id, w)}
+        workers = max(1, min(max_workers, len(week_list)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            rows = list(pool.map(lambda w: self.transactions(league_id, w), week_list))
+        return dict(zip(week_list, rows))
 
     def player(self, player_id: str) -> Dict[str, Any]:
         return get_json(f"https://api.sleeper.com/players/nfl/{player_id}", ttl=0)

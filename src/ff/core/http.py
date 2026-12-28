@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -26,6 +27,7 @@ from urllib3.util.retry import Retry
 from ff.core.config import atomic_write, cache_dir
 
 DEFAULT_TIMEOUT = 30  # seconds
+DEFAULT_POOL_MAXSIZE = 16  # >= worker concurrency (8) so threads reuse keep-alive connections
 
 
 def _build_session() -> requests.Session:
@@ -37,7 +39,11 @@ def _build_session() -> requests.Session:
         allowed_methods=frozenset(["GET"]),
         respect_retry_after_header=True,
     )
-    adapter = HTTPAdapter(max_retries=retry)
+    adapter = HTTPAdapter(
+        pool_connections=DEFAULT_POOL_MAXSIZE,
+        pool_maxsize=DEFAULT_POOL_MAXSIZE,
+        max_retries=retry,
+    )
     session.mount("https://", adapter)
     session.mount("http://", adapter)
     session.headers.update({"User-Agent": "ff/0.1 (+https://github.com/savvides/ff)"})
@@ -45,12 +51,15 @@ def _build_session() -> requests.Session:
 
 
 _SESSION: Optional[requests.Session] = None
+_SESSION_LOCK = threading.Lock()
 
 
 def _session() -> requests.Session:
     global _SESSION
     if _SESSION is None:
-        _SESSION = _build_session()
+        with _SESSION_LOCK:
+            if _SESSION is None:
+                _SESSION = _build_session()
     return _SESSION
 
 

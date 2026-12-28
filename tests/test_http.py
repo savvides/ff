@@ -179,3 +179,80 @@ def test_curl_fallback_error_raises_request_exception(monkeypatch):
         get_text("https://example.test/failing", ttl=0)
 
 
+def test_session_concurrent_init_is_thread_safe_and_sized_for_workers(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    build_calls = 0
+    build_lock = threading.Lock()
+    orig_build = http._build_session
+
+    def counting_build():
+        nonlocal build_calls
+        # Small pause widens the race window if _session() is not locked.
+        time.sleep(0.01)
+        with build_lock:
+            build_calls += 1
+        return orig_build()
+
+    monkeypatch.setattr(http, "_SESSION", None)
+    monkeypatch.setattr(http, "_build_session", counting_build)
+
+    barrier = threading.Barrier(8, timeout=2.0)
+
+    def fetch_session(_: int):
+        barrier.wait()
+        return http._session()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        sessions = list(pool.map(fetch_session, range(8)))
+
+    assert build_calls == 1
+    assert len({id(s) for s in sessions}) == 1
+    https_adapter = sessions[0].get_adapter("https://api.sleeper.app/v1/state/nfl")
+    http_adapter = sessions[0].get_adapter("http://example.test")
+    assert https_adapter._pool_maxsize >= 8
+    assert http_adapter._pool_maxsize >= 8
+
+
+def test_get_json_concurrent_writes_and_reads_are_thread_safe(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import json
+    import threading
+    import requests
+
+    class MockResponse:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self._payload
+
+    def mock_get(self, url, params=None, timeout=None):
+        return MockResponse({"url": url, "params": params})
+
+    monkeypatch.setattr(requests.Session, "get", mock_get)
+
+    # Mix shared URLs (concurrent writes to same cache file) and distinct URLs.
+    urls = [f"https://example.test/item/{i % 4}" for i in range(16)]
+    barrier = threading.Barrier(8, timeout=2.0)
+
+    def worker(idx: int):
+        if idx < 8:
+            barrier.wait()
+        return get_json(urls[idx], ttl=3600)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(worker, range(16)))
+
+    for url, res in zip(urls, results):
+        assert res == {"url": url, "params": None}
+        cache_path = http._cache_file(url, None)
+        assert cache_path.exists()
+        assert json.loads(cache_path.read_text()) == {"url": url, "params": None}
+
+
+

@@ -40,6 +40,7 @@ from ff.contracts import (
     ProspectTarget,
     Roster,
     RosterValuation,
+    StandingProjection,
     StockMove,
     TargetReachability,
     TeamWindow,
@@ -263,12 +264,14 @@ def _league_draft_orders(
     rosters: List[Roster],
     valuations: List[RosterValuation],
     sims: int,
+    *,
+    schedule: Optional[Tuple[Dict[int, List[float]], List[List[Tuple[int, int]]], int, bool]] = None,
 ) -> Tuple[List[List[int]], Optional[List[List[int]]], int, str]:
     cli = _cli()
-    schedule = cli._season_schedule_data(cfg, sc, league, rosters)
-    bracket, _ = cli._live_losers_bracket(cfg, sc, schedule[1])
+    sched = schedule if schedule is not None else cli._season_schedule_data(cfg, sc, league, rosters)
+    bracket, _ = cli._live_losers_bracket(cfg, sc, sched[1])
     draft_orders, later_out, playoff_teams, simulated = league_draft_orders(
-        rosters, valuations, schedule, playoff_teams=schedule[2],
+        rosters, valuations, sched, playoff_teams=sched[2],
         draft_order=cfg.draft_order, sims=sims, losers_bracket=bracket,
     )
     lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery"
@@ -297,6 +300,7 @@ def _run_league_mock(
     sims: int,
     windows_map: Optional[Dict[int, TeamWindow]] = None,
     precomputed_orders: Optional[Tuple[List[List[int]], Optional[List[List[int]]], int, str]] = None,
+    season_sim: Optional[List[StandingProjection]] = None,
 ) -> Tuple[MockDraftResult, Dict[int, TeamWindow], str]:
     cli = _cli()
     if windows_map is None:
@@ -311,6 +315,7 @@ def _run_league_mock(
             players_meta=players_meta,
             target_roster_id=mine.roster_id if mine is not None else None,
             window_mode=cfg.window_mode if mine is not None else "auto",
+            season_sim=season_sim,
             next_season=str(draft_year),
         )
         windows_map = {w.roster_id: w for w in windows}
@@ -685,9 +690,13 @@ def pick(
         draft_year = parsed_year
 
     cli = _cli()
-    precomputed = _league_draft_orders(cfg, sc, league, rosters, valuations, sims)
+    schedule = cli._season_schedule_data(cfg, sc, league, rosters)
+    precomputed = _league_draft_orders(
+        cfg, sc, league, rosters, valuations, sims, schedule=schedule
+    )
     # Tier picks exactly as `ff picks`/`ff offers`/`ff ask` do.
-    ranks, r1_ranks, _ = cli._finish_ranks_by_round(cli._season_sim(cfg, sc, league, rosters), valuations)
+    sim = cli._season_sim(cfg, sc, league, rosters, schedule=schedule)
+    ranks, r1_ranks, _ = cli._finish_ranks_by_round(sim, valuations)
     ledger = pick_ledger(
         rosters,
         traded_picks,
@@ -734,6 +743,7 @@ def pick(
         rounds_n=rounds_n,
         sims=sims,
         precomputed_orders=precomputed,
+        season_sim=sim,
     )
 
     matches = resolve_pick_query(

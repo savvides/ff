@@ -346,10 +346,17 @@ def _season_schedule_data(
     end = int(settings.get("playoff_week_start") or 15)
     scores: Dict[int, List[float]] = {r.roster_id: [] for r in rosters}
     remaining: List[List[Tuple[int, int]]] = []
-    for week in range(start, end):
+    weeks = list(range(start, end))
+    if not weeks:
+        return scores, remaining, playoff_teams, median
+    # one TTL for every week: a file cached while the week was live must not be reused as final
+    if hasattr(sc, "matchups_for_weeks"):
+        matchups_by_week = sc.matchups_for_weeks(cfg.league_id, weeks, ttl=1800)
+    else:
+        matchups_by_week = {week: sc.matchups(cfg.league_id, week, ttl=1800) for week in weeks}
+    for week in weeks:
         final = week < start + done
-        # one TTL for every week: a file cached while the week was live must not be reused as final
-        rows = sc.matchups(cfg.league_id, week, ttl=1800)
+        rows = matchups_by_week.get(week) or []
         games: Dict[int, List[int]] = {}
         for m in rows:
             if m.get("matchup_id") is None or m.get("roster_id") not in scores:
@@ -401,9 +408,13 @@ def _run_season_sim(
     sc: SleeperClient,
     league: Dict[str, Any],
     rosters: List[Roster],
+    *,
+    schedule: Optional[Tuple[Dict[int, List[float]], List[List[Tuple[int, int]]], int, bool]] = None,
 ) -> Tuple[List[StandingProjection], bool, bool]:
     """Run season simulation and report `(projections, regular_season_done, live_bracket_used)`."""
-    scores, remaining, playoff_teams, median = _season_schedule_data(cfg, sc, league, rosters)
+    scores, remaining, playoff_teams, median = (
+        schedule if schedule is not None else _season_schedule_data(cfg, sc, league, rosters)
+    )
     if not scores:
         return [], False, False
     bracket, live_ok = _live_losers_bracket(cfg, sc, remaining)
@@ -422,10 +433,16 @@ def _run_season_sim(
     return sim, not remaining, live_ok
 
 
-def _season_sim(cfg: Config, sc: SleeperClient, league: Dict[str, Any],
-                rosters: List[Roster]) -> List[StandingProjection]:
+def _season_sim(
+    cfg: Config,
+    sc: SleeperClient,
+    league: Dict[str, Any],
+    rosters: List[Roster],
+    *,
+    schedule: Optional[Tuple[Dict[int, List[float]], List[List[Tuple[int, int]]], int, bool]] = None,
+) -> List[StandingProjection]:
     """Simulated rest of the regular season; empty before the first game."""
-    return _run_season_sim(cfg, sc, league, rosters)[0]
+    return _run_season_sim(cfg, sc, league, rosters, schedule=schedule)[0]
 
 
 def _current_week(state: Dict[str, Any]) -> int:
@@ -1279,7 +1296,13 @@ def plan() -> None:
 
 def _fab_claims(cfg: Config, sc: SleeperClient) -> list:
     week = _current_week(sc.state() or {})
-    return winning_bids([row for w in range(week + 1) for row in sc.transactions(cfg.league_id, w)])
+    weeks = list(range(week + 1))
+    if hasattr(sc, "transactions_for_weeks"):
+        by_week = sc.transactions_for_weeks(cfg.league_id, weeks)
+        rows = [row for w in weeks for row in (by_week.get(w) or [])]
+    else:
+        rows = [row for w in weeks for row in sc.transactions(cfg.league_id, w)]
+    return winning_bids(rows)
 
 
 @app.command()
