@@ -106,6 +106,35 @@ def positional_standing(my_val: RosterValuation, all_vals: List[RosterValuation]
     return out
 
 
+def league_positional_standings(
+    all_vals: List[RosterValuation],
+    roster_positions: List[str],
+) -> Dict[int, List[PositionStanding]]:
+    """Startable value per position vs the league median for every roster in one pass."""
+    by_roster: Dict[int, Dict[str, int]] = {}
+    league_by: Dict[str, List[int]] = {p: [] for p in STANDING_POSITIONS}
+    for v in all_vals:
+        _, by = startable_value(v.assets, roster_positions)
+        by_roster[v.roster_id] = by
+        for p in STANDING_POSITIONS:
+            league_by[p].append(by.get(p, 0))
+    medians: Dict[str, int] = {
+        p: int(median(league_by[p])) if league_by[p] else 0
+        for p in STANDING_POSITIONS
+    }
+    return {
+        v.roster_id: [
+            PositionStanding(
+                position=p,
+                mine=by_roster[v.roster_id].get(p, 0),
+                median=medians[p],
+            )
+            for p in STANDING_POSITIONS
+        ]
+        for v in all_vals
+    }
+
+
 def _why(fit: DraftFit, status: str) -> str:
     anchor = fit.asset.value or 1
     up = anchor * fit.upgrade_tilt

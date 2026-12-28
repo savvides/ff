@@ -1168,3 +1168,484 @@ def test_simulate_rookie_mock_splits_round1_and_later_round_orders():
     assert default_res == same_res
 
 
+def _reference_linear_rookie_mock(
+    board,
+    rosters,
+    valuations,
+    traded_picks,
+    draft_orders,
+    roster_positions,
+    fmt,
+    *,
+    draft_year,
+    rounds=2,
+    sims=1000,
+    seed=0,
+    targets=(),
+    windows=None,
+    playoff_teams=6,
+    later_draft_orders=None,
+):
+    """Reference linear-scan implementation of simulate_rookie_mock for equivalence tests."""
+    import math
+    import random
+    import sys
+
+    from ff.analysis import prospects as pmod
+    from ff.contracts import MockDraftResult, ProspectLanding
+
+    del fmt
+    rounds_clean = max(0, int(rounds))
+    n_sims = max(0, int(sims))
+    deduped_board = pmod._dedup_by_key(board)
+    prospects = sorted(
+        deduped_board,
+        key=lambda p: (
+            p.class_rank if p.class_rank > 0 else sys.maxsize,
+            -p.class_score,
+            p.prospect_key,
+        ),
+    )
+    source_label = prospects[0].source_label if prospects else ""
+    num_teams = len(rosters)
+    roster_ids = [r.roster_id for r in rosters]
+    valid_rids = set(roster_ids)
+    val_by_id = {v.roster_id: v for v in valuations}
+    team_names = {}
+    for r in rosters:
+        v = val_by_id.get(r.roster_id)
+        if r.team_name and r.team_name != "Unknown":
+            team_names[r.roster_id] = r.team_name
+        elif v is not None and v.team_name:
+            team_names[r.roster_id] = v.team_name
+        else:
+            team_names[r.roster_id] = r.team_name or f"Team {r.roster_id}"
+
+    current_owner = pmod._traded_owner_map(traded_picks, draft_year, valid_rids)
+    r1_orders = pmod._normalize_draft_orders(draft_orders, roster_ids, val_by_id)
+    later_orders = (
+        r1_orders
+        if later_draft_orders is None
+        else pmod._normalize_draft_orders(later_draft_orders, roster_ids, val_by_id)
+    )
+    r1_slot_counts, r1_expected_slot, r1_slot_denom = pmod._compute_slot_stats(
+        r1_orders, roster_ids, n_sims
+    )
+    if later_orders is r1_orders:
+        later_slot_counts, later_expected_slot, later_slot_denom = (
+            r1_slot_counts,
+            r1_expected_slot,
+            r1_slot_denom,
+        )
+    else:
+        later_slot_counts, later_expected_slot, later_slot_denom = pmod._compute_slot_stats(
+            later_orders, roster_ids, n_sims
+        )
+
+    max_picks = rounds_clean * num_teams
+    total_picks = min(max_picks, len(prospects))
+    truncated = max_picks > 0 and len(prospects) < max_picks
+
+    team_modes, team_holes, team_tilts = pmod._team_need_profiles(
+        rosters, val_by_id, team_names, roster_positions, windows
+    )
+    team_mults = {
+        rid: {pos: 1.0 + tilt for pos, tilt in pos_tilts.items()}
+        for rid, pos_tilts in team_tilts.items()
+    }
+    priority_by_key = {t.prospect_key: t.priority for t in (targets or ())}
+
+    num_prospects = len(prospects)
+    base_scores = [
+        p.class_score
+        if p.class_score > 0.0
+        else 100.0 / ((p.class_rank if p.class_rank > 0 else idx + 1) ** 0.55)
+        for idx, p in enumerate(prospects)
+    ]
+    positions = [p.position for p in prospects]
+
+    avail_counts = {
+        (rnd, rid): [0] * num_prospects
+        for rnd in range(1, rounds_clean + 1)
+        for rid in roster_ids
+    }
+    taken_counts = {
+        (rnd, rid): [0] * num_prospects
+        for rnd in range(1, rounds_clean + 1)
+        for rid in roster_ids
+    }
+    landing_picks = [[] for _ in range(num_prospects)]
+    landing_team_counts = [{} for _ in range(num_prospects)]
+
+    rng = random.Random(seed)
+    for t in range(n_sims):
+        r1_order = r1_orders[t % len(r1_orders)]
+        later_order = later_orders[t % len(later_orders)]
+        trial_scores = [
+            base_scores[i] * math.exp(rng.gauss(0.0, pmod._MOCK_SIGMA))
+            for i in range(num_prospects)
+        ]
+        remaining = list(range(num_prospects))
+        overall_pick = 0
+        for rnd in range(1, rounds_clean + 1):
+            if overall_pick >= total_picks:
+                break
+            order = r1_order if rnd == 1 else later_order
+            for orig_rid in order:
+                if overall_pick >= total_picks:
+                    break
+                overall_pick += 1
+                pick_key = (rnd, orig_rid)
+                owner_rid = current_owner.get(pick_key, orig_rid)
+                mults = team_mults[owner_rid]
+
+                a_counts = avail_counts[pick_key]
+                best_pos_in_rem = 0
+                best_idx = remaining[0]
+                best_val = -1.0
+                for pos_in_rem, p_idx in enumerate(remaining):
+                    a_counts[p_idx] += 1
+                    score = trial_scores[p_idx] * mults.get(positions[p_idx], 1.0)
+                    if score > best_val:
+                        best_val = score
+                        best_idx = p_idx
+                        best_pos_in_rem = pos_in_rem
+
+                remaining.pop(best_pos_in_rem)
+                taken_counts[pick_key][best_idx] += 1
+                landing_picks[best_idx].append(overall_pick)
+                team_counts = landing_team_counts[best_idx]
+                team_counts[owner_rid] = team_counts.get(owner_rid, 0) + 1
+
+    pick_outlooks = pmod._build_pick_outlooks(
+        draft_year=draft_year,
+        rounds=rounds_clean,
+        num_teams=num_teams,
+        roster_ids=roster_ids,
+        team_names=team_names,
+        current_owner=current_owner,
+        r1_slot_counts=r1_slot_counts,
+        r1_expected_slot=r1_expected_slot,
+        r1_slot_denom=r1_slot_denom,
+        later_slot_counts=later_slot_counts,
+        later_expected_slot=later_expected_slot,
+        later_slot_denom=later_slot_denom,
+        playoff_teams=playoff_teams,
+        prospects=prospects,
+        avail_counts=avail_counts,
+        taken_counts=taken_counts,
+        priority_by_key=priority_by_key,
+        n_sims=n_sims,
+    )
+    landings = {}
+    for i, p in enumerate(prospects):
+        picks_list = landing_picks[i]
+        if not picks_list:
+            continue
+        sorted_picks = sorted(picks_list)
+        top_team_rows = sorted(
+            landing_team_counts[i].items(),
+            key=lambda item: (-item[1], team_names[item[0]], item[0]),
+        )[:3]
+        landings[p.prospect_key] = ProspectLanding(
+            prospect_key=p.prospect_key,
+            name=p.name,
+            position=p.position,
+            class_rank=p.class_rank if p.class_rank > 0 else i + 1,
+            p10_pick=pmod._percentile(sorted_picks, 0.10),
+            median_pick=pmod._percentile(sorted_picks, 0.50),
+            p90_pick=pmod._percentile(sorted_picks, 0.90),
+            top_teams=[
+                (team_names[rid], round(cnt / n_sims, 4)) for rid, cnt in top_team_rows
+            ],
+        )
+    expected_r1_order = sorted(roster_ids, key=lambda rid: (r1_expected_slot[rid], rid))
+    expected_later_order = sorted(roster_ids, key=lambda rid: (later_expected_slot[rid], rid))
+    illustrative = pmod._build_illustrative_mock(
+        prospects=prospects,
+        base_scores=base_scores,
+        positions=positions,
+        expected_r1_order=expected_r1_order,
+        expected_later_order=expected_later_order,
+        rounds=rounds_clean,
+        total_picks=total_picks,
+        current_owner=current_owner,
+        team_names=team_names,
+        team_mults=team_mults,
+        team_modes=team_modes,
+        team_holes=team_holes,
+    )
+    return MockDraftResult(
+        draft_year=draft_year,
+        source_label=source_label,
+        sims=n_sims,
+        rounds=rounds_clean,
+        num_teams=num_teams,
+        prospect_count=len(prospects),
+        truncated=truncated,
+        illustrative=illustrative,
+        pick_outlooks=pick_outlooks,
+        landings=landings,
+    )
+
+
+def test_simulate_rookie_mock_matches_reference_linear_scan(monkeypatch):
+    from ff.analysis import prospects as pmod
+
+    fmt = Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=6, ppr=1.0)
+    roster_positions = ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "SUPER_FLEX", "BN"]
+    rosters = [Roster(roster_id=i, owner_id=str(i), team_name=f"Team {i}") for i in range(1, 7)]
+    pos_cycle = ["QB", "RB", "WR", "TE"]
+    valuations = [
+        _valuation(
+            i,
+            f"Team {i}",
+            [
+                Asset(
+                    id=f"p_{i}_{j}",
+                    name=f"P{i}_{j}",
+                    position=pos_cycle[(j + i) % 4],
+                    value=max(500, 8000 - j * 700 - i * 200),
+                )
+                for j in range(10)
+            ],
+            power_rank=i,
+        )
+        for i in range(1, 7)
+    ]
+    traded_picks = [
+        {"season": "2027", "round": 1, "roster_id": 6, "owner_id": 1},
+        {"season": "2027", "round": 2, "roster_id": 2, "owner_id": 5},
+    ]
+    orders = [
+        [6, 5, 4, 3, 2, 1],
+        [5, 6, 3, 4, 1, 2],
+        [6, 4, 5, 2, 3, 1],
+    ]
+    later_orders = [
+        [6, 5, 4, 3, 2, 1],
+        [4, 5, 6, 1, 2, 3],
+    ]
+    targets = [
+        ProspectTarget(
+            prospect_key="prospect 1",
+            name="Prospect 1",
+            position="WR",
+            priority="must",
+            updated_at="2026-12-01",
+        ),
+        ProspectTarget(
+            prospect_key="prospect 5",
+            name="Prospect 5",
+            position="QB",
+            priority="target",
+            updated_at="2026-12-01",
+        ),
+    ]
+    windows = {
+        1: _team_window(1, "Team 1", "contend"),
+        2: _team_window(2, "Team 2", "contend"),
+        3: _team_window(3, "Team 3", "middle_trap"),
+        4: _team_window(4, "Team 4", "middle_trap"),
+        5: _team_window(5, "Team 5", "rebuild"),
+        6: _team_window(6, "Team 6", "rebuild"),
+    }
+
+    # 1. Normal draft (30 prospects > 6 * 3 = 18 picks), including an unknown position ("K")
+    full_board = [
+        _mock_prospect(
+            f"Prospect {k}",
+            pos_cycle[k % 4],
+            k,
+            100.0 - k * 2.5,
+            tier=(k - 1) // 5 + 1,
+            pos_rank=(k - 1) // 4 + 1,
+        )
+        for k in range(1, 30)
+    ]
+    # Add a prospect with a position outside _STANDING_POSITIONS via model_construct
+    full_board.append(
+        Prospect.model_construct(
+            prospect_key="kicker prospect",
+            name="Kicker Prospect",
+            position="K",
+            draft_year=2027,
+            source="espn",
+            source_label="ESPN->Fantasy",
+            class_score=85.0,
+            class_rank=30,
+            pos_rank=1,
+            tier=1,
+            expected_pick_low=1,
+            expected_pick_high=10,
+        )
+    )
+    actual_normal = simulate_rookie_mock(
+        full_board,
+        rosters,
+        valuations,
+        traded_picks,
+        orders,
+        roster_positions,
+        fmt,
+        draft_year=2027,
+        rounds=3,
+        sims=150,
+        seed=123,
+        targets=targets,
+        windows=windows,
+        playoff_teams=2,
+        later_draft_orders=later_orders,
+    )
+    ref_normal = _reference_linear_rookie_mock(
+        full_board,
+        rosters,
+        valuations,
+        traded_picks,
+        orders,
+        roster_positions,
+        fmt,
+        draft_year=2027,
+        rounds=3,
+        sims=150,
+        seed=123,
+        targets=targets,
+        windows=windows,
+        playoff_teams=2,
+        later_draft_orders=later_orders,
+    )
+    assert actual_normal == ref_normal
+
+    # 2. Truncated draft (9 prospects < 6 * 2 = 12 picks) with varying orders so
+    #    reached_counts differs across picks (some == n_sims, some partial, some == 0)
+    truncated_board = full_board[:9]
+    actual_trunc = simulate_rookie_mock(
+        truncated_board,
+        rosters,
+        valuations,
+        traded_picks,
+        orders,
+        roster_positions,
+        fmt,
+        draft_year=2027,
+        rounds=2,
+        sims=120,
+        seed=99,
+        targets=targets,
+        windows=windows,
+        playoff_teams=2,
+        later_draft_orders=later_orders,
+    )
+    ref_trunc = _reference_linear_rookie_mock(
+        truncated_board,
+        rosters,
+        valuations,
+        traded_picks,
+        orders,
+        roster_positions,
+        fmt,
+        draft_year=2027,
+        rounds=2,
+        sims=120,
+        seed=99,
+        targets=targets,
+        windows=windows,
+        playoff_teams=2,
+        later_draft_orders=later_orders,
+    )
+    assert actual_trunc.truncated is True
+    assert actual_trunc == ref_trunc
+
+    # 3. Exact score ties within and across position buckets (sigma=0, identical base_scores)
+    tied_board = [
+        _mock_prospect("Tie WR 1", "WR", 1, 50.0, tier=1, pos_rank=1),
+        _mock_prospect("Tie RB 1", "RB", 2, 50.0, tier=1, pos_rank=1),
+        _mock_prospect("Tie WR 2", "WR", 3, 50.0, tier=1, pos_rank=2),
+        _mock_prospect("Tie QB 1", "QB", 4, 50.0, tier=1, pos_rank=1),
+        _mock_prospect("Tie RB 2", "RB", 5, 50.0, tier=1, pos_rank=2),
+        _mock_prospect("Tie TE 1", "TE", 6, 50.0, tier=1, pos_rank=1),
+    ]
+    zero_vals = [_valuation(i, f"Team {i}", [], power_rank=i) for i in range(1, 7)]
+    monkeypatch.setattr(pmod, "_MOCK_SIGMA", 0.0)
+    actual_ties = simulate_rookie_mock(
+        tied_board,
+        rosters,
+        zero_vals,
+        [],
+        [[1, 2, 3, 4, 5, 6]],
+        roster_positions,
+        fmt,
+        draft_year=2027,
+        rounds=1,
+        sims=10,
+        seed=7,
+    )
+    ref_ties = _reference_linear_rookie_mock(
+        tied_board,
+        rosters,
+        zero_vals,
+        [],
+        [[1, 2, 3, 4, 5, 6]],
+        roster_positions,
+        fmt,
+        draft_year=2027,
+        rounds=1,
+        sims=10,
+        seed=7,
+    )
+    assert actual_ties == ref_ties
+
+
+def test_simulate_rookie_mock_batches_startable_value_calls(monkeypatch):
+    from ff.analysis import fit as fitmod
+
+    num_teams = 12
+    fmt = Format(is_dynasty=True, superflex=True, num_qbs=2, num_teams=num_teams, ppr=1.0)
+    roster_positions = ["QB", "RB", "RB", "WR", "WR", "TE", "FLEX", "SUPER_FLEX", "BN"]
+    rosters = [Roster(roster_id=i, owner_id=str(i), team_name=f"Team {i}") for i in range(1, num_teams + 1)]
+    pos_cycle = ["QB", "RB", "WR", "TE"]
+    valuations = [
+        _valuation(
+            i,
+            f"Team {i}",
+            [
+                Asset(id=f"a_{i}_{j}", name=f"A{i}_{j}", position=pos_cycle[j % 4], value=5000 - j * 200)
+                for j in range(12)
+            ],
+            power_rank=i,
+        )
+        for i in range(1, num_teams + 1)
+    ]
+    board = [
+        _mock_prospect(f"P{k}", pos_cycle[k % 4], k, 100.0 - k, tier=1, pos_rank=(k - 1) // 4 + 1)
+        for k in range(1, 25)
+    ]
+    orders = [list(range(num_teams, 0, -1))]
+
+    calls = 0
+    orig_startable = fitmod.startable_value
+
+    def counting_startable(assets, rp):
+        nonlocal calls
+        calls += 1
+        return orig_startable(assets, rp)
+
+    monkeypatch.setattr(fitmod, "startable_value", counting_startable)
+    simulate_rookie_mock(
+        board,
+        rosters,
+        valuations,
+        [],
+        orders,
+        roster_positions,
+        fmt,
+        draft_year=2027,
+        rounds=2,
+        sims=20,
+        seed=42,
+    )
+    # Must run once per roster (12), not T * (T + 1) = 156.
+    assert calls == num_teams
+
+
+

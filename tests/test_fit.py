@@ -12,6 +12,7 @@ from ff.analysis.fit import (
     HORIZON_FLOOR,
     WEIGHTS,
     detect_status,
+    league_positional_standings,
     positional_standing,
     rank_fits,
     score_candidate,
@@ -162,3 +163,44 @@ def test_detect_status_thirds_match_pick_tiers():
         for rank in range(1, n + 1):
             status, tier = detect_status(rank, n), pick_tier(rank, n)
             assert {"contend": "late", "rebuild": "early", "balanced": "mid"}[status] == tier, (n, rank)
+
+
+def test_league_positional_standings_matches_single_and_batches_calls(monkeypatch):
+    rp = ["QB", "RB", "WR", "TE", "FLEX", "BN"]
+    all_vals = [
+        RosterValuation(
+            roster_id=1,
+            team_name="t1",
+            assets=[A("q1", "QB", 6000), A("r1", "RB", 3000), A("w1", "WR", 5000), A("t1", "TE", 4000)],
+        ),
+        RosterValuation(
+            roster_id=2,
+            team_name="t2",
+            assets=[A("q2", "QB", 4000), A("r2", "RB", 7000), A("w2", "WR", 4500), A("t2", "TE", 1500)],
+        ),
+        RosterValuation(
+            roster_id=3,
+            team_name="t3",
+            assets=[A("q3", "QB", 5000), A("r3", "RB", 6000), A("w3", "WR", 6500), A("t3", "TE", 2000)],
+        ),
+        RosterValuation(
+            roster_id=4,
+            team_name="t4",
+            assets=[A("r4", "RB", 5500), A("w4", "WR", 3500)],
+        ),
+    ]
+    expected = {v.roster_id: positional_standing(v, all_vals, rp) for v in all_vals}
+
+    calls = 0
+    orig_startable = fitmod.startable_value
+
+    def counting_startable(assets, roster_positions):
+        nonlocal calls
+        calls += 1
+        return orig_startable(assets, roster_positions)
+
+    monkeypatch.setattr(fitmod, "startable_value", counting_startable)
+    batched = league_positional_standings(all_vals, rp)
+    assert batched == expected
+    assert calls == len(all_vals)
+    assert league_positional_standings([], rp) == {}

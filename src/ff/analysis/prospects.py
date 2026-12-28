@@ -8,7 +8,7 @@ import sys
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from ff.analysis.fit import detect_status, positional_standing
+from ff.analysis.fit import detect_status, league_positional_standings
 from ff.contracts import (
     DraftClassStrategy,
     Format,
@@ -590,7 +590,6 @@ def _team_need_profiles(
         val_by_id.get(r.roster_id) or RosterValuation(roster_id=r.roster_id, team_name=team_names[r.roster_id])
         for r in rosters
     ]
-    val_map = {v.roster_id: v for v in all_vals}
 
     inferred_ranks: Dict[int, Optional[int]] = {}
     has_values = any(v.total_value > 0 for v in all_vals)
@@ -603,6 +602,7 @@ def _team_need_profiles(
             inferred_ranks[v.roster_id] = v.power_rank
 
     pos_slots = list(roster_positions)
+    standings_by_rid = league_positional_standings(all_vals, pos_slots)
     num_teams = len(rosters)
     modes: Dict[int, str] = {}
     holes: Dict[int, Dict[str, float]] = {}
@@ -617,7 +617,7 @@ def _team_need_profiles(
             mode = detect_status(inferred_ranks.get(rid), num_teams)
         modes[rid] = mode
 
-        standings = positional_standing(val_map[rid], all_vals, pos_slots)
+        standings = standings_by_rid[rid]
         pos_holes: Dict[str, float] = {p: 0.0 for p in _STANDING_POSITIONS}
         for st in standings:
             if st.is_hole and st.median > 0:
@@ -1034,7 +1034,30 @@ def simulate_rookie_mock(
     ]
     positions = [p.position for p in prospects]
 
-    avail_counts: Dict[Tuple[int, int], List[int]] = {
+    distinct_positions: List[str] = []
+    pos_to_bucket: Dict[str, int] = {}
+    base_buckets: List[List[int]] = []
+    for idx, pos in enumerate(positions):
+        b_idx = pos_to_bucket.get(pos)
+        if b_idx is None:
+            b_idx = len(distinct_positions)
+            pos_to_bucket[pos] = b_idx
+            distinct_positions.append(pos)
+            base_buckets.append([idx])
+        else:
+            base_buckets[b_idx].append(idx)
+    num_buckets = len(distinct_positions)
+    team_mult_tuples: Dict[int, Tuple[float, ...]] = {
+        rid: tuple(team_mults[rid].get(pos, 1.0) for pos in distinct_positions)
+        for rid in roster_ids
+    }
+
+    reached_counts: Dict[Tuple[int, int], int] = {
+        (rnd, rid): 0
+        for rnd in range(1, rounds_clean + 1)
+        for rid in roster_ids
+    }
+    unavail_counts: Dict[Tuple[int, int], List[int]] = {
         (rnd, rid): [0] * num_prospects
         for rnd in range(1, rounds_clean + 1)
         for rid in roster_ids
@@ -1055,7 +1078,14 @@ def simulate_rookie_mock(
             base_scores[i] * math.exp(rng.gauss(0.0, _MOCK_SIGMA))
             for i in range(num_prospects)
         ]
-        remaining = list(range(num_prospects))
+        # base_buckets[b] is ascending in prospect index and Timsort is stable,
+        # so sorting descending by trial_scores breaks ties by lowest index.
+        buckets = [
+            sorted(b, key=trial_scores.__getitem__, reverse=True)
+            for b in base_buckets
+        ]
+        heads = [0] * num_buckets
+        taken_in_trial: List[int] = []
         overall_pick = 0
         for rnd in range(1, rounds_clean + 1):
             if overall_pick >= total_picks:
@@ -1067,25 +1097,38 @@ def simulate_rookie_mock(
                 overall_pick += 1
                 pick_key = (rnd, orig_rid)
                 owner_rid = current_owner.get(pick_key, orig_rid)
-                mults = team_mults[owner_rid]
+                mults = team_mult_tuples[owner_rid]
 
-                a_counts = avail_counts[pick_key]
-                best_pos_in_rem = 0
-                best_idx = remaining[0]
+                reached_counts[pick_key] += 1
+                u_counts = unavail_counts[pick_key]
+                for taken_idx in taken_in_trial:
+                    u_counts[taken_idx] += 1
+
+                best_bucket = 0
+                best_idx = -1
                 best_val = -1.0
-                for pos_in_rem, p_idx in enumerate(remaining):
-                    a_counts[p_idx] += 1
-                    score = trial_scores[p_idx] * mults.get(positions[p_idx], 1.0)
-                    if score > best_val:
-                        best_val = score
-                        best_idx = p_idx
-                        best_pos_in_rem = pos_in_rem
+                for b in range(num_buckets):
+                    head = heads[b]
+                    bucket = buckets[b]
+                    if head < len(bucket):
+                        p_idx = bucket[head]
+                        score = trial_scores[p_idx] * mults[b]
+                        if score > best_val or (score == best_val and p_idx < best_idx):
+                            best_val = score
+                            best_idx = p_idx
+                            best_bucket = b
 
-                remaining.pop(best_pos_in_rem)
+                heads[best_bucket] += 1
+                taken_in_trial.append(best_idx)
                 taken_counts[pick_key][best_idx] += 1
                 landing_picks[best_idx].append(overall_pick)
                 team_counts = landing_team_counts[best_idx]
                 team_counts[owner_rid] = team_counts.get(owner_rid, 0) + 1
+
+    avail_counts: Dict[Tuple[int, int], List[int]] = {
+        pick_key: [reached_counts[pick_key] - u for u in unavail_counts[pick_key]]
+        for pick_key in unavail_counts
+    }
 
     pick_outlooks = _build_pick_outlooks(
         draft_year=draft_year,
