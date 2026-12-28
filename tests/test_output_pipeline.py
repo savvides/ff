@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from datetime import date, datetime
@@ -42,7 +43,14 @@ ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 BOX_DRAWING_RE = re.compile(r"[\u2500-\u257f]")
 FORBIDDEN_PLAIN_GLYPHS = ("⚠", "✔", "✖", "•", "—", "±")
 
-runner = CliRunner()
+def _make_runner() -> CliRunner:
+    """Create a CliRunner that separates stderr on both Click 8.1 (Py 3.9) and Click 8.2+."""
+    if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters:
+        return CliRunner(mix_stderr=False)
+    return CliRunner()
+
+
+runner = _make_runner()
 
 
 def _assert_plain_ascii(output: str) -> None:
@@ -442,7 +450,8 @@ def test_errors_route_to_stderr_in_json_mode(fake_clients: Any, league: Dict[str
 def test_invalid_format_option_fails_cleanly() -> None:
     res = runner.invoke(app, ["--format", "xml", "version"])
     assert res.exit_code != 0
-    assert "--format must be rich, plain, or json" in res.output
+    combined = res.stdout + res.stderr
+    assert "--format must be rich, plain, or json" in combined
 
 
 def test_setup_single_league_json_and_multi_league_guardrail(
