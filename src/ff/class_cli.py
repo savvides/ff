@@ -45,6 +45,7 @@ from ff.contracts import (
     TeamWindow,
 )
 from ff.core.config import Config, config_exists, load_config
+from ff.core.tables import ColumnDef, render_responsive_table
 from ff.prospects import ProspectClient, ProspectStore, parse_board_file
 from ff.prospects.store import Priority
 from ff.qa import render_qa_footer, run_qa
@@ -347,9 +348,13 @@ def _render_owned_picks_table(
     num_teams: int,
 ) -> None:
     con = _console()
-    ot = Table(title=title)
-    for col in ("Pick", "Origin", "Range", "Likely Prospects"):
-        ot.add_column(col)
+    cols = (
+        ColumnDef("Pick", justify="left", no_wrap=True, min_width=4, primary=True),
+        ColumnDef("Origin", justify="left", min_width=8),
+        ColumnDef("Range", justify="left", min_width=9),
+        ColumnDef("Likely Prospects", justify="left", min_width=24),
+    )
+    rows: List[Tuple[str, ...]] = []
     for po in owned_outlooks:
         slot_int = max(1, min(num_teams, round(po.expected_slot)))
         pick_lbl = f"{po.round}.{slot_int:02d}"
@@ -361,8 +366,8 @@ def _render_owned_picks_table(
             f"{ppo.name} ({ppo.position}, {ppo.avail_pct:.0%} avail)"
             for ppo in po.prospects[:4]
         ) or "-"
-        ot.add_row(pick_lbl, origin_lbl, range_lbl, likely)
-    con.print(ot)
+        rows.append((pick_lbl, origin_lbl, range_lbl, likely))
+    render_responsive_table(con, title, cols, rows)
 
 # --- board ----------------------------------------------------------------
 
@@ -463,11 +468,19 @@ def _run_board(
         + (f" [{pos_clean}]" if pos_clean else "")
         + (" [targets only]" if targets_only else "")
     )
-    t = Table(title=title)
-    right_cols = {"#", "MyRk", "NFL Rk", "Tier"}
-    for col in ("#", "MyRk", "Prospect", "Pos", "College", "NFL Rk", "Proj Pick Range", "Trend", "Tag", "Tier"):
-        t.add_column(col, justify="right" if col in right_cols else "left")
-
+    board_cols = (
+        ColumnDef("#", justify="right", no_wrap=True, min_width=2),
+        ColumnDef("MyRk", justify="right", no_wrap=True, min_width=4),
+        ColumnDef("Prospect", justify="left", min_width=14, primary=True),
+        ColumnDef("Pos", justify="left", no_wrap=True, min_width=3),
+        ColumnDef("College", justify="left", min_width=10),
+        ColumnDef("NFL Rk", justify="right", no_wrap=True, min_width=6),
+        ColumnDef("Proj Pick Range", justify="left", min_width=10),
+        ColumnDef("Trend", justify="left", no_wrap=True, min_width=5),
+        ColumnDef("Tag", justify="left", no_wrap=True, min_width=6),
+        ColumnDef("Tier", justify="right", no_wrap=True, min_width=4),
+    )
+    board_rows: List[Tuple[str, ...]] = []
     for p in display:
         tgt = targets_by_key.get(p.prospect_key)
         my_rk = str(tgt.my_rank) if (tgt is not None and tgt.my_rank is not None) else "-"
@@ -476,7 +489,7 @@ def _run_board(
             if tgt is not None
             else "-"
         )
-        t.add_row(
+        board_rows.append((
             str(p.class_rank),
             my_rk,
             p.name,
@@ -487,8 +500,8 @@ def _run_board(
             _format_move(moves_by_key.get(p.prospect_key)),
             tag_cell,
             str(p.tier),
-        )
-    con.print(t)
+        ))
+    render_responsive_table(con, title, board_cols, board_rows)
     con.print(
         f"[dim]Showing {len(display)} of {len(board_list)} prospects ({board_list[0].source_label}). "
         "Personal MyRk overrides reorder your board only.[/]"
@@ -610,10 +623,17 @@ def mock(
         )
     )
 
-    mt = Table(title=f"Illustrative Rookie Mock ({draft_year})")
-    for col in ("Pick", "Owner", "Origin", "Window", "Prospect", "Pos", "Rk", "Rationale"):
-        mt.add_column(col, justify="right" if col == "Rk" else "left")
-
+    mock_cols = (
+        ColumnDef("Pick", justify="left", no_wrap=True, min_width=4, primary=True),
+        ColumnDef("Owner", justify="left", min_width=12),
+        ColumnDef("Origin", justify="left", min_width=8),
+        ColumnDef("Window", justify="left", no_wrap=True, min_width=7),
+        ColumnDef("Prospect", justify="left", min_width=14),
+        ColumnDef("Pos", justify="left", no_wrap=True, min_width=3),
+        ColumnDef("Rk", justify="right", no_wrap=True, min_width=2),
+        ColumnDef("Rationale", justify="left", min_width=16),
+    )
+    mock_rows: List[Tuple[str, ...]] = []
     for mp in mock_res.illustrative:
         is_mine = bool(mine and mp.owner_roster_id == mine.roster_id)
         owner_cell = f"[bold]{mp.owner_team}[/]" if is_mine else mp.owner_team
@@ -630,7 +650,7 @@ def mock(
             if tgt is not None
             else mp.prospect_name
         )
-        mt.add_row(
+        mock_rows.append((
             mp.pick_label,
             owner_cell,
             origin_cell,
@@ -639,8 +659,13 @@ def mock(
             mp.position,
             str(mp.class_rank),
             mp.rationale,
-        )
-    con.print(mt)
+        ))
+    render_responsive_table(
+        con,
+        f"Illustrative Rookie Mock ({draft_year})",
+        mock_cols,
+        mock_rows,
+    )
 
     if mock_res.truncated:
         con.print(
@@ -993,13 +1018,21 @@ def target_list(
 
     _print_warnings_and_empty(draft_year, warnings, empty_board=False)
 
-    t = Table(title=f"Target Watchlist ({draft_year})")
-    right_cols = {"MyRk", "Rk", "Reachable"}
-    for col in ("Prospect", "Pos", "Tag", "MyRk", "Rk", "Move", "p10-p90", "Best Pick", "Reachable", "Note"):
-        t.add_column(col, justify="right" if col in right_cols else "left")
+    target_cols = (
+        ColumnDef("Prospect", justify="left", min_width=14, primary=True),
+        ColumnDef("Pos", justify="left", no_wrap=True, min_width=3),
+        ColumnDef("Tag", justify="left", no_wrap=True, min_width=6),
+        ColumnDef("MyRk", justify="right", no_wrap=True, min_width=4),
+        ColumnDef("Rk", justify="right", no_wrap=True, min_width=2),
+        ColumnDef("Move", justify="left", no_wrap=True, min_width=5),
+        ColumnDef("p10-p90", justify="left", min_width=9),
+        ColumnDef("Best Pick", justify="left", min_width=9),
+        ColumnDef("Reachable", justify="right", no_wrap=True, min_width=9),
+        ColumnDef("Note", justify="left", min_width=12),
+    )
 
     ordered_targets = sorted(targets, key=lambda tgt: _target_sort_key(tgt, board_by_key))
-
+    target_rows: List[Tuple[str, ...]] = []
     for tgt in ordered_targets:
         tr = reach_by_key.get(tgt.prospect_key)
         p = board_by_key.get(tgt.prospect_key)
@@ -1018,7 +1051,7 @@ def target_list(
             if (tr is not None and tr.best_owned_pick)
             else "-"
         )
-        t.add_row(
+        target_rows.append((
             tgt.name,
             tgt.position or (p.position if p is not None else "-"),
             f"[{TAG_STYLES[tgt.priority]}]{tgt.priority.upper()}[/]",
@@ -1029,8 +1062,8 @@ def target_list(
             best_pick,
             reach_pct,
             tgt.note or "-",
-        )
-    con.print(t)
+        ))
+    render_responsive_table(con, f"Target Watchlist ({draft_year})", target_cols, target_rows)
 
 
 # --- risers ---------------------------------------------------------------
@@ -1285,16 +1318,24 @@ def strategy(
         con.print(f"[yellow]No owned {strat.draft_year} picks in Rounds 1-{mock_res.rounds}.[/]")
 
     if strat.target_reachability:
-        tt = Table(title="Watchlist Reachability")
-        for col in ("Prospect", "Pos", "Tag", "Rk", "p10-p90", "Best Pick", "Avail", "Action"):
-            tt.add_column(col, justify="right" if col in ("Rk", "Avail") else "left")
+        strat_cols = (
+            ColumnDef("Prospect", justify="left", min_width=14, primary=True),
+            ColumnDef("Pos", justify="left", no_wrap=True, min_width=3),
+            ColumnDef("Tag", justify="left", no_wrap=True, min_width=6),
+            ColumnDef("Rk", justify="right", no_wrap=True, min_width=2),
+            ColumnDef("p10-p90", justify="left", min_width=9),
+            ColumnDef("Best Pick", justify="left", min_width=9),
+            ColumnDef("Avail", justify="right", no_wrap=True, min_width=5),
+            ColumnDef("Action", justify="left", min_width=16),
+        )
+        strat_rows: List[Tuple[str, ...]] = []
         for tr in strat.target_reachability:
             rng = (
                 _format_pick_range(tr.p10_pick, tr.p90_pick, mock_res.num_teams)
                 if (tr.p10_pick is not None and tr.p90_pick is not None)
                 else "-"
             )
-            tt.add_row(
+            strat_rows.append((
                 tr.target.name,
                 tr.target.position or "-",
                 f"[{TAG_STYLES[tr.target.priority]}]{tr.target.priority.upper()}[/]",
@@ -1303,8 +1344,8 @@ def strategy(
                 tr.best_owned_pick or "-",
                 f"{tr.avail_at_best_pick:.0%}" if tr.best_owned_pick else "-",
                 tr.action,
-            )
-        con.print(tt)
+            ))
+        render_responsive_table(con, "Watchlist Reachability", strat_cols, strat_rows)
     else:
         con.print("[dim]No watchlist targets yet. Add targets with `ff class target add \"<name>\"`.[/]")
 

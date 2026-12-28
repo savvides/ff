@@ -115,6 +115,7 @@ from ff.contracts import (
 )
 from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyWaivers
 from ff.core.config import Config, config_exists, keep_saved_settings, load_config, save_config
+from ff.core.tables import ColumnDef, render_responsive_table
 from ff.news import review_players
 from ff.projections import ProjectionsClient
 from ff.prospects import ProspectClient, ProspectStore
@@ -905,9 +906,19 @@ def power() -> None:
     total = {v.roster_id: v.total_value + pick_value.get(v.roster_id, 0) for v in valuations}
     total_rank = {rid: i for i, rid in enumerate(sorted(total, key=lambda k: -total[k]), 1)}
 
-    t = Table(title=f"{cfg.name} - power rankings ({cfg.format.label()})")
-    for c in ("#", "team", "players", "picks", "total", "total #", "record", "pts for", "max pf", "window"):
-        t.add_column(c, justify="left" if c in ("team", "record", "window") else "right")
+    power_cols = (
+        ColumnDef("#", justify="right", no_wrap=True, min_width=2),
+        ColumnDef("team", justify="left", min_width=12, primary=True),
+        ColumnDef("players", justify="right", no_wrap=True, min_width=7),
+        ColumnDef("picks", justify="right", no_wrap=True, min_width=6),
+        ColumnDef("total", justify="right", no_wrap=True, min_width=6),
+        ColumnDef("total #", justify="right", no_wrap=True, min_width=7),
+        ColumnDef("record", justify="left", no_wrap=True, min_width=6),
+        ColumnDef("pts for", justify="right", no_wrap=True, min_width=7),
+        ColumnDef("max pf", justify="right", no_wrap=True, min_width=6),
+        ColumnDef("window", justify="left", no_wrap=True, min_width=7),
+    )
+    power_rows: List[Tuple[str, ...]] = []
     for v in valuations:
         r = by_id[v.roster_id]
         max_pf_cell = f"{r.max_pf:.0f}" if r.max_pf > 0 else "-"
@@ -918,12 +929,24 @@ def power() -> None:
             win_cell = "MIDDLE" if w.effective_target == "middle_trap" else w.effective_target.upper()
             if w.target_source == "config":
                 win_cell += "*"
-        t.add_row(str(v.power_rank), v.team_name, f"{v.total_value:,}",
-                  f"{pick_value.get(v.roster_id, 0):,}", f"{total[v.roster_id]:,}",
-                  str(total_rank[v.roster_id]),
-                  f"{r.wins}-{r.losses}" + (f"-{r.ties}" if r.ties else ""),
-                  f"{r.points_for:.0f}", max_pf_cell, win_cell)
-    console.print(t)
+        power_rows.append((
+            str(v.power_rank),
+            v.team_name,
+            f"{v.total_value:,}",
+            f"{pick_value.get(v.roster_id, 0):,}",
+            f"{total[v.roster_id]:,}",
+            str(total_rank[v.roster_id]),
+            f"{r.wins}-{r.losses}" + (f"-{r.ties}" if r.ties else ""),
+            f"{r.points_for:.0f}",
+            max_pf_cell,
+            win_cell,
+        ))
+    render_responsive_table(
+        console,
+        f"{cfg.name} - power rankings ({cfg.format.label()})",
+        power_cols,
+        power_rows,
+    )
     console.print(f"[dim]# ranks rostered players (who wins now); picks = {seasons[0]}-{seasons[-1][2:]} "
                   "draft capital (`ff picks`); total = both, the long-run asset base. "
                   "Playoff odds: `ff standings`.[/]")
@@ -1055,14 +1078,27 @@ def standings() -> None:
     is_lottery = cfg.draft_order.round1_mode == "toilet_bowl_lottery" or any(
         p.later_draft_slot is not None for p in sim
     )
-    t = Table(title=f"{cfg.name} - standings and outlook")
-    cols = (
-        ("#", "team", "record", "pts for", "exp wins", "playoffs", "title", "r1 slot", "1.01 %", "r2-4 slot")
-        if is_lottery
-        else ("#", "team", "record", "pts for", "exp wins", "playoffs", "title", "draft slot")
+    base_standings_cols = (
+        ColumnDef("#", justify="right", no_wrap=True, min_width=2),
+        ColumnDef("team", justify="left", min_width=12, primary=True),
+        ColumnDef("record", justify="left", no_wrap=True, min_width=6),
+        ColumnDef("pts for", justify="right", no_wrap=True, min_width=7),
+        ColumnDef("exp wins", justify="right", no_wrap=True, min_width=8),
+        ColumnDef("playoffs", justify="right", no_wrap=True, min_width=8),
+        ColumnDef("title", justify="right", no_wrap=True, min_width=5),
     )
-    for c in cols:
-        t.add_column(c, justify="left" if c in ("team", "record") else "right")
+    standings_cols = (
+        base_standings_cols + (
+            ColumnDef("r1 slot", justify="right", no_wrap=True, min_width=7),
+            ColumnDef("1.01 %", justify="right", no_wrap=True, min_width=6),
+            ColumnDef("r2-4 slot", justify="right", no_wrap=True, min_width=9),
+        )
+        if is_lottery
+        else base_standings_cols + (
+            ColumnDef("draft slot", justify="right", no_wrap=True, min_width=10),
+        )
+    )
+    standings_rows: List[Tuple[str, ...]] = []
     for i, p in enumerate(sim, 1):
         r = by_id[p.roster_id]
         mine = r.owner_id == cfg.user_id
@@ -1081,8 +1117,13 @@ def standings() -> None:
             base_cells.extend([f"{p.draft_slot:.1f}", odds_101_cell, later_cell])
         else:
             base_cells.append(f"{p.draft_slot:.1f}")
-        t.add_row(*base_cells)
-    console.print(t)
+        standings_rows.append(tuple(base_cells))
+    render_responsive_table(
+        console,
+        f"{cfg.name} - standings and outlook",
+        standings_cols,
+        standings_rows,
+    )
     if is_lottery:
         weights_txt = "/".join(str(w) for w in cfg.draft_order.lottery_weights)
         adv_txt = (
@@ -1445,37 +1486,63 @@ def values(
     if sec_only:
         title += f" - {_secondary_name(book)}"
 
-    t = Table(title=title)
+    val_rows: List[Tuple[str, ...]] = []
     if dual_market:
-        right: Set[str] = {"FC", sec_short, "30d", "age", "#", "posrk"}
-        for c in ("#", "player", "pos", "posrk", "team", "age", "FC", sec_short, "30d"):
-            t.add_column(c, justify="right" if c in right else "left")
+        val_cols: Tuple[ColumnDef, ...] = (
+            ColumnDef("#", justify="right", no_wrap=True, min_width=2),
+            ColumnDef("player", justify="left", min_width=14, primary=True),
+            ColumnDef("pos", justify="left", no_wrap=True, min_width=3),
+            ColumnDef("posrk", justify="right", no_wrap=True, min_width=5),
+            ColumnDef("team", justify="left", no_wrap=True, min_width=4),
+            ColumnDef("age", justify="right", no_wrap=True, min_width=3),
+            ColumnDef("FC", justify="right", no_wrap=True, min_width=6),
+            ColumnDef(sec_short, justify="right", no_wrap=True, min_width=6),
+            ColumnDef("30d", justify="right", no_wrap=True, min_width=5),
+        )
         for i, a in enumerate(assets, 1):
             posrk = f"{a.position}{a.position_rank}" if a.position_rank else "-"
             sec_str = f"{a.secondary_value:,}" if a.secondary_value is not None else "-"
-            t.add_row(str(i), a.name, a.position or "-", posrk, a.team or "-",
-                      f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
-                      sec_str,
-                      _signed(a.trend_30day) if a.trend_30day else "-")
+            val_rows.append((
+                str(i), a.name, a.position or "-", posrk, a.team or "-",
+                f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
+                sec_str,
+                _signed(a.trend_30day) if a.trend_30day else "-",
+            ))
     elif sec_only:
         # no posrk/30d here: both are FantasyCalc's and would contradict the secondary ordering
-        right = {sec_short, "age", "#"}
-        for c in ("#", "player", "pos", "team", "age", sec_short):
-            t.add_column(c, justify="right" if c in right else "left")
+        val_cols = (
+            ColumnDef("#", justify="right", no_wrap=True, min_width=2),
+            ColumnDef("player", justify="left", min_width=14, primary=True),
+            ColumnDef("pos", justify="left", no_wrap=True, min_width=3),
+            ColumnDef("team", justify="left", no_wrap=True, min_width=4),
+            ColumnDef("age", justify="right", no_wrap=True, min_width=3),
+            ColumnDef(sec_short, justify="right", no_wrap=True, min_width=6),
+        )
         for i, a in enumerate(assets, 1):
             sec_str = f"{a.secondary_value:,}" if a.secondary_value is not None else "-"
-            t.add_row(str(i), a.name, a.position or "-", a.team or "-",
-                      f"{a.age:.0f}" if a.age else "-", sec_str)
+            val_rows.append((
+                str(i), a.name, a.position or "-", a.team or "-",
+                f"{a.age:.0f}" if a.age else "-", sec_str,
+            ))
     else:
-        right = {"value", "30d", "age", "#", "posrk"}
-        for c in ("#", "player", "pos", "posrk", "team", "age", "value", "30d"):
-            t.add_column(c, justify="right" if c in right else "left")
+        val_cols = (
+            ColumnDef("#", justify="right", no_wrap=True, min_width=2),
+            ColumnDef("player", justify="left", min_width=14, primary=True),
+            ColumnDef("pos", justify="left", no_wrap=True, min_width=3),
+            ColumnDef("posrk", justify="right", no_wrap=True, min_width=5),
+            ColumnDef("team", justify="left", no_wrap=True, min_width=4),
+            ColumnDef("age", justify="right", no_wrap=True, min_width=3),
+            ColumnDef("value", justify="right", no_wrap=True, min_width=6),
+            ColumnDef("30d", justify="right", no_wrap=True, min_width=5),
+        )
         for i, a in enumerate(assets, 1):
             posrk = f"{a.position}{a.position_rank}" if a.position_rank else "-"
-            t.add_row(str(i), a.name, a.position or "-", posrk, a.team or "-",
-                      f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
-                      _signed(a.trend_30day) if a.trend_30day else "-")
-    console.print(t)
+            val_rows.append((
+                str(i), a.name, a.position or "-", posrk, a.team or "-",
+                f"{a.age:.0f}" if a.age else "-", f"{a.value:,}",
+                _signed(a.trend_30day) if a.trend_30day else "-",
+            ))
+    render_responsive_table(console, title, val_cols, val_rows)
     if market != "fc" and not has_secondary:
         console.print(f"[yellow]{_ktc_missing(book)}[/]")
     if include_secondary:
@@ -2833,22 +2900,36 @@ def cleanup(
                       f"[green]{len(audit.taxi_candidates)} taxi stash[/], "
                       f"[green]{len(bench_zeros)} zero-value bench drop[/]).")
 
-    dt = Table(title="drop candidates - worst value first")
-    right = ("age", "exp", "value", "30d")
-    for c in ("player", "pos", "team", "role", "age", "exp", "value", "30d", "where", "frees"):
-        dt.add_column(c, justify="right" if c in right else "left")
+    drop_cols = (
+        ColumnDef("player", justify="left", min_width=14, primary=True),
+        ColumnDef("pos", justify="left", no_wrap=True, min_width=3),
+        ColumnDef("team", justify="left", no_wrap=True, min_width=4),
+        ColumnDef("role", justify="left", min_width=8),
+        ColumnDef("age", justify="right", no_wrap=True, min_width=3),
+        ColumnDef("exp", justify="right", no_wrap=True, min_width=3),
+        ColumnDef("value", justify="right", no_wrap=True, min_width=6),
+        ColumnDef("30d", justify="right", no_wrap=True, min_width=5),
+        ColumnDef("where", justify="left", no_wrap=True, min_width=5),
+        ColumnDef("frees", justify="left", min_width=11),
+    )
+    drop_rows: List[Tuple[str, ...]] = []
     for s in audit.drop_candidates:
         frees = "[green]active slot[/]" if s.is_active else f"[dim]{s.slot.lower()} slot only[/]"
-        dt.add_row(
+        drop_rows.append((
             s.name, s.position or "-",
             s.team or "FA",
             s.depth_role,
             f"{s.age:.0f}" if s.age else "-",
             str(s.years_exp) if s.years_exp is not None else "-",
             f"{s.value:,}", _signed(s.trend_30day) if s.trend_30day else "-",
-            s.slot, frees
-        )
-    console.print(dt)
+            s.slot, frees,
+        ))
+    render_responsive_table(
+        console,
+        "drop candidates - worst value first",
+        drop_cols,
+        drop_rows,
+    )
 
     if audit.ir_candidates:
         it = Table(title="move to IR - frees an active slot, keeps the player")
@@ -2944,10 +3025,18 @@ def movers(
         else:
             kind = f"market discrepancies (FC vs {sec_short})"
 
-        t = Table(title=f"arbitrage movers - {kind} - {cfg.format.label()}")
-        right_arb: Set[str] = {"FC", sec_short, f"{sec_short}@FC", "diff", "gap%", "age"}
-        for c in ("player", "pos", "owner", "FC", sec_short, f"{sec_short}@FC", "diff", "gap%", "bias"):
-            t.add_column(c, justify="right" if c in right_arb else "left")
+        arb_cols = (
+            ColumnDef("player", justify="left", min_width=14, primary=True),
+            ColumnDef("pos", justify="left", no_wrap=True, min_width=3),
+            ColumnDef("owner", justify="left", min_width=10),
+            ColumnDef("FC", justify="right", no_wrap=True, min_width=6),
+            ColumnDef(sec_short, justify="right", no_wrap=True, min_width=6),
+            ColumnDef(f"{sec_short}@FC", justify="right", no_wrap=True, min_width=6),
+            ColumnDef("diff", justify="right", no_wrap=True, min_width=6),
+            ColumnDef("gap%", justify="right", no_wrap=True, min_width=4),
+            ColumnDef("bias", justify="left", no_wrap=True, min_width=4),
+        )
+        arb_rows: List[Tuple[str, ...]] = []
         for m in arb_movers:
             a = m.asset
             owner = m.team_name or "-"
@@ -2956,7 +3045,7 @@ def movers(
                 if m.market_bias in ("DP", "Dealer", "KTC")
                 else ("[yellow]FC[/]" if m.market_bias == "FC" else "EVEN")
             )
-            t.add_row(
+            arb_rows.append((
                 a.name,
                 a.position or "-",
                 owner,
@@ -2966,8 +3055,13 @@ def movers(
                 _signed(m.diff),
                 f"{m.pct_diff:.0f}%",
                 bias_color,
-            )
-        console.print(t)
+            ))
+        render_responsive_table(
+            console,
+            f"arbitrage movers - {kind} - {cfg.format.label()}",
+            arb_cols,
+            arb_rows,
+        )
         if not _has_secondary(book):
             console.print(f"[yellow]{_secondary_down(book)}; there is nothing to compare.[/]")
         elif not arb_movers:
@@ -3357,21 +3451,31 @@ def draft(
                       f"({top.asset.position or '-'}) - {top.why}")
     title = "best available - FOR YOU" + (f" - {position.upper()}" if position else "") + \
             (" (rookies)" if rookies else "")
-    at = Table(title=title)
-    right = ("fit#", "mkt#", "FitScore", "value", "30d", "posrk")
-    for c in ("fit#", "player", "pos", "posrk", "mkt#", "FitScore", "value", "30d", "why"):
-        at.add_column(c, justify="right" if c in right else "left")
+    draft_cols = (
+        ColumnDef("fit#", justify="right", no_wrap=True, min_width=4),
+        ColumnDef("player", justify="left", min_width=14, primary=True),
+        ColumnDef("pos", justify="left", no_wrap=True, min_width=3),
+        ColumnDef("posrk", justify="right", no_wrap=True, min_width=5),
+        ColumnDef("mkt#", justify="right", no_wrap=True, min_width=4),
+        ColumnDef("FitScore", justify="right", no_wrap=True, min_width=8),
+        ColumnDef("value", justify="right", no_wrap=True, min_width=6),
+        ColumnDef("30d", justify="right", no_wrap=True, min_width=5),
+        ColumnDef("why", justify="left", min_width=16),
+    )
     # FantasyCalc prices TE premium only as te+/te++; flag TEs when the league's
     # premium is one it cannot express (e.g. +0.25), so the gap stays visible.
     tep_on = cfg.format.tep > 0 and cfg.format.fantasycalc_tep() is None
+    draft_rows: List[Tuple[str, ...]] = []
     for i, f in enumerate(fits, 1):
         a = f.asset
         pos = (a.position or "-") + ("*" if tep_on and a.position == "TE" else "")
         posrk = f"{a.position}{a.position_rank}" if a.position_rank else "-"
-        at.add_row(str(i), a.name, pos, posrk, str(f.market_rank),
-                   f"{f.fit_score:,.0f}", f"{a.value:,}",
-                   _signed(a.trend_30day) if a.trend_30day else "-", f.why)
-    console.print(at)
+        draft_rows.append((
+            str(i), a.name, pos, posrk, str(f.market_rank),
+            f"{f.fit_score:,.0f}", f"{a.value:,}",
+            _signed(a.trend_30day) if a.trend_30day else "-", f.why,
+        ))
+    render_responsive_table(console, title, draft_cols, draft_rows)
     if tep_on:
         console.print(f"[dim]* TE value runs conservative: FantasyCalc's TE premium "
                       f"starts at +0.5, but your league scores +{cfg.format.tep:g} TEP, "
