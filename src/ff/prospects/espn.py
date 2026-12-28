@@ -6,7 +6,8 @@ import math
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Literal, Optional, Tuple
+from urllib.parse import urlparse, urlunparse
 
 import requests
 
@@ -15,6 +16,9 @@ from ff.core.http import get_json
 from ff.values.normalize import normalize_name
 
 ESPN_DRAFT_BASE = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl"
+ESPN_ALLOWED_HOSTS: FrozenSet[str] = frozenset(
+    {"sports.core.api.espn.com", "site.api.espn.com"}
+)
 ESPN_DRAFT_TTL = 12 * 3600
 ESPN_PAGE_LIMIT = 100
 ESPN_MAX_WORKERS = 8
@@ -27,11 +31,73 @@ _POS_ATTR_NAMES = frozenset({"position", "posrank", "posrk", "positionrank"})
 _GRADE_ATTR_NAMES = frozenset({"grade", "scoutgrade", "draftgrade"})
 
 
-def _normalize_ref(url: str) -> str:
+def _has_unsafe_chars(s: str) -> bool:
+    return "\\" in s or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in s)
+
+
+def _normalize_ref(
+    url: str,
+    *,
+    allowed_hosts: FrozenSet[str] = ESPN_ALLOWED_HOSTS,
+    custom_origin: Optional[Tuple[str, str]] = None,
+) -> str:
+    """Validate and normalize an ESPN $ref URL.
+
+    Allows only http(s) URLs without embedded credentials targeting an explicit
+    ESPN host allowlist (upgrading http -> https and requiring standard ports),
+    or the exact (scheme, netloc) origin of a custom base_url configured for tests.
+    """
+    if not isinstance(url, str):
+        raise ValueError(f"Rejected non-string ESPN ref URL: {url!r}")
     s = url.strip()
-    if s.startswith("http://"):
-        return "https://" + s[len("http://") :]
-    return s
+    if not s or _has_unsafe_chars(s):
+        raise ValueError(f"Rejected unsafe ESPN ref URL: {url!r}")
+
+    parsed = urlparse(s)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Rejected ESPN ref URL with unsupported scheme: {url!r}")
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError(f"Rejected ESPN ref URL without hostname: {url!r}")
+
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"Rejected ESPN ref URL with embedded credentials: {url!r}")
+
+    # Validate port syntax even when comparing against custom_origin.
+    port = parsed.port
+
+    if custom_origin is not None:
+        origin_scheme, origin_netloc = custom_origin
+        if parsed.netloc.lower() == origin_netloc and scheme == origin_scheme:
+            return urlunparse(
+                (
+                    origin_scheme,
+                    origin_netloc,
+                    parsed.path,
+                    parsed.params,
+                    parsed.query,
+                    "",
+                )
+            )
+
+    if hostname not in allowed_hosts:
+        raise ValueError(f"Rejected ESPN ref URL for untrusted host {hostname!r}: {url!r}")
+
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        raise ValueError(f"Rejected ESPN ref URL with non-standard port {port}: {url!r}")
+
+    return urlunparse(
+        (
+            "https",
+            hostname,
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            "",
+        )
+    )
 
 
 def clean_str(val: Any) -> Optional[str]:
@@ -164,14 +230,23 @@ def _extract_attributes(
 class _RefCache:
     """Thread-safe single-flight in-memory cache for shared ESPN $ref payloads."""
 
-    def __init__(self, *, ttl: float, retries: bool) -> None:
+    def __init__(
+        self,
+        *,
+        ttl: float,
+        retries: bool,
+        url_validator: Optional[Callable[[str], str]] = None,
+        block_private_ips: bool = True,
+    ) -> None:
         self._ttl = ttl
         self._retries = retries
+        self._url_validator = url_validator or _normalize_ref
+        self._block_private_ips = block_private_ips
         self._lock = threading.Lock()
         self._entries: Dict[str, Tuple[threading.Event, Any, Optional[BaseException]]] = {}
 
     def get(self, url: str) -> Any:
-        norm = _normalize_ref(url)
+        norm = self._url_validator(url)
         with self._lock:
             existing = self._entries.get(norm)
             if existing is None:
@@ -192,7 +267,13 @@ class _RefCache:
         data: Any = None
         err: Optional[BaseException] = None
         try:
-            data = get_json(norm, ttl=self._ttl, retries=self._retries)
+            data = get_json(
+                norm,
+                ttl=self._ttl,
+                retries=self._retries,
+                url_validator=self._url_validator,
+                block_private_ips=self._block_private_ips,
+            )
         except BaseException as exc:
             err = exc
         finally:
@@ -210,20 +291,49 @@ def _resolve_ref_dict(
     ref_cache: Optional[_RefCache],
     ttl: float,
     retries: bool,
+    url_validator: Optional[Callable[[str], str]] = None,
+    block_private_ips: bool = True,
 ) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
     if "$ref" in raw:
-        url = _normalize_ref(str(raw["$ref"]))
-        if not url:
+        raw_ref = raw["$ref"]
+        if raw_ref is None or (isinstance(raw_ref, str) and not raw_ref.strip()):
             return None
+        validator = url_validator or _normalize_ref
+        url = validator(str(raw_ref))
         data = (
             ref_cache.get(url)
             if ref_cache is not None
-            else get_json(url, ttl=ttl, retries=retries)
+            else get_json(
+                url,
+                ttl=ttl,
+                retries=retries,
+                url_validator=validator,
+                block_private_ips=block_private_ips,
+            )
         )
         return data if isinstance(data, dict) else None
     return raw
+
+
+def _parse_custom_origin(base_url: str) -> Optional[Tuple[str, str]]:
+    """Validate base_url and return (scheme, netloc) when it uses a non-ESPN origin."""
+    s = base_url.strip()
+    if not s or _has_unsafe_chars(s):
+        raise ValueError(f"Invalid ESPN base_url: {base_url!r}")
+    parsed = urlparse(s)
+    scheme = parsed.scheme.lower()
+    hostname = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not hostname:
+        raise ValueError(f"Invalid ESPN base_url: {base_url!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"ESPN base_url must not contain credentials: {base_url!r}")
+    # Validate port syntax
+    _ = parsed.port
+    if hostname in ESPN_ALLOWED_HOSTS:
+        return None
+    return (scheme, parsed.netloc.lower())
 
 
 class EspnDraftClient:
@@ -231,6 +341,11 @@ class EspnDraftClient:
 
     def __init__(self, base_url: str = ESPN_DRAFT_BASE) -> None:
         self.base_url = base_url.rstrip("/")
+        self._custom_origin = _parse_custom_origin(self.base_url)
+        self._block_private_ips = self._custom_origin is None
+
+    def _validate_ref(self, url: str) -> str:
+        return _normalize_ref(url, custom_origin=self._custom_origin)
 
     def _resolve_athlete(
         self,
@@ -244,8 +359,14 @@ class EspnDraftClient:
         ref_url: Optional[str] = None
         try:
             if isinstance(item, dict) and "$ref" in item:
-                ref_url = _normalize_ref(str(item["$ref"]))
-                athlete = get_json(ref_url, ttl=ttl, retries=retries)
+                ref_url = self._validate_ref(str(item["$ref"]))
+                athlete = get_json(
+                    ref_url,
+                    ttl=ttl,
+                    retries=retries,
+                    url_validator=self._validate_ref,
+                    block_private_ips=self._block_private_ips,
+                )
             elif isinstance(item, dict):
                 athlete = item
             else:
@@ -260,7 +381,12 @@ class EspnDraftClient:
         if not _extract_name(athlete) and isinstance(athlete.get("athlete"), dict):
             try:
                 inner = _resolve_ref_dict(
-                    athlete.get("athlete"), ref_cache=None, ttl=ttl, retries=retries
+                    athlete.get("athlete"),
+                    ref_cache=None,
+                    ttl=ttl,
+                    retries=retries,
+                    url_validator=self._validate_ref,
+                    block_private_ips=self._block_private_ips,
                 )
                 if inner:
                     merged = dict(inner)
@@ -274,7 +400,12 @@ class EspnDraftClient:
         # No except: a failed shared position ref would silently drop every player at
         # that position; propagating lets fetch_raw warn and use the cached board.
         pos_dict = _resolve_ref_dict(
-            athlete.get("position"), ref_cache=ref_cache, ttl=ttl, retries=retries
+            athlete.get("position"),
+            ref_cache=ref_cache,
+            ttl=ttl,
+            retries=retries,
+            url_validator=self._validate_ref,
+            block_private_ips=self._block_private_ips,
         )
 
         pos_raw = str((pos_dict or {}).get("abbreviation") or "").strip().upper()
@@ -294,7 +425,12 @@ class EspnDraftClient:
         elif raw_college is not None:
             try:
                 college_dict = _resolve_ref_dict(
-                    raw_college, ref_cache=ref_cache, ttl=ttl, retries=retries
+                    raw_college,
+                    ref_cache=ref_cache,
+                    ttl=ttl,
+                    retries=retries,
+                    url_validator=self._validate_ref,
+                    block_private_ips=self._block_private_ips,
                 )
                 college = _extract_college_name(college_dict)
             except (requests.RequestException, ValueError, TypeError):
@@ -309,7 +445,12 @@ class EspnDraftClient:
         if raw_pick is not None:
             try:
                 pick_dict = _resolve_ref_dict(
-                    raw_pick, ref_cache=None, ttl=ttl, retries=retries
+                    raw_pick,
+                    ref_cache=None,
+                    ttl=ttl,
+                    retries=retries,
+                    url_validator=self._validate_ref,
+                    block_private_ips=self._block_private_ips,
                 )
                 if pick_dict is not None:
                     nfl_round = _parse_positive_int(pick_dict.get("round"))
@@ -321,7 +462,12 @@ class EspnDraftClient:
                         nfl_team = (clean_str(raw_team) or "").upper() or None
                     elif raw_team is not None:
                         team_dict = _resolve_ref_dict(
-                            raw_team, ref_cache=ref_cache, ttl=ttl, retries=retries
+                            raw_team,
+                            ref_cache=ref_cache,
+                            ttl=ttl,
+                            retries=retries,
+                            url_validator=self._validate_ref,
+                            block_private_ips=self._block_private_ips,
                         )
                         if team_dict is not None:
                             team_str = (
@@ -382,6 +528,8 @@ class EspnDraftClient:
                 params={"limit": ESPN_PAGE_LIMIT, "page": page},
                 ttl=ttl,
                 retries=retries,
+                url_validator=self._validate_ref,
+                block_private_ips=self._block_private_ips,
             )
             if not isinstance(payload, dict):
                 raise ValueError("Unexpected ESPN draft athletes payload shape")
@@ -408,7 +556,12 @@ class EspnDraftClient:
         if not raw_items:
             return []
 
-        ref_cache = _RefCache(ttl=ttl, retries=retries)
+        ref_cache = _RefCache(
+            ttl=ttl,
+            retries=retries,
+            url_validator=self._validate_ref,
+            block_private_ips=self._block_private_ips,
+        )
         with ThreadPoolExecutor(max_workers=ESPN_MAX_WORKERS) as pool:
             resolved = list(
                 pool.map(

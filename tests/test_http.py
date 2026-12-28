@@ -179,3 +179,69 @@ def test_curl_fallback_error_raises_request_exception(monkeypatch):
         get_text("https://example.test/failing", ttl=0)
 
 
+@responses.activate
+def test_get_json_allow_redirects_false_rejects_302():
+    responses.add(
+        responses.GET,
+        URL,
+        status=302,
+        headers={"Location": "https://example.test/other"},
+    )
+    with pytest.raises(ValueError, match="Redirects are disabled"):
+        get_json(URL, use_cache=False, retries=False, allow_redirects=False)
+    assert len(responses.calls) == 1
+
+
+@responses.activate
+def test_get_json_url_validator_checks_redirects():
+    safe_target = "https://example.test/final"
+    responses.add(responses.GET, URL, status=302, headers={"Location": "/final"})
+    responses.add(responses.GET, safe_target, json={"ok": True}, status=200)
+
+    def only_example_test(u: str) -> str:
+        if not u.startswith("https://example.test/"):
+            raise ValueError(f"blocked {u}")
+        return u
+
+    assert get_json(URL, use_cache=False, retries=False, url_validator=only_example_test) == {
+        "ok": True
+    }
+    assert len(responses.calls) == 2
+
+    responses.reset()
+    responses.add(
+        responses.GET,
+        URL,
+        status=302,
+        headers={"Location": "http://127.0.0.1:8080/internal"},
+    )
+    with pytest.raises(ValueError, match="blocked"):
+        get_json(URL, use_cache=False, retries=False, url_validator=only_example_test)
+    assert len(responses.calls) == 1
+    assert not http._cache_file(URL, None).exists()
+
+
+@responses.activate
+def test_get_json_block_private_ips_rejects_literal_and_resolved(monkeypatch):
+    import socket
+
+    for bad_url in (
+        "http://127.0.0.1/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]/internal",
+        "http://[::ffff:127.0.0.1]/internal",
+    ):
+        with pytest.raises(ValueError, match="non-public IP"):
+            get_json(bad_url, use_cache=False, retries=False, block_private_ips=True)
+    assert len(responses.calls) == 0
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(ValueError, match="non-public IP"):
+        get_json(URL, use_cache=False, retries=False, block_private_ips=True)
+    assert len(responses.calls) == 0
+
+
+

@@ -860,3 +860,272 @@ def test_espn_stale_cache_fallback_and_inner_athlete_merge(ff_home):
         assert resolved[0].height == "6' 3\""
         assert resolved[0].weight == "215 lbs"
 
+
+def test_espn_normalize_ref_strict_validation():
+    from ff.prospects.espn import _normalize_ref
+
+    # Valid ESPN URLs normalize scheme/host and upgrade http -> https.
+    assert (
+        _normalize_ref("  http://sports.core.api.espn.com/v2/athletes/1?lang=en  ")
+        == "https://sports.core.api.espn.com/v2/athletes/1?lang=en"
+    )
+    assert (
+        _normalize_ref("HTTP://SPORTS.CORE.API.ESPN.COM:80/v2/athletes/1")
+        == "https://sports.core.api.espn.com/v2/athletes/1"
+    )
+    assert (
+        _normalize_ref("HTTPS://site.api.espn.com:443/apis/site/v2/x")
+        == "https://site.api.espn.com/apis/site/v2/x"
+    )
+
+    # Custom test origin matches only exact (scheme, netloc) and does not upgrade to https.
+    assert (
+        _normalize_ref(
+            "HTTP://127.0.0.1:18080/v2/athletes/1",
+            custom_origin=("http", "127.0.0.1:18080"),
+        )
+        == "http://127.0.0.1:18080/v2/athletes/1"
+    )
+    with pytest.raises(ValueError):
+        _normalize_ref(
+            "HTTP://127.0.0.1:19999/internal",
+            custom_origin=("http", "127.0.0.1:18080"),
+        )
+
+    bad_urls = [
+        "",
+        "   ",
+        "/v2/sports/football/leagues/nfl/athletes/1",
+        "https:///v2/athletes/1",
+        "HTTP://127.0.0.1:8080/internal-ssrf-marker",
+        "http://127.0.0.1/internal",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://[::1]/internal",
+        "https://evil.example/v2/athletes/1",
+        "https://sports.core.api.espn.com.evil.example/v2/athletes/1",
+        "https://user:pass@sports.core.api.espn.com/v2/athletes/1",
+        "https://@sports.core.api.espn.com/v2/athletes/1",
+        "https://sports.core.api.espn.com:8443/v2/athletes/1",
+        "http://sports.core.api.espn.com:8080/v2/athletes/1",
+        "https://sports.core.api.espn.com:80/v2/athletes/1",
+        "file:///etc/passwd",
+        "ftp://sports.core.api.espn.com/v2/athletes/1",
+        "https://sports.core.api.espn.com\\@evil.example/x",
+    ]
+    for bad in bad_urls:
+        with pytest.raises(ValueError):
+            _normalize_ref(bad)
+
+
+@responses.activate
+def test_espn_blocks_unsafe_refs_and_redirects_without_caching(ff_home):
+    from ff.core.config import cache_dir
+
+    list_url = f"{ESPN_DRAFT_BASE}/seasons/2027/draft/athletes"
+    good_ref = "HTTP://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/501"
+    good_ref_https = (
+        "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/501"
+    )
+    redirect_ref = (
+        "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/502"
+    )
+    pos_wr = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/positions/1"
+
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        json={
+            "count": 5,
+            "pageIndex": 1,
+            "pageCount": 1,
+            "items": [
+                {"$ref": "HTTP://127.0.0.1:9999/internal-ssrf-marker"},
+                {"$ref": "http://169.254.169.254/latest/meta-data/"},
+                {"$ref": "https://evil.example/attacker"},
+                {"$ref": redirect_ref},
+                {"$ref": good_ref},
+            ],
+        },
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        redirect_ref,
+        status=302,
+        headers={"Location": "http://127.0.0.1:9999/redirect-ssrf-marker"},
+    )
+    responses.add(
+        responses.GET,
+        good_ref_https,
+        json={
+            "id": "501",
+            "fullName": "Jeremiah Smith",
+            "position": {"$ref": pos_wr},
+            "college": {"$ref": "http://169.254.169.254/latest/meta-data/"},
+            "pick": {"$ref": "https://evil.example/pick"},
+        },
+        status=200,
+    )
+    responses.add(responses.GET, pos_wr, json={"abbreviation": "WR"}, status=200)
+
+    prospects = EspnDraftClient().fetch_prospects(2027, fresh=True, retries=False)
+    assert [p.prospect_key for p in prospects] == ["jeremiah smith"]
+    assert prospects[0].college is None
+    assert prospects[0].nfl_draft_pick is None
+
+    called_urls = [c.request.url for c in responses.calls]
+    assert all("127.0.0.1" not in u for u in called_urls)
+    assert all("169.254.169.254" not in u for u in called_urls)
+    assert all("evil.example" not in u for u in called_urls)
+
+    # Only the 3 legitimate ESPN responses (list, good athlete, position) were cached;
+    # none of the rejected URLs or redirect targets were cached.
+    from ff.core.http import _cache_file
+
+    assert len(list(cache_dir().glob("*.json"))) == 3
+    for blocked in (
+        "HTTP://127.0.0.1:9999/internal-ssrf-marker",
+        "http://127.0.0.1:9999/internal-ssrf-marker",
+        "http://127.0.0.1:9999/redirect-ssrf-marker",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.example/attacker",
+        "https://evil.example/pick",
+        redirect_ref,
+    ):
+        assert not _cache_file(blocked, None).exists()
+
+
+@responses.activate
+def test_espn_rejected_position_ref_propagates_without_request_or_cache(ff_home):
+    from ff.core.config import cache_dir
+    from ff.core.http import _cache_file
+
+    list_url = f"{ESPN_DRAFT_BASE}/seasons/2027/draft/athletes"
+    athlete_ref = (
+        "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes/601"
+    )
+    evil_pos = "http://127.0.0.1:8080/evil-position"
+    responses.add(
+        responses.GET,
+        f"{list_url}?limit=100&page=1",
+        json={"count": 1, "pageIndex": 1, "pageCount": 1, "items": [{"$ref": athlete_ref}]},
+        status=200,
+    )
+    responses.add(
+        responses.GET,
+        athlete_ref,
+        json={
+            "id": "601",
+            "fullName": "Jeremiah Smith",
+            "position": {"$ref": evil_pos},
+        },
+        status=200,
+    )
+
+    with pytest.raises(ValueError, match="untrusted host"):
+        EspnDraftClient().fetch_prospects(2027, fresh=True, retries=False)
+
+    assert all("127.0.0.1" not in c.request.url for c in responses.calls)
+    assert len(list(cache_dir().glob("*.json"))) == 2
+    assert not _cache_file(evil_pos, None).exists()
+
+
+@responses.activate
+def test_espn_blocks_dns_resolution_to_non_public_ip(ff_home, monkeypatch):
+    import socket
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+
+    with pytest.raises(ValueError, match="non-public IP"):
+        EspnDraftClient().fetch_prospects(2027, fresh=True, retries=False)
+
+    assert len(responses.calls) == 0
+
+
+def test_espn_local_loopback_listener_blocks_ssrf_and_302_redirect(ff_home):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from ff.core.config import cache_dir
+
+    internal_hits = []
+    espn_hits = []
+
+    class TargetHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            internal_hits.append(self.path)
+            body = json.dumps({"marker": self.path}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    target_server = HTTPServer(("127.0.0.1", 0), TargetHandler)
+    target_port = target_server.server_port
+
+    class EspnHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            espn_hits.append(self.path)
+            if self.path.startswith("/v2/sports/football/leagues/nfl/seasons/2027/draft/athletes"):
+                payload = {
+                    "pageCount": 1,
+                    "count": 2,
+                    "items": [
+                        {"$ref": f"HTTP://127.0.0.1:{target_port}/internal-ssrf-marker"},
+                        {
+                            "$ref": f"http://127.0.0.1:{self.server.server_port}/redirect-to-internal"
+                        },
+                    ],
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/redirect-to-internal":
+                self.send_response(302)
+                self.send_header(
+                    "Location", f"http://127.0.0.1:{target_port}/redirect-ssrf-marker"
+                )
+                self.end_headers()
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    espn_server = HTTPServer(("127.0.0.1", 0), EspnHandler)
+    espn_port = espn_server.server_port
+
+    t_target = threading.Thread(target=target_server.serve_forever, daemon=True)
+    t_espn = threading.Thread(target=espn_server.serve_forever, daemon=True)
+    t_target.start()
+    t_espn.start()
+    try:
+        client = EspnDraftClient(
+            base_url=f"http://127.0.0.1:{espn_port}/v2/sports/football/leagues/nfl"
+        )
+        prospects = client.fetch_prospects(2027, fresh=True, retries=False, max_athletes=5)
+        assert prospects == []
+        assert len(espn_hits) == 2
+        assert internal_hits == []
+        for path in cache_dir().glob("*.json"):
+            text = path.read_text(encoding="utf-8")
+            assert "redirect-ssrf-marker" not in text
+            assert '"marker"' not in text
+    finally:
+        espn_server.shutdown()
+        target_server.shutdown()
+        espn_server.server_close()
+        target_server.server_close()
+
+
