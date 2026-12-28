@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from ff.contracts import Prospect
+from ff.core.errors import ProviderError
 from ff.core.http import get_text
 from ff.prospects.espn import EspnDraftClient
 from ff.prospects.market import extract_market_rookies
@@ -110,7 +111,7 @@ class ProspectClient:
                         store.save_espn_cache(espn_raw)
                     except OSError:
                         pass
-            except (requests.RequestException, ValueError) as exc:
+            except (requests.RequestException, ProviderError, ValueError) as exc:
                 cached = store.load_espn_cache()
                 if cached is not None and cached[1]:
                     fetched_at, espn_raw = cached

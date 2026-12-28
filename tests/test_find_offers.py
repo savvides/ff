@@ -220,11 +220,12 @@ def test_offers_main_empty_secondary_market_gives_actionable_error(
                      traded_picks, trending, empty_sec_book)
 
     rc = find_offers.main(["--sell", "Ja'Marr Chase"])
-    out = capsys.readouterr().out
-    assert rc != 0
-    assert "values unavailable" in out
-    assert "--fc-only" in out
-    assert "--ktc-file" in out
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert captured.out == ""
+    assert "values unavailable" in captured.err
+    assert "--fc-only" in captured.err
+    assert "--ktc-file" in captured.err
 
 
 def test_offers_main_unpriced_rostered_asset_distinct_from_missing(
@@ -249,15 +250,17 @@ def test_offers_main_unpriced_rostered_asset_distinct_from_missing(
                      traded_picks, trending, dp_book)
 
     rc_unpriced = find_offers.main(["--sell", "Jahmyr Gibbs"])
-    out_unpriced = capsys.readouterr().out
-    assert rc_unpriced != 0
-    assert "on your roster in FantasyCalc, but unpriced in DynastyProcess (pass --fc-only or --market ktc)" in out_unpriced
-    assert "not on your roster" not in out_unpriced
+    cap_unpriced = capsys.readouterr()
+    assert rc_unpriced == 2
+    assert cap_unpriced.out == ""
+    assert "on your roster in FantasyCalc, but unpriced in DynastyProcess (pass --fc-only or --market ktc)" in cap_unpriced.err
+    assert "not on your roster" not in cap_unpriced.err
 
     rc_missing = find_offers.main(["--sell", "Bijan Robinson"])
-    out_missing = capsys.readouterr().out
-    assert rc_missing != 0
-    assert "not on your roster" in out_missing
+    cap_missing = capsys.readouterr()
+    assert rc_missing == 2
+    assert cap_missing.out == ""
+    assert "not on your roster" in cap_missing.err
 
 
 def test_offers_main_dp_skips_2029_picks_with_note_and_prints_tep_caveat(
@@ -299,9 +302,10 @@ def test_offers_main_missing_ktc_file_errors_cleanly(
     monkeypatch.setattr("ff.values.client.get_json", lambda *a, **k: fc_entries)
 
     rc = find_offers.main(["--sell", "Ja'Marr Chase", "--ktc-file", str(tmp_path / "missing.json")])
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
     assert rc == 1
-    assert "Invalid or missing KTC pool file" in out
+    assert captured.out == ""
+    assert "Invalid or missing KTC pool file" in captured.err
 
 
 def test_offers_main_unpriced_2029_sell_pick_explains_dp_gap(
@@ -324,10 +328,11 @@ def test_offers_main_unpriced_2029_sell_pick_explains_dp_gap(
                      traded_picks, trending, dp_book)
 
     rc = find_offers.main(["--sell", "2029 2nd", "--years", "3"])
-    out = capsys.readouterr().out
+    captured = capsys.readouterr()
     assert rc == 2
-    assert "on your roster in FantasyCalc, but unpriced in DynastyProcess (pass --fc-only or --market ktc)" in out
-    assert "not on your roster" not in out
+    assert captured.out == ""
+    assert "on your roster in FantasyCalc, but unpriced in DynastyProcess (pass --fc-only or --market ktc)" in captured.err
+    assert "not on your roster" not in captured.err
 
 
 def test_search_includes_give_assets_with_balancer():

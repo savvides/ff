@@ -83,9 +83,9 @@ def _console() -> Console:
     return _cli().console
 
 
-def _fail(msg: str) -> NoReturn:
-    _cli()._fail(msg)
-    raise typer.Exit(1)
+def _fail(msg: str, *, exit_code: int = 1) -> NoReturn:
+    _cli()._fail(msg, exit_code=exit_code)
+    raise typer.Exit(exit_code)
 
 
 def _guard(fn: Callable[..., Any]) -> Callable[..., Any]:

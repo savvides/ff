@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
+from ff.core.errors import FFError
+
 
 class QACheck(BaseModel):
     """An individual assertion or sanity check performed during QA."""
@@ -57,8 +59,10 @@ class QAReport(BaseModel):
         )
 
 
-class QAInvariantError(Exception):
+class QAInvariantError(FFError):
     """Raised when one or more strict QA invariants are violated."""
+
+    exit_code: int = 1
 
     def __init__(self, command: str, errors: List[str]):
         self.command = command

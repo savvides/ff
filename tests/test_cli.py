@@ -4,13 +4,13 @@ real Typer app, config I/O, valuation, and rendering all run for real."""
 import re
 
 import pytest
-from typer.testing import CliRunner
 
+from _cli_runner import make_cli_runner
 from ff.cli import app
 from ff.core.config import Config, save_config
 from ff.sleeper import detect_format
 
-runner = CliRunner()
+runner = make_cli_runner()
 
 
 def _write_config(league):
@@ -1023,8 +1023,9 @@ def test_cli_offers_forwards_market_ktc_file_and_fc_only(fake_clients, league, t
     ]]
 
     bad = runner.invoke(app, ["offers", "--sell", "Ja'Marr Chase", "--market", "invalid"])
-    assert bad.exit_code == 1
-    assert "--market must be dp or ktc" in bad.output
+    assert bad.exit_code == 2
+    assert "--market must be dp or ktc" in bad.stderr
+    assert bad.stdout == ""
 
 
 def test_config_set_draft_order_preserves_defaults_and_validates(ff_home, monkeypatch):

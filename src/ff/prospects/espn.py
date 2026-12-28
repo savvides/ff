@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 import requests
 
 from ff.contracts import Prospect
+from ff.core.errors import ProviderError
 from ff.core.http import get_json
 from ff.values.normalize import normalize_name
 
@@ -250,7 +251,7 @@ class EspnDraftClient:
                 athlete = item
             else:
                 return None
-        except (requests.RequestException, ValueError, TypeError):
+        except (requests.RequestException, ProviderError, ValueError, TypeError):
             return None
 
         if not isinstance(athlete, dict):
@@ -268,7 +269,7 @@ class EspnDraftClient:
                         if v is not None and (not isinstance(v, str) or v.strip() != ""):
                             merged[k] = v
                     athlete = merged
-            except (requests.RequestException, ValueError, TypeError):
+            except (requests.RequestException, ProviderError, ValueError, TypeError):
                 pass
 
         # No except: a failed shared position ref would silently drop every player at
@@ -297,7 +298,7 @@ class EspnDraftClient:
                     raw_college, ref_cache=ref_cache, ttl=ttl, retries=retries
                 )
                 college = _extract_college_name(college_dict)
-            except (requests.RequestException, ValueError, TypeError):
+            except (requests.RequestException, ProviderError, ValueError, TypeError):
                 college = None
 
         ovr_rk, pos_rk, grade = _extract_attributes(athlete.get("attributes"))
@@ -330,7 +331,7 @@ class EspnDraftClient:
                                 or clean_str(team_dict.get("name"))
                             )
                             nfl_team = team_str.upper() if team_str else None
-            except (requests.RequestException, ValueError, TypeError):
+            except (requests.RequestException, ProviderError, ValueError, TypeError):
                 pass
 
         height = format_height_value(athlete.get("displayHeight")) or format_height_value(

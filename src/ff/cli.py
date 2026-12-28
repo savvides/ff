@@ -31,7 +31,6 @@ import inspect
 import json
 import re
 import statistics
-import subprocess
 import sys
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -115,6 +114,7 @@ from ff.contracts import (
 )
 from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyWaivers
 from ff.core.config import Config, config_exists, keep_saved_settings, load_config, save_config
+from ff.core.errors import ConfigError, FFError, UsageError
 from ff.news import review_players
 from ff.projections import ProjectionsClient
 from ff.prospects import ProspectClient, ProspectStore
@@ -133,28 +133,33 @@ config_app = typer.Typer(help="Manage configuration settings.")
 app.add_typer(config_app, name="config")
 app.add_typer(class_app, name="class")
 console = Console()
+err_console = Console(stderr=True, soft_wrap=True)
 
 
 # --- shared plumbing -----------------------------------------------------
 
-def _fail(msg: str) -> NoReturn:
-    console.print(f"[bold red]error[/] {msg}")
-    raise typer.Exit(1)
+def _fail(msg: str, *, exit_code: int = 1) -> NoReturn:
+    err_console.print(f"[bold red]error[/] {msg}")
+    raise typer.Exit(exit_code)
 
 
 def _guard(fn: Callable) -> Callable:
-    """Turn the two expected real-world failures into a clean one-line error
-    instead of a traceback: an unreachable/erroring API, and a corrupt config.
+    """Turn expected real-world failures into a clean one-line stderr error
+    with a deterministic non-zero exit code instead of a traceback.
     Preserves the wrapped signature so Typer still sees the command's options."""
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
+        except FFError as e:
+            _fail(str(e), exit_code=e.exit_code)
         except requests.exceptions.RequestException as e:
             _fail(f"could not reach a football data provider ({e}). Check your connection and retry.")
-        except (ValidationError, json.JSONDecodeError):
-            _fail("config is corrupt or out of date. Run `ff setup <sleeper-username>` to rebuild it.")
+        except OSError as e:
+            path = f" ({e.filename})" if e.filename else ""
+            detail = e.strerror or str(e)
+            _fail(f"filesystem error{path}: {detail}")
         except ValueError as e:
             _fail(str(e))
 
@@ -2340,7 +2345,7 @@ def offers(
 
     market_clean = market.lower()
     if market_clean not in ("dp", "ktc", "dealer"):
-        _fail("--market must be dp or ktc.")
+        raise UsageError("--market must be dp or ktc.")
     argv = ["--max-age", str(max_age), "--limit", str(limit), "--market", market_clean]
     if ktc_file is not None:
         argv += ["--ktc-file", str(ktc_file)]
@@ -3456,7 +3461,7 @@ def ask(
 
     try:
         first_response = runner_inst.run(prompt=query, system_prompt=system_prompt)
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError) as e:
+    except RuntimeError as e:
         _fail(f"LLM runner failed ({e}).")
 
     raw_calls = _parse_ask_calls(first_response)
@@ -3469,27 +3474,23 @@ def ask(
     unknown = [name for name, _ in raw_calls if not isinstance(name, str) or name not in ALLOWED_TOOLS]
     if unknown:
         bad = unknown[0]
-        console.print(f"[red]Unknown tool '{bad}'.[/] Known tools: {', '.join(sorted(ALLOWED_TOOLS))}.")
         qa_rep = run_qa("ask", tool_name=str(bad), result={"error": f"Unknown tool: {bad}"}, query=query)
         render_qa_footer(qa_rep, console)
-        return
+        _fail(f"Unknown tool '{bad}'. Known tools: {', '.join(sorted(ALLOWED_TOOLS))}.")
 
     setup_call = next(((n, kw) for n, kw in raw_calls if n == "setup_league"), None)
     if setup_call is not None and cfg:
         # a model's tool choice must never switch leagues (and drop draft_order) under a saved config
-        console.print("Already configured; run `ff setup <username>` to switch leagues.")
-        return
+        _fail("Already configured; run `ff setup <username>` to switch leagues.")
     if setup_call is not None:
         _, setup_kwargs = setup_call
         username = setup_kwargs.get("username")
         if not username:
-            console.print("[yellow]Please provide your Sleeper username to complete onboarding.[/]")
-            return
+            raise UsageError("Please provide your Sleeper username to complete onboarding.")
         try:
             cfg = onboard_user(username=username, league_id=setup_kwargs.get("league_id"))
         except ValueError as e:
-            console.print(f"[red]{e}[/]")
-            return
+            _fail(str(e))
         console.print(
             f"[bold green]Successfully onboarded Sleeper league[/] "
             f"[cyan]{cfg.league_name or cfg.league_id}[/] for user [bold]{username}[/]!"
@@ -3499,8 +3500,10 @@ def ask(
         return
 
     if not cfg:
-        console.print("[yellow]No league configured yet.[/] Please provide your Sleeper username to get started (e.g. `ff ask 'setup league for username'`).")
-        return
+        raise ConfigError(
+            "No league configured yet. Please provide your Sleeper username to get started "
+            "(e.g. `ff ask 'setup league for username'`)."
+        )
 
     calls: List[Tuple[str, Dict[str, Any]]] = []
     seen: Set[Tuple[str, str]] = set()
@@ -3535,7 +3538,6 @@ def ask(
         if len(calls) == 1:
             only_name = executed_names[0]
             only_err = batch_results[0]["error"]
-            console.print(f"[red]Error executing tool calculation '{only_name}':[/] {only_err}")
             qa_rep = run_qa(
                 "ask",
                 tool_name=only_name,
@@ -3543,9 +3545,10 @@ def ask(
                 result={"error": only_err},
                 query=query,
             )
+            render_qa_footer(qa_rep, console)
+            _fail(f"Error executing tool calculation '{only_name}': {only_err}")
         else:
             details = "; ".join(f"{r['tool']}: {r['error']}" for r in batch_results)
-            console.print(f"[red]Error executing tool calculation:[/] {details}")
             qa_rep = run_qa(
                 "ask",
                 tool_name=None,
@@ -3553,8 +3556,8 @@ def ask(
                 result=batch_results,
                 query=query,
             )
-        render_qa_footer(qa_rep, console)
-        return
+            render_qa_footer(qa_rep, console)
+            _fail(f"Error executing tool calculation: {details}")
 
     qa_tool_name: Optional[str]
     qa_result: Any
@@ -3579,7 +3582,7 @@ def ask(
 
     try:
         final_response = runner_inst.run(prompt=synthesis_prompt)
-    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, RuntimeError) as e:
+    except RuntimeError as e:
         _fail(f"LLM runner failed ({e}).")
     console.print(Markdown(final_response))
     qa_rep = run_qa(
@@ -3845,6 +3848,8 @@ def qa_cmd(
         for r in reports:
             render_qa_footer(r, console, mode="verbose")
     render_qa_full_report(reports, console)
+    if any(not r.passed for r in reports):
+        raise typer.Exit(1)
 
 
 @app.command(name="doctor", hidden=True)

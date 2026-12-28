@@ -32,6 +32,8 @@ import sys
 from pathlib import Path
 from typing import AbstractSet, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypedDict
 
+import typer
+
 from ff import cli
 from ff.analysis import apply_site_adjustments, offer_verdict, pick_ledger, pick_tier, value_all_rosters
 from ff.analysis.picks import find_team
@@ -46,6 +48,7 @@ from ff.cli import (
 )
 from ff.contracts import Asset, FuturePick, OfferVerdict, Roster, TradeEvaluation, TradeSide
 from ff.core.config import load_config
+from ff.core.errors import UsageError
 from ff.news import review_players
 from ff.qa import run_qa
 from ff.sleeper import SleeperClient, build_rosters, detect_format
@@ -54,6 +57,10 @@ from ff.values.calculators_live import check_calculators
 
 YOUNG_AGE = 25
 FALLING = -300  # a 30-day value change at or below this is flagged
+
+
+def _err(msg: str) -> None:
+    cli.err_console.print(f"[bold red]error[/] {msg}")
 
 
 def _young(a: Asset) -> bool:
@@ -268,14 +275,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     market_clean = args.market.strip().lower()
     if market_clean not in ("dp", "ktc", "dealer"):
-        print("--market must be dp or ktc.")
-        return 2
+        _err("--market must be dp or ktc.")
+        return UsageError.exit_code
     sec = "ktc" if (market_clean in ("ktc", "dealer") or args.ktc_file is not None) else "dp"
 
     try:
         cfg = load_config()
     except FileNotFoundError as err:
-        print(err)
+        _err(str(err))
         return 1
     sc = SleeperClient()
     league = sc.league(cfg.league_id) or {}
@@ -284,10 +291,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         client = ValuesClient(secondary=sec, ktc_file=args.ktc_file)
         book = client.fetch(fmt, include_secondary=not args.fc_only, fresh=True)
     except ValueError as err:
-        print(f"error: {err}")
+        _err(str(err))
         return 1
     if not args.fc_only and not _has_secondary(book):
-        print(
+        _err(
             f"{book.secondary_label} values unavailable — retry, "
             "pass --ktc-file <path>, or pass --fc-only."
         )
@@ -297,7 +304,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         check_ktc=(not args.fc_only and book.secondary_source == "ktc"),
     )
     if problems:
-        print("cannot judge any offer: " + "; ".join(problems))
+        _err("cannot judge any offer: " + "; ".join(problems))
         return 1
     users = sc.league_users(cfg.league_id)
     rosters = build_rosters(sc.rosters(cfg.league_id), users)
@@ -327,7 +334,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     mine = next((r for r in rosters if r.owner_id == cfg.user_id), None)
     if mine is None:
-        print("could not find your team in this league. Re-run `ff setup <sleeper-username>`.")
+        _err("could not find your team in this league. Re-run `ff setup <sleeper-username>`.")
         return 1
     my_val = val_of[mine.roster_id]
     needs = {s.position for s in positional_standing(my_val, valuations, roster_positions) if s.is_hole}
@@ -369,13 +376,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if a is None:
             if not args.fc_only and mine_named(tok, my_fc_assets) is not None:
                 hint = "--fc-only or --market dp" if book.secondary_source == "ktc" else "--fc-only or --market ktc"
-                print(
+                _err(
                     f"{tok}: on your roster in FantasyCalc, but unpriced in "
                     f"{book.secondary_label} (pass {hint})"
                 )
             else:
-                print(f"not on your roster (or unpriced): {tok}")
-            return 2
+                _err(f"not on your roster (or unpriced): {tok}")
+            return UsageError.exit_code
         sale.append(a)
     if args.balancers:
         balancers = [a for a in (mine_named(t, my_assets) for t in args.balancers) if a is not None]
@@ -411,6 +418,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         prepared.append((query, roster, theirs, their_origins))
 
+    missing_targets = [query for query, roster, _, _ in prepared if roster is None]
+    if args.to and missing_targets:
+        for query in missing_targets:
+            _err(f"no manager named {query}")
+        return UsageError.exit_code
+
     # Lineup roles need FC prices only; a starter DP/KTC skips still starts.
     my_players = [a for a in my_val.assets if a.value > 0]
     offer_player_ids: List[str] = [a.id for a in sale if not a.is_pick]
@@ -445,7 +458,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sec_tag = _secondary_short(book)
     for query, roster, theirs, their_origins in prepared:
         if roster is None:
-            print(f"\nno manager named {query}")
+            _err(f"no manager named {query}")
             continue
         rows = search(
             sale,
@@ -504,5 +517,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     return 0
 
 
+def _run_cli(argv: Optional[Sequence[str]] = None) -> int:
+    guarded = cli._guard(main)
+    try:
+        return int(guarded(argv))
+    except typer.Exit as exc:
+        return exc.exit_code
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(_run_cli())

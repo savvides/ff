@@ -24,6 +24,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from ff.core.config import atomic_write, cache_dir
+from ff.core.errors import ProviderError
 
 DEFAULT_TIMEOUT = 30  # seconds
 
@@ -105,7 +106,12 @@ def get_json(
             timeout=timeout,
         )
     resp.raise_for_status()
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as e:
+        raise ProviderError(
+            f"football data provider returned invalid JSON from {url} ({e}). Retry in a moment."
+        ) from e
 
     if use_cache:
         atomic_write(cache_path, json.dumps(data))

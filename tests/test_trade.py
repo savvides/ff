@@ -630,13 +630,13 @@ def test_trade_no_prospects_and_offline_fallback(monkeypatch):
 
 
 def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
-    from typer.testing import CliRunner
+    from _cli_runner import make_cli_runner
     import ff.cli as cli_mod
     from ff.cli import app
     from ff.qa.models import QAInvariantError
 
     _setup_trade_class_env(monkeypatch, complete_sleeper=True)
-    runner = CliRunner()
+    runner = make_cli_runner()
 
     # 1. _league_windows receives a 2-season pick ledger (2027 and 2028)
     captured_ledgers = []
@@ -678,7 +678,7 @@ def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
     assert "Projected slot: 1.01 (~1.01)" in res_single.output
     assert "1.01-1.01" not in res_single.output
 
-    # 4. QAInvariantError from rookie_mock propagates under FF_QA=strict
+    # 4. QAInvariantError from rookie_mock is caught cleanly by _guard under FF_QA=strict
     monkeypatch.setenv("FF_QA", "strict")
     orig_run_qa = cli_mod.run_qa
 
@@ -692,8 +692,9 @@ def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
         app,
         ["trade", "--give", "Trey McBride", "--get", "Troy Harris 2027 1st"],
     )
-    assert res_qa.exit_code != 0
-    assert isinstance(res_qa.exception, QAInvariantError)
+    assert res_qa.exit_code == 1
+    assert not isinstance(res_qa.exception, QAInvariantError)
+    assert "forced rookie_mock strict failure" in res_qa.stderr
 
 
 def test_trade_toilet_bowl_first_origins_and_non_playoff_filter(monkeypatch):

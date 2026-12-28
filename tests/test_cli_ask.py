@@ -4,13 +4,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from typer.testing import CliRunner
 
+from _cli_runner import make_cli_runner
 from ff.cli import app
 from ff.contracts import Format
 from ff.core.config import Config, load_config, save_config
 
-runner = CliRunner()
+runner = make_cli_runner()
 
 
 def test_ask_command_with_mock_runner() -> None:
@@ -142,8 +142,9 @@ def test_ask_waivers_bad_limit_is_a_tool_error(fake_clients) -> None:
         mock_inst.run.return_value = '{"tool": "get_waivers", "kwargs": {"limit": "abc"}}'
         MockRunner.return_value = mock_inst
         res = runner.invoke(app, ["ask", "who should I add"])
-    assert res.exit_code == 0, res.output
-    assert "Error executing tool calculation" in res.output
+    assert res.exit_code == 1, res.output
+    assert "Error executing tool calculation" in res.stderr
+    assert res.stdout == ""
 
 
 def test_ask_rejects_unknown_tool() -> None:
@@ -152,8 +153,8 @@ def test_ask_rejects_unknown_tool() -> None:
         mock_inst.run.return_value = '{"tool": "os_system", "kwargs": {"cmd": "id"}}'
         MockRunner.return_value = mock_inst
         res = runner.invoke(app, ["ask", "run a shell command"])
-    assert res.exit_code == 0, res.output
-    assert "Unknown tool" in res.output
+    assert res.exit_code == 1, res.output
+    assert "Unknown tool" in res.stderr
     assert mock_inst.run.call_count == 1
 
 
@@ -270,8 +271,8 @@ def test_ask_multi_tool_dedup_cap_and_partial_failure(fake_clients, monkeypatch:
         mock_inst.run.return_value = '{"tools": [{"tool": "get_roster", "kwargs": {"team": "nope1"}}, {"tool": "get_roster", "kwargs": {"team": "nope2"}}]}'
         MockRunner.return_value = mock_inst
         fail_res = runner.invoke(app, ["ask", "Both fail"])
-    assert fail_res.exit_code == 0, fail_res.output
-    assert "Error executing tool calculation" in fail_res.output
+    assert fail_res.exit_code == 1, fail_res.output
+    assert "Error executing tool calculation" in fail_res.stderr
     assert mock_inst.run.call_count == 1
 
 

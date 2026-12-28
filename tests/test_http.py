@@ -85,9 +85,11 @@ def test_http_error_raises():
 
 @responses.activate
 def test_non_json_body_raises():
+    from ff.core.errors import ProviderError
+
     responses.add(responses.GET, URL, body="<html>nope</html>", status=200,
                   content_type="text/html")
-    with pytest.raises(ValueError):
+    with pytest.raises(ProviderError, match="invalid JSON"):
         get_json(URL, use_cache=False)
 
 
