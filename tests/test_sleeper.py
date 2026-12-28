@@ -207,3 +207,99 @@ def test_losers_bracket_fetches_endpoint():
     assert SleeperClient().losers_bracket("L1") == [{"m": 1, "r": 1, "t1": 3, "t2": 4}]
 
 
+def test_matchups_for_weeks_preserves_order_ttl_and_edge_cases(monkeypatch):
+    sc = SleeperClient()
+    seen_ttls = {}
+
+    def fake_matchups(league_id, week, *, ttl=0):
+        seen_ttls[week] = ttl
+        return [{"week": week, "league_id": league_id}]
+
+    monkeypatch.setattr(sc, "matchups", fake_matchups)
+
+    assert sc.matchups_for_weeks("LG", [], ttl=1800) == {}
+    assert sc.matchups_for_weeks("LG", [3], ttl=1800) == {3: [{"week": 3, "league_id": "LG"}]}
+
+    weeks = [5, 2, 4, 1, 3]
+    res = sc.matchups_for_weeks("LG", weeks, ttl=1800)
+    assert list(res.keys()) == weeks
+    assert all(res[w] == [{"week": w, "league_id": "LG"}] for w in weeks)
+    assert all(seen_ttls[w] == 1800 for w in weeks)
+
+
+def test_transactions_for_weeks_preserves_order_and_uses_league_ttl(monkeypatch):
+    from ff.sleeper.client import LEAGUE_TTL
+
+    sc = SleeperClient()
+    seen = {}
+
+    def fake_get(path, *, ttl=None, params=None):
+        seen[path] = ttl
+        return [{"path": path}]
+
+    monkeypatch.setattr(sc, "_get", fake_get)
+
+    assert sc.transactions_for_weeks("LG", []) == {}
+    assert sc.transactions_for_weeks("LG", [0]) == {0: [{"path": "league/LG/transactions/0"}]}
+
+    weeks = [3, 0, 2, 1]
+    res = sc.transactions_for_weeks("LG", weeks)
+    assert list(res.keys()) == weeks
+    for w in weeks:
+        path = f"league/LG/transactions/{w}"
+        assert res[w] == [{"path": path}]
+        assert seen[path] == LEAGUE_TTL
+
+
+def test_batch_helpers_execute_concurrently(monkeypatch):
+    import threading
+
+    sc = SleeperClient()
+
+    matchup_barrier = threading.Barrier(4, timeout=2.0)
+
+    def barrier_matchups(league_id, week, *, ttl=0):
+        matchup_barrier.wait()
+        return [{"week": week}]
+
+    monkeypatch.setattr(sc, "matchups", barrier_matchups)
+    m_res = sc.matchups_for_weeks("LG", [1, 2, 3, 4], ttl=1800)
+    assert list(m_res.keys()) == [1, 2, 3, 4]
+
+    tx_barrier = threading.Barrier(4, timeout=2.0)
+
+    def barrier_transactions(league_id, week):
+        tx_barrier.wait()
+        return [{"week": week}]
+
+    monkeypatch.setattr(sc, "transactions", barrier_transactions)
+    t_res = sc.transactions_for_weeks("LG", [0, 1, 2, 3])
+    assert list(t_res.keys()) == [0, 1, 2, 3]
+
+
+def test_batch_helpers_propagate_http_errors(monkeypatch):
+    import pytest
+    import requests
+
+    sc = SleeperClient()
+
+    def failing_matchups(league_id, week, *, ttl=0):
+        if week == 3:
+            raise requests.exceptions.HTTPError("500 Server Error")
+        return [{"week": week}]
+
+    monkeypatch.setattr(sc, "matchups", failing_matchups)
+    with pytest.raises(requests.exceptions.HTTPError):
+        sc.matchups_for_weeks("LG", [1, 2, 3, 4], ttl=1800)
+
+    def failing_transactions(league_id, week):
+        if week == 2:
+            raise requests.exceptions.HTTPError("503 Service Unavailable")
+        return [{"week": week}]
+
+    monkeypatch.setattr(sc, "transactions", failing_transactions)
+    with pytest.raises(requests.exceptions.HTTPError):
+        sc.transactions_for_weeks("LG", [0, 1, 2, 3])
+
+
+
