@@ -4,13 +4,13 @@ real Typer app, config I/O, valuation, and rendering all run for real."""
 import re
 
 import pytest
-from typer.testing import CliRunner
 
+from _cli_runner import make_cli_runner
 from ff.cli import app
 from ff.core.config import Config, save_config
 from ff.sleeper import detect_format
 
-runner = CliRunner()
+runner = make_cli_runner()
 
 
 def _write_config(league):

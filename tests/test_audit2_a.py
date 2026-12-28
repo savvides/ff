@@ -8,15 +8,15 @@ from unittest.mock import MagicMock, patch
 
 import responses
 from rich.console import Console
-from typer.testing import CliRunner
 
+from _cli_runner import make_cli_runner
 from ff.cli import app
 from ff.contracts import Asset, DraftOrderRules, Roster, StandingProjection
 from ff.core.config import Config, cache_dir, load_config, save_config
 from ff.sleeper import detect_format
 from ff.values import ValueBook
 
-runner = CliRunner()
+runner = make_cli_runner()
 
 
 @responses.activate

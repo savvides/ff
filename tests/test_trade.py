@@ -630,13 +630,13 @@ def test_trade_no_prospects_and_offline_fallback(monkeypatch):
 
 
 def test_trade_two_year_ledger_strict_qa_tier_note_and_single_slot(monkeypatch):
-    from typer.testing import CliRunner
+    from _cli_runner import make_cli_runner
     import ff.cli as cli_mod
     from ff.cli import app
     from ff.qa.models import QAInvariantError
 
     _setup_trade_class_env(monkeypatch, complete_sleeper=True)
-    runner = CliRunner()
+    runner = make_cli_runner()
 
     # 1. _league_windows receives a 2-season pick ledger (2027 and 2028)
     captured_ledgers = []

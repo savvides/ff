@@ -4,13 +4,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
-from typer.testing import CliRunner
 
+from _cli_runner import make_cli_runner
 from ff.cli import app
 from ff.contracts import Format
 from ff.core.config import Config, load_config, save_config
 
-runner = CliRunner()
+runner = make_cli_runner()
 
 
 def test_ask_command_with_mock_runner() -> None:

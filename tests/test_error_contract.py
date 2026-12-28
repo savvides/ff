@@ -11,8 +11,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 import responses
 import typer
-from typer.testing import CliRunner
 
+from _cli_runner import make_cli_runner
 from ff import cli as ff_cli
 from ff import offers as ff_offers
 from ff.cli import app
@@ -30,7 +30,7 @@ from ff.qa.models import QACheck, QAInvariantError, QAReport
 from ff.services.llm.runner import TerminalRunner
 from ff.sleeper import detect_format
 
-runner = CliRunner()
+runner = make_cli_runner()
 
 
 def test_error_hierarchy_and_exit_codes() -> None:
