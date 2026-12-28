@@ -762,9 +762,21 @@ def setup(
             if not sys.stdin.isatty():
                 _fail("multiple leagues and no interactive terminal. "
                       "Re-run with --league-index N or --league-id <id>.")
-            idx = typer.prompt("pick one", type=int)
-            if idx < 0 or idx >= len(leagues):
-                _fail("selection out of range.")
+            max_idx = len(leagues) - 1
+
+            def _parse_league_index(value: str) -> int:
+                try:
+                    parsed = int(value)
+                except ValueError:
+                    raise typer.BadParameter(f"{value!r} is not a valid integer.") from None
+                if parsed < 0 or parsed > max_idx:
+                    raise typer.BadParameter(f"{parsed} is not in the range 0-{max_idx}.")
+                return parsed
+
+            idx = typer.prompt(
+                f"Select league (0-{max_idx})",
+                value_proc=_parse_league_index,
+            )
             chosen = leagues[idx]
         league_id = chosen["league_id"]
 
