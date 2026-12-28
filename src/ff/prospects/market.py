@@ -7,6 +7,7 @@ import io
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ff.contracts import Asset, Format, Prospect
+from ff.core.text import sanitize_terminal_text
 from ff.prospects.espn import (
     SKILL_POSITIONS,
     SkillPosition,
@@ -30,7 +31,7 @@ def _parse_year(val: Any) -> Optional[int]:
 def _clean_team(val: Any) -> Optional[str]:
     if not isinstance(val, str):
         return None
-    s = val.strip().upper()
+    s = sanitize_terminal_text(val).strip().upper()
     if not s or s in ("NA", "NONE", "FA"):
         return None
     return s
@@ -212,7 +213,7 @@ def _build_market_prospect(
 
     return Prospect(
         prospect_key=key,
-        name=name,
+        name=sanitize_terminal_text(name).strip(),
         position=position,
         draft_year=int(draft_year),
         sleeper_id=sleeper_id,

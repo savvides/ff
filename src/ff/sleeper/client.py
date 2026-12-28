@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from ff.contracts import Format, Roster
 from ff.core.http import get_json
+from ff.core.text import sanitize_terminal_text
 
 BASE = "https://api.sleeper.app/v1"
 
@@ -158,8 +159,8 @@ def team_names(users: List[Dict[str, Any]]) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for u in users:
         meta = u.get("metadata") or {}
-        team = (meta.get("team_name") or "").strip()
-        user = (u.get("display_name") or "").strip()
+        team = sanitize_terminal_text(str(meta.get("team_name") or "")).strip()
+        user = sanitize_terminal_text(str(u.get("display_name") or "")).strip()
         if team and user and team.lower() != user.lower():
             name = f"{team} (@{user})"
         elif user:
@@ -174,13 +175,14 @@ def team_names(users: List[Dict[str, Any]]) -> Dict[str, str]:
 
 def player_name(player_id: str, players_meta: Optional[Dict[str, Any]]) -> str:
     """Extract a player's full name from Sleeper metadata."""
+    fallback = sanitize_terminal_text(str(player_id))
     if not players_meta or player_id not in players_meta:
-        return str(player_id)
+        return fallback
     m = players_meta[player_id]
     name = m.get("full_name")
     if not name:
         name = " ".join(x for x in (m.get("first_name"), m.get("last_name")) if x)
-    return name.strip() or str(player_id)
+    return sanitize_terminal_text(str(name)).strip() or fallback
 
 
 def build_rosters(rosters: List[Dict[str, Any]],

@@ -115,6 +115,7 @@ from ff.contracts import (
 )
 from ff.contracts.models import PlayerComparison, WeeklyContext, WeeklyWaivers
 from ff.core.config import Config, config_exists, keep_saved_settings, load_config, save_config
+from ff.core.text import sanitize_terminal_text
 from ff.news import review_players
 from ff.projections import ProjectionsClient
 from ff.prospects import ProspectClient, ProspectStore
@@ -138,7 +139,7 @@ console = Console()
 # --- shared plumbing -----------------------------------------------------
 
 def _fail(msg: str) -> NoReturn:
-    console.print(f"[bold red]error[/] {msg}")
+    console.print(f"[bold red]error[/] {sanitize_terminal_text(msg, allow_newlines=True)}")
     raise typer.Exit(1)
 
 
@@ -755,9 +756,10 @@ def setup(
                 _fail(f"--league-index {league_index} out of range (0-{len(leagues) - 1}).")
             chosen = leagues[league_index]
         else:
-            console.print(f"[bold]{username}[/] is in {len(leagues)} leagues for {season_val}:")
+            console.print(f"[bold]{sanitize_terminal_text(username or '')}[/] is in {len(leagues)} leagues for {season_val}:")
             for i, lg in enumerate(leagues):
-                console.print(f"  [cyan]{i}[/]  {lg.get('name')}  "
+                lg_name = sanitize_terminal_text(str(lg.get("name") or ""))
+                console.print(f"  [cyan]{i}[/]  {lg_name}  "
                               f"({lg.get('total_rosters')} teams)  [dim]id={lg.get('league_id')}[/]")
             if not sys.stdin.isatty():
                 _fail("multiple leagues and no interactive terminal. "
@@ -774,11 +776,12 @@ def setup(
     if not season and league.get("season"):
         season_val = str(league["season"])
     fmt = detect_format(league)
+    league_name = sanitize_terminal_text(str(league.get("name") or "")).strip()
     cfg = Config(
         league_id=league_id,
         season=int(season_val),
-        name=league.get("name", ""),
-        league_name=league.get("name", ""),
+        name=league_name,
+        league_name=league_name,
         format=fmt,
         username=username,
         user_name=username,
@@ -2353,17 +2356,18 @@ def offers(
 
 
 def _render_table(console: Console, title: str, columns: Sequence[str], rows: Iterable[Sequence[Any]]) -> None:
-    table = Table(title=Text(title))
+    clean_title = sanitize_terminal_text(title)
+    table = Table(title=Text(clean_title))
     for column in columns:
-        table.add_column(column)
+        table.add_column(sanitize_terminal_text(column))
     count = 0
     for row in rows:
-        table.add_row(*(Text(str(cell)) for cell in row))
+        table.add_row(*(Text(sanitize_terminal_text(str(cell), allow_newlines=True)) for cell in row))
         count += 1
     if count:
         console.print(table)
     else:
-        console.print(f"{title}: no results.", markup=False)
+        console.print(f"{clean_title}: no results.", markup=False)
 
 
 def render_news_review(
@@ -2377,10 +2381,11 @@ def render_news_review(
     if not review.briefs and not review.degraded_feeds and not review.warnings:
         return
     if review.degraded_feeds:
+        safe_feeds = ", ".join(sanitize_terminal_text(f) for f in review.degraded_feeds)
         console.print(
             Panel(
                 Text(
-                    f"News feed(s) degraded or unreachable: {', '.join(review.degraded_feeds)}. "
+                    f"News feed(s) degraded or unreachable: {safe_feeds}. "
                     "Showing available sources."
                 ),
                 title="News Verification Warning",
@@ -2390,7 +2395,7 @@ def render_news_review(
     for w in review.warnings:
         if review.degraded_feeds and w.startswith("News feed(s) degraded"):
             continue
-        console.print(f"! {w}", style="yellow", markup=False)
+        console.print(f"! {sanitize_terminal_text(w)}", style="yellow", markup=False)
 
     if not review.briefs:
         return
@@ -2401,13 +2406,18 @@ def render_news_review(
         t.add_column(col, justify="left")
 
     for brief in review.briefs:
-        flag_str = ", ".join(f"[{f.code}]" for f in brief.flags) if brief.flags else "-"
+        safe_player = sanitize_terminal_text(brief.player_name)
+        flag_str = (
+            ", ".join(f"[{sanitize_terminal_text(f.code)}]" for f in brief.flags)
+            if brief.flags
+            else "-"
+        )
         items = brief.items[:max_items_per_player]
         if not items:
             all_failed = bool(brief.feeds) and all(not f.ok for f in brief.feeds)
             empty_msg = "News unavailable (all feeds failed)" if all_failed else "No recent news (14d)"
             t.add_row(
-                Text(brief.player_name),
+                Text(safe_player),
                 Text(flag_str),
                 Text("-"),
                 Text("-"),
@@ -2415,29 +2425,32 @@ def render_news_review(
             )
         else:
             for idx, item in enumerate(items):
-                headline = item.title
+                headline = sanitize_terminal_text(item.title)
                 if show_details:
                     parts = [headline]
                     if item.description:
-                        parts.append(item.description)
+                        parts.append(sanitize_terminal_text(item.description, allow_newlines=True))
                     if item.url:
-                        parts.append(item.url)
+                        parts.append(sanitize_terminal_text(item.url))
                     headline = "\n".join(parts)
+                safe_date = sanitize_terminal_text(item.published_date)
+                safe_source = sanitize_terminal_text(f"{item.source} ({item.provider})")
                 t.add_row(
-                    Text(brief.player_name if idx == 0 else ""),
+                    Text(safe_player if idx == 0 else ""),
                     Text(flag_str if idx == 0 else ""),
-                    Text(item.published_date),
-                    Text(f"{item.source} ({item.provider})"),
+                    Text(safe_date),
+                    Text(safe_source),
                     Text(headline),
                 )
         if show_details and brief.feeds:
             feed_summary = ", ".join(
-                f"{f.provider}:{'ok' if f.ok else 'FAILED'}" for f in brief.feeds
+                f"{sanitize_terminal_text(f.provider)}:{'ok' if f.ok else 'FAILED'}"
+                for f in brief.feeds
             )
-            console.print(f"Feeds ({brief.player_name}): {feed_summary}", style="dim", markup=False)
+            console.print(f"Feeds ({safe_player}): {feed_summary}", style="dim", markup=False)
     if show_details and review.semantic_status == "fallback" and review.semantic_error:
         console.print(
-            f"Semantic news triage unavailable ({review.semantic_error}); using keyword rules.",
+            f"Semantic news triage unavailable ({sanitize_terminal_text(review.semantic_error)}); using keyword rules.",
             style="dim",
             markup=False,
         )
@@ -2451,7 +2464,7 @@ def render_weekly_notes(lineup: Lineup, console: Console) -> None:
     if any(w.startswith("Conditional:") for w in lineup.warnings):
         console.print("Each injury scenario changes one player at a time; backups may overlap.")
     for warning in sorted(lineup.warnings, key=lambda w: 0 if w.startswith("Conditional:") else (2 if w.startswith("Reporting context") else 1)):
-        console.print(warning, markup=False)
+        console.print(sanitize_terminal_text(warning, allow_newlines=True), markup=False)
 
 
 def _active_roster_pids(roster: Roster) -> List[str]:
@@ -2728,17 +2741,18 @@ def news(
                 injured_assets.append((val.team_name, a))
 
     if injured_assets:
-        title = f"injuries & player status ({target_rosters[0].team_name if len(target_rosters) == 1 else 'league-wide'})"
-        t_inj = Table(title=title)
+        scope = sanitize_terminal_text(target_rosters[0].team_name) if len(target_rosters) == 1 else "league-wide"
+        title = f"injuries & player status ({scope})"
+        t_inj = Table(title=Text(title))
         for c in ("team", "player", "depth", "injury", "status", "value"):
             t_inj.add_column(c, justify="right" if c in ("value",) else "left")
         for tname, a in sorted(injured_assets, key=lambda x: x[1].value, reverse=True):
             t_inj.add_row(
-                tname,
-                a.name,
-                a.depth_tag or a.position or "-",
-                a.injury_tag or "-",
-                a.injury_status or a.status or "Active",
+                Text(sanitize_terminal_text(tname)),
+                Text(sanitize_terminal_text(a.name)),
+                Text(sanitize_terminal_text(a.depth_tag or a.position or "-")),
+                Text(sanitize_terminal_text(a.injury_tag or "-")),
+                Text(sanitize_terminal_text(a.injury_status or a.status or "Active")),
                 f"{a.value:,}",
             )
         console.print(t_inj)
@@ -2763,9 +2777,9 @@ def news(
                 asset = book.value_for_sleeper_id(pid)
                 t_trend.add_row(
                     label,
-                    player_name(pid, players_meta),
-                    f"{meta.get('position', '-')}/{meta.get('team', '-')}",
-                    meta.get("injury_status") or meta.get("status") or "Active",
+                    Text(sanitize_terminal_text(player_name(pid, players_meta))),
+                    Text(sanitize_terminal_text(f"{meta.get('position', '-')}/{meta.get('team', '-')}")),
+                    Text(sanitize_terminal_text(str(meta.get("injury_status") or meta.get("status") or "Active"))),
                     f"{item.get('count', 0):,}",
                     f"{asset.value:,}" if asset else "-",
                 )

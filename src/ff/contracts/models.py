@@ -943,16 +943,24 @@ class NewsItem(BaseModel):
 
     @classmethod
     def from_payload(cls, payload: Dict[str, Any]) -> "NewsItem":
+        from ff.core.text import sanitize_terminal_text
+
         raw_meta = payload.get("metadata")
         meta = raw_meta if isinstance(raw_meta, dict) else {}
+
+        def _clean(val: Any, *, allow_newlines: bool = False) -> str:
+            if not isinstance(val, str):
+                return ""
+            return sanitize_terminal_text(val, allow_newlines=allow_newlines).strip()
+
         return cls(
-            provider=payload.get("provider") or "sleeper",
+            provider=_clean(payload.get("provider")) or "sleeper",
             published=payload.get("published"),
-            source=payload.get("source") or "?",
-            title=(meta.get("title") or "").strip() or "(untitled)",
-            description=(meta.get("description") or "").strip(),
-            analysis=(meta.get("analysis") or "").strip() or None,
-            url=(meta.get("url") or "").strip() or None,
+            source=_clean(payload.get("source")) or "?",
+            title=_clean(meta.get("title")) or "(untitled)",
+            description=_clean(meta.get("description"), allow_newlines=True),
+            analysis=_clean(meta.get("analysis"), allow_newlines=True) or None,
+            url=_clean(meta.get("url")) or None,
         )
 
     @property

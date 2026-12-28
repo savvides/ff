@@ -13,6 +13,7 @@ import requests
 
 from ff.contracts import FeedStatus, NewsItem
 from ff.core.http import get_json, get_text
+from ff.core.text import sanitize_terminal_text
 
 NEWS_TTL = 300.0
 NEWS_TIMEOUT = 10
@@ -56,15 +57,16 @@ def _name_variants(name: str) -> List[str]:
 def _player_full_name(meta: Dict[str, Any], pid: str) -> str:
     first = meta.get("first_name") or ""
     last = meta.get("last_name") or ""
-    return (
+    raw = (
         meta.get("full_name")
         or " ".join(part for part in (first, last) if part)
         or pid
     )
+    return sanitize_terminal_text(str(raw)).strip()
 
 
 def _str_field(value: Any) -> str:
-    return value.strip() if isinstance(value, str) else ""
+    return sanitize_terminal_text(value).strip() if isinstance(value, str) else ""
 
 
 def _parse_iso_ms(raw: Any) -> Optional[int]:
@@ -247,9 +249,9 @@ class NewsClient:
                 root = ET.fromstring(body)
                 label = "ESPN" if source_name == "espn_rss" else "ProFootballTalk"
                 for elem in root.findall(".//item"):
-                    title = (elem.findtext("title") or "").strip() or "(untitled)"
-                    desc = (elem.findtext("description") or "").strip()
-                    link = (elem.findtext("link") or "").strip() or None
+                    title = sanitize_terminal_text(elem.findtext("title") or "").strip() or "(untitled)"
+                    desc = sanitize_terminal_text(elem.findtext("description") or "").strip()
+                    link = sanitize_terminal_text(elem.findtext("link") or "").strip() or None
                     pub_ms = _parse_rfc822_ms(elem.findtext("pubDate"))
                     item = NewsItem(
                         provider="rss",
